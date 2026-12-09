@@ -435,6 +435,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 |-----|--------|
 | `h/l` or arrows | Move between columns |
 | `j/k` or arrows | Move between tasks |
+| `PgUp/PgDn`, `Home/End` or `g/G` | Page / first / last task in the column |
 | `o` | Create new task |
 | `Enter` | Open task popup (tmux view) / Edit task (backlog) |
 | `x` | Delete task (with confirmation); on a Done card, archive it |

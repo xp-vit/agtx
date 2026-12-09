@@ -23,6 +23,7 @@ pub const HELP: &[HelpSection] = &[
         title: "Board",
         entries: &[
             e("h j k l  ←↓↑→", "Move between columns and tasks"),
+            e("PgUp PgDn  Home End  g G", "Page up/down, first/last task in the column"),
             e("o", "New task"),
             e("Enter", "Open the task's pane — or edit it, in Backlog"),
             e("C-f", "Open the task's pane fullscreen"),
