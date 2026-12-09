@@ -2,6 +2,7 @@ mod app;
 pub mod board;
 pub mod config_editor;
 pub mod dep_graph;
+pub mod file_browser;
 pub mod help;
 pub mod serve_control;
 pub mod shell_popup;
