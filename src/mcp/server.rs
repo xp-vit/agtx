@@ -1054,10 +1054,6 @@ impl AgtxMcpServer {
         Database::open_project(&path).map_err(|e| format!("Failed to open project database: {}", e))
     }
 
-    fn open_project_db(&self) -> Result<Database, String> {
-        self.open_project_db_for(None)
-    }
-
     fn open_global_db(&self) -> Result<Database, String> {
         Database::open_global().map_err(|e| format!("Failed to open global database: {}", e))
     }
@@ -2185,7 +2181,7 @@ impl AgtxMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for AgtxMcpServer {
     fn get_info(&self) -> ServerInfo {
         let instructions = match &self.mode {

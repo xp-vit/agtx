@@ -1,6 +1,9 @@
 //! Unit tests for app.rs logic
 
 use super::*;
+use crate::core::input::composer_holds;
+#[cfg(feature = "test-mocks")]
+use crate::core::input::SUBMIT_ATTEMPTS;
 
 #[cfg(feature = "test-mocks")]
 use crate::agent::MockAgentOperations;
@@ -3883,7 +3886,7 @@ fn test_resolve_skill_command_collapse_is_a_noop_without_task_placeholder() {
 
 #[test]
 fn test_resolve_skill_command_phase_substitution() {
-    use crate::config::{PluginCommands, WorkflowPlugin};
+    use crate::config::WorkflowPlugin;
     let plugin_toml = r#"
         name = "gsd"
         init_script = "echo test"
@@ -3936,7 +3939,7 @@ fn test_resolve_skill_command_phase_substitution() {
 
 #[test]
 fn test_phase_artifact_exists_with_phase_substitution() {
-    use crate::config::{PluginArtifacts, WorkflowPlugin};
+    use crate::config::WorkflowPlugin;
 
     let tmp = std::env::temp_dir().join("agtx_test_phase_artifact");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -5018,6 +5021,7 @@ fn redirect_agent_home() -> (std::path::PathBuf, std::sync::MutexGuard<'static, 
 /// and the lock is needed for the same reason: the target is process-global.
 ///
 /// Hold the returned guard for the duration of the test.
+#[cfg(feature = "test-mocks")]
 fn redirect_data_dir() -> std::sync::MutexGuard<'static, ()> {
     crate::test_support::redirect_data_dir()
 }
@@ -5586,6 +5590,7 @@ fn app_with_projects(n: usize) -> App {
         .map(|i| ProjectInfo {
             name: format!("proj-{i:02}"),
             path: format!("/tmp/proj-{i:02}"),
+            kind: ProjectKind::Project,
         })
         .collect();
     app
@@ -9204,6 +9209,35 @@ fn test_handle_move_confirm_y_clears_popup_and_moves() {
     assert!(app.state.move_confirm_popup.is_none());
     // skip_move_confirm should be reset to false after the call
     assert!(!app.state.skip_move_confirm);
+}
+
+/// The move acts on the board's selection, so a popup asked about one task
+/// must not move another one that a refresh put under the cursor.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn test_handle_move_confirm_y_refuses_when_selection_changed() {
+    let mut app = make_test_app();
+    let db = app.state.db.as_ref().unwrap();
+    let mut task = Task::new("My task", "claude", "test-project");
+    task.id = "t1".to_string();
+    db.create_task(&task).unwrap();
+    app.refresh_tasks().unwrap();
+
+    app.state.move_confirm_popup = Some(MoveConfirmPopup {
+        task_id: "someone-else".to_string(),
+        from_status: TaskStatus::Planning,
+        to_status: TaskStatus::Running,
+    });
+
+    let key =
+        crossterm::event::KeyEvent::new(KeyCode::Char('y'), crossterm::event::KeyModifiers::NONE);
+    app.handle_move_confirm_key(key).unwrap();
+
+    assert!(app.state.move_confirm_popup.is_none());
+    let (msg, _) = app.state.warning_message.as_ref().expect("a warning");
+    assert!(msg.contains("move cancelled"), "{msg}");
+    let db = app.state.db.as_ref().unwrap();
+    assert_eq!(db.get_task("t1").unwrap().unwrap().status, TaskStatus::Backlog);
 }
 
 #[test]
@@ -13014,7 +13048,6 @@ fn test_load_task_plugin_supported_agent_returns_plugin() {
 
 #[test]
 fn test_load_task_plugin_unsupported_agent_returns_none_explicit() {
-    use crate::config::WorkflowPlugin;
     use crate::db::Task;
 
     let dir = tempfile::tempdir().unwrap();
@@ -13817,6 +13850,7 @@ fn test_redeploying_hooks_is_idempotent_for_every_agent() {
     }
 }
 
+#[cfg(feature = "test-mocks")]
 fn read_all_configs(root: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for rel in [
@@ -15184,17 +15218,9 @@ fn test_cursor_and_codex_trust_dialogs_do_not_cross_fire() {
     let ops: Arc<dyn TmuxOperations> = Arc::new(mock);
     // ...and cursor's heading is absent from codex's own dialog.
     let codex_pane = "Do you trust the contents of this directory?\n  1. Yes\n  2. No";
-    let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let keys_c = keys.clone();
-    let mut mock2 = MockTmuxOperations::new();
-    mock2.expect_send_key().returning(move |_, k| {
-        keys_c.lock().unwrap().push(k.to_string());
-        Ok(())
-    });
-    let ops2: Arc<dyn TmuxOperations> = Arc::new(mock2);
     assert!(
         dismiss_launch_dialog(
-            &ops2,
+            &ops,
             "t:1",
             Some("cursor"),
             codex_pane,

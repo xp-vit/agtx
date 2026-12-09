@@ -807,20 +807,29 @@ fn test_initialize_worktree_copy_dirs_rejects_traversal() {
     let temp_dir = setup_git_repo();
     let worktree_path = git::create_worktree(temp_dir.path(), "dir-traversal").unwrap();
 
-    // Create a directory outside the project that a symlink could point to
-    let outside_dir = temp_dir.path().join("..");
-    // The copy_dirs path traversal check should catch this
+    // A real directory outside the project, reached through `..`. A sibling
+    // TempDir keeps the name unique across parallel tests.
+    let outside = TempDir::new_in(temp_dir.path().parent().unwrap()).unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "outside").unwrap();
+    let name = outside.path().file_name().unwrap().to_string_lossy();
+    let traversal = format!("../{}", name);
+
     let warnings = git::initialize_worktree(
         temp_dir.path(),
         &worktree_path,
         None,
         None,
-        &["../outside".to_string()],
+        &[traversal.clone()],
     );
-    // The directory doesn't exist so it's silently skipped (is_dir check fails),
-    // but if it did exist and resolved outside, it would be blocked
-    // This test verifies no panic occurs
-    let _ = warnings;
+
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains(&traversal) && w.contains("path traversal blocked")),
+        "expected a traversal warning, got {:?}",
+        warnings
+    );
+    assert!(!worktree_path.join(&traversal).join("secret.txt").exists());
 }
 
 #[test]

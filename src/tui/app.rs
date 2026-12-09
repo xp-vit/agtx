@@ -18,10 +18,7 @@ use std::time::Instant;
 use crate::agent::hook_status::{self, HookState};
 use crate::agent::{self, AgentOperations};
 use crate::config::{GlobalConfig, MergedConfig, ProjectConfig, ThemeConfig, WorkflowPlugin};
-use crate::core::input::{
-    composer_holds, delivery_needle, pane_shows, submit_message, COMPOSER_TAIL_LINES,
-    SUBMIT_ATTEMPTS, SUBMIT_CONFIRM_POLLS,
-};
+use crate::core::input::{delivery_needle, pane_shows, submit_message};
 use crate::db::{Database, PhaseStatus, Task, TaskStatus, TransitionRequest};
 use crate::git::{
     self, GitOperations, GitProviderOperations, PullRequestState, RealGitHubOps, RealGitOps,
@@ -383,8 +380,6 @@ struct AppState {
     task_search: Option<TaskSearchState>,
     // PR creation confirmation popup
     pr_confirm_popup: Option<PrConfirmPopup>,
-    // Moving Review back to Running
-    review_to_running_task_id: Option<String>,
     // Git diff popup
     diff_popup: Option<DiffPopup>,
     // Channel for receiving PR description generation results
@@ -768,8 +763,7 @@ struct FileSearchState {
     pattern: String,
     matches: Vec<String>,
     selected: usize,
-    start_pos: usize,   // Position in the input buffer where trigger was typed
-    trigger_char: char, // The character that triggered the search (# or @)
+    start_pos: usize, // Position in the input buffer where trigger was typed
 }
 
 /// A discovered skill command from an agent's native directory
@@ -1088,7 +1082,6 @@ impl App {
                 task_ref_search: None,
                 task_search: None,
                 pr_confirm_popup: None,
-                review_to_running_task_id: None,
                 diff_popup: None,
                 pr_generation_rx: None,
                 voice_engine: Arc::new(crate::voice::SystemVoice),
@@ -1353,7 +1346,6 @@ impl App {
                 task_ref_search: None,
                 task_search: None,
                 pr_confirm_popup: None,
-                review_to_running_task_id: None,
                 diff_popup: None,
                 pr_generation_rx: None,
                 voice_engine: Arc::new(crate::voice::SystemVoice),
@@ -2623,8 +2615,9 @@ impl App {
                 vertical: 2,
             });
             let text = format!(
-                "The agent is still working and the {} artifact\nhas not been created yet.\n\nAre you sure you want to move this task forward?\n\n[y] Yes, move    [n/Esc] Cancel",
-                phase_name.to_lowercase()
+                "The agent is still working and the {} artifact\nhas not been created yet.\n\nAre you sure you want to move this task to {}?\n\n[y] Yes, move    [n/Esc] Cancel",
+                phase_name.to_lowercase(),
+                popup.to_status.display_name()
             );
             let content = Paragraph::new(text)
                 .style(Style::default().fg(Color::White))
@@ -4128,10 +4121,21 @@ impl App {
     }
 
     fn handle_move_confirm_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
-        if self.state.move_confirm_popup.is_some() {
+        if let Some(popup) = self.state.move_confirm_popup.clone() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     self.state.move_confirm_popup = None;
+                    // A refresh can reorder the board while the popup is open;
+                    // the move acts on the selection, so it must still be the
+                    // task the question was asked about.
+                    let selected = self.state.board.selected_task().map(|t| t.id.as_str());
+                    if selected != Some(popup.task_id.as_str()) {
+                        self.state.warning_message = Some((
+                            "Selection changed while confirming; move cancelled.".to_string(),
+                            Instant::now(),
+                        ));
+                        return Ok(());
+                    }
                     self.state.skip_move_confirm = true;
                     self.move_task_right()?;
                     self.state.skip_move_confirm = false;
@@ -4854,7 +4858,7 @@ impl App {
         pr_body: &str,
     ) -> Result<()> {
         if let (Some(db), Some(project_path)) = (&self.state.db, self.state.project_path.clone()) {
-            if let Some(mut task) = db.get_task(task_id)? {
+            if let Some(task) = db.get_task(task_id)? {
                 // Keep tmux window open - session_name stays set for resume
 
                 // Show loading popup
@@ -6014,7 +6018,6 @@ impl App {
                     matches: vec![],
                     selected: 0,
                     start_pos,
-                    trigger_char: trigger,
                 });
                 self.update_file_search_matches();
             }
@@ -11815,13 +11818,15 @@ impl PaneWatch {
         self.cv.notify_all();
     }
 
+    /// The pane being followed. Tests read it to assert what a popup follows.
+    #[cfg(test)]
     fn target(&self) -> Option<String> {
         self.inner.lock().ok().and_then(|s| s.target.clone())
     }
 
-    /// Pokes issued so far. The watcher compares it across its wait to notice a
-    /// poke that arrived *while* it was capturing; tests read it to assert that
-    /// following the same target twice is not one.
+    /// Pokes issued so far. Tests read it to assert that following the same
+    /// target twice is not a poke; the watcher reads `state.poke` directly.
+    #[cfg(test)]
     fn poke_count(&self) -> u64 {
         self.inner.lock().map(|s| s.poke).unwrap_or(0)
     }
@@ -14327,15 +14332,6 @@ fn agent_trust_home() -> Option<PathBuf> {
 /// config file.
 fn hook_command(agtx_bin: &str, agent: &str) -> String {
     format!("{} hook --env {}", agtx_bin, agent)
-}
-
-/// Build the `hooks` block for a worktree's `.claude/settings.local.json`.
-///
-/// Event names verified against claude 2.1.247. Unregistered names are ignored,
-/// so listing one an older build does not know is harmless.
-#[cfg(test)]
-fn claude_hook_settings(agtx_bin: &str) -> serde_json::Value {
-    claude_shaped_hooks(agtx_bin, "claude", agent::HookConfigKind::ClaudeSettings)
 }
 
 /// The `{Event: [{matcher, hooks: [{type, command}]}]}` shape, which four of the

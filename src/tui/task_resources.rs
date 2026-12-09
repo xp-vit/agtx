@@ -126,6 +126,11 @@ pub(super) fn run_cleanup_script_for_worktree(cleanup_script: Option<&str>, work
     match git::run_worktree_script(script, worktree_path, &[]) {
         Err(e) => eprintln!("cleanup_script failed to run: {}", e),
         Ok(output) => {
+            tracing::debug!(
+                stdout = %output.stdout.trim(),
+                status = %output.status,
+                "cleanup_script finished"
+            );
             if !output.status.success() {
                 eprintln!(
                     "cleanup_script exited with {}: {}",
