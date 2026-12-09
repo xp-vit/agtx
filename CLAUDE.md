@@ -628,6 +628,8 @@ python3 tests/smoke/test_agent_smoke.py
 AGTX_TMUX_IT=1 cargo test --test tmux_control_tests -- --nocapture
 ```
 
+CI sets `RUSTFLAGS=-D warnings`, builds `--all-targets` under default features, and runs clippy; reproduce with `cargo build --all-targets` and `cargo clippy --all-targets --all-features -- -D warnings`. Formatting is not enforced yet.
+
 `tmux_control_tests.rs` starts throwaway tmux servers and asserts on the **bytes a program in the pane received**, not rendered output. Run on Linux too (only macOS / tmux 3.5a so far).
 
 The smoke runner answers the one question the Rust suite cannot: **does a real agent binary actually receive its work?** Per phase it asserts the command was *submitted* (not parked in a composer), a marker file carries the **task id** passed in, the artifact appeared and the phase advanced, and the session is still usable. Dialogs are never pre-answered. See `tests/smoke/README.md`.

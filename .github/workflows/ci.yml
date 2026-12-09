@@ -13,6 +13,10 @@ jobs:
   build:
     name: Build and Test
     runs-on: ${{ matrix.os }}
+    # Warnings fail CI only; local builds keep them as warnings so a new
+    # toolchain's lints do not stop development.
+    env:
+      RUSTFLAGS: -D warnings
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -43,13 +47,15 @@ jobs:
       # - name: Check formatting
       #   run: cargo fmt --all -- --check
 
-      # - name: Clippy
-      #   run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
 
       # Both builds, because the two differ: `serve` is optional and the
-      # default build must keep compiling without it.
+      # default build must keep compiling without it. `--all-targets` on the
+      # default build compiles the tests without `test-mocks`, which is where
+      # a missing feature gate shows up.
       - name: Build (default)
-        run: cargo build --verbose
+        run: cargo build --verbose --all-targets
 
       - name: Build (serve)
         run: cargo build --verbose --features serve
