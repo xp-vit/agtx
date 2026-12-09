@@ -19413,3 +19413,113 @@ fn removing_the_first_repo_lands_on_the_workspace_header() {
     );
     assert_eq!(app.state.repo_filter, None);
 }
+
+// =============================================================================
+// Lane scrolling: the stack starts on a whole card row; the epic header pins
+// =============================================================================
+
+/// Two lanes: lane 0 has `rows` card rows of `card` rows each, lane 1 one.
+fn lane_stops(rows: i64, card: i64) -> Vec<LaneStop> {
+    let mut stops = vec![LaneStop {
+        row: 0,
+        lane: 0,
+        is_header: true,
+    }];
+    for k in 0..rows {
+        stops.push(LaneStop {
+            row: 1 + k * card,
+            lane: 0,
+            is_header: false,
+        });
+    }
+    let second = 1 + rows * card;
+    stops.push(LaneStop {
+        row: second,
+        lane: 1,
+        is_header: true,
+    });
+    stops.push(LaneStop {
+        row: second + 1,
+        lane: 1,
+        is_header: false,
+    });
+    stops
+}
+
+#[test]
+fn lane_scroll_starts_at_the_top_when_the_cursor_fits() {
+    let stops = lane_stops(3, 6);
+    assert_eq!(lane_scroll(&stops, 1, 6, 20), (0, None));
+    assert_eq!(lane_scroll(&stops, 13, 6, 20), (0, None));
+}
+
+#[test]
+fn lane_scroll_lands_on_a_card_row_and_pins_its_lane() {
+    let stops = lane_stops(10, 6);
+    // The last card of lane 0: rows 55..61.
+    let (sel_top, sel_height, view_h) = (55, 6, 20);
+    let (offset, pinned) = lane_scroll(&stops, sel_top, sel_height, view_h);
+    assert!(
+        stops.iter().any(|s| s.row == offset && !s.is_header),
+        "offset {offset} is not a card row"
+    );
+    assert_eq!(pinned, Some(0));
+    assert!(sel_top + sel_height - offset < view_h);
+    assert!(offset <= sel_top);
+    // The earliest such stop: one card row earlier would not fit.
+    assert!(sel_top + sel_height - (offset - 6) > view_h - 1);
+}
+
+#[test]
+fn lane_scroll_starting_on_a_lane_header_pins_nothing() {
+    let stops = lane_stops(10, 6);
+    // Lane 1's header focused: row 61, one header row plus one card.
+    let (offset, pinned) = lane_scroll(&stops, 61, 7, 20);
+    let stop = stops.iter().find(|s| s.row == offset).expect("a stop");
+    assert!(offset <= 61 && 61 + 7 - offset <= if stop.is_header { 20 } else { 19 });
+    assert_eq!(pinned, (!stop.is_header).then_some(stop.lane));
+}
+
+#[test]
+fn lane_scroll_starts_at_a_cursor_taller_than_the_view() {
+    let stops = lane_stops(10, 12);
+    assert_eq!(lane_scroll(&stops, 25, 12, 8), (25, Some(0)));
+    // Too short to spare a row for a pinned header.
+    assert_eq!(lane_scroll(&stops, 25, 12, 1), (25, None));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn scrolling_to_the_last_card_of_a_lane_leaves_no_gap_and_keeps_the_epic_named() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let mut last = None;
+    for n in 1..=8 {
+        last = Some(store_child(
+            &mut app,
+            &format!("Child {n}"),
+            &epic,
+            TaskStatus::Backlog,
+        ));
+    }
+    let last = last.unwrap();
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&last.id);
+    app.draw().unwrap();
+    let text = rendered_text(&app);
+    let lines: Vec<&str> = text.lines().collect();
+
+    assert!(text.contains("Child 8"), "{text}");
+    let header = lines
+        .iter()
+        .position(|l| l.contains("\u{25c6} Payments"))
+        .unwrap_or_else(|| panic!("epic header not pinned:\n{text}"));
+    let below = lines[header + 1].trim_start();
+    assert!(
+        below.starts_with('\u{250c}') || below.starts_with('\u{256d}'),
+        "the row under the pinned header is not a card's top border:\n{text}"
+    );
+    // The card above the cursor's is cut nowhere: no card bottom right
+    // under the header either.
+    assert!(!lines[header + 1].contains('\u{2514}'), "{text}");
+}
