@@ -661,12 +661,7 @@ fn dialog_table() -> Vec<(&'static str, &'static str, Vec<&'static str>, bool)> 
     for agent in AGENTS {
         if let Some(spec) = agtx::agent::spec(agent) {
             for d in spec.dialogs {
-                rows.push((
-                    *agent,
-                    d.patterns[0],
-                    d.answer.to_vec(),
-                    d.security,
-                ));
+                rows.push((*agent, d.patterns[0], d.answer.to_vec(), d.security));
             }
         }
     }
@@ -676,7 +671,12 @@ fn dialog_table() -> Vec<(&'static str, &'static str, Vec<&'static str>, bool)> 
 #[test]
 fn dialog_answers_are_pinned() {
     let expected: Vec<(&str, &str, Vec<&str>, bool)> = vec![
-        ("claude", "Yes, I trust this folder", vec!["1", "Enter"], true),
+        (
+            "claude",
+            "Yes, I trust this folder",
+            vec!["1", "Enter"],
+            true,
+        ),
         ("claude", "Yes, I accept", vec!["2", "Enter"], true),
         (
             "codex",

@@ -1062,7 +1062,10 @@ fn the_rate_limit_holds_against_a_paint_and_yields_to_a_keystroke() {
         typist.poke();
     });
     let start = Instant::now();
-    assert_eq!(watch.wait_out_rate_limit(Duration::from_secs(5)), Some(true));
+    assert_eq!(
+        watch.wait_out_rate_limit(Duration::from_secs(5)),
+        Some(true)
+    );
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "a keystroke waited {:?}",
@@ -5462,13 +5465,25 @@ fn sidebar_active_task_shortcut_follows_status_priority() {
         TaskStatus::Done,
     ] {
         app.state.sidebar_focused = true;
-        let before: Vec<_> = app.state.board.tasks.iter().map(|task| task.status).collect();
+        let before: Vec<_> = app
+            .state
+            .board
+            .tasks
+            .iter()
+            .map(|task| task.status)
+            .collect();
         app.handle_normal_key(KeyCode::Char('E')).unwrap();
 
         assert!(app.state.sidebar_visible);
         assert!(!app.state.sidebar_focused);
         assert_eq!(app.state.board.selected_task().unwrap().status, status);
-        assert!(app.state.board.tasks.iter().map(|task| task.status).eq(before));
+        assert!(app
+            .state
+            .board
+            .tasks
+            .iter()
+            .map(|task| task.status)
+            .eq(before));
         app.state.board.tasks.retain(|task| task.status != status);
     }
 
@@ -13530,18 +13545,48 @@ fn test_opencode_hook_writes_its_plugin_file() {
     write_skills_to_worktree(&wt, dir.path(), &None, &["opencode"], true);
     let once = std::fs::read_to_string(&plugin)
         .unwrap_or_else(|e| panic!("opencode: no plugin at {:?}: {e}", plugin));
-    assert!(once.contains("\"--worktree\""), "must use the worktree form, got:\n{once}");
+    assert!(
+        once.contains("\"--worktree\""),
+        "must use the worktree form, got:\n{once}"
+    );
     assert!(once.contains("opencode"), "must name its agent");
-    assert!(once.contains("\"prompt\""), "must register the prompt event");
-    assert!(once.contains("permission.ask"), "must register the permission-ask event");
-    assert!(once.contains("execute.before"), "must register tool.execute.before");
-    assert!(once.contains("execute.after"), "must register tool.execute.after");
-    assert!(once.contains("\"question\""), "must detect the question tool");
-    assert!(once.contains("session.execution.succeeded"), "must subscribe to turn-end events");
+    assert!(
+        once.contains("\"prompt\""),
+        "must register the prompt event"
+    );
+    assert!(
+        once.contains("permission.ask"),
+        "must register the permission-ask event"
+    );
+    assert!(
+        once.contains("execute.before"),
+        "must register tool.execute.before"
+    );
+    assert!(
+        once.contains("execute.after"),
+        "must register tool.execute.after"
+    );
+    assert!(
+        once.contains("\"question\""),
+        "must detect the question tool"
+    );
+    assert!(
+        once.contains("session.execution.succeeded"),
+        "must subscribe to turn-end events"
+    );
     assert!(once.contains("waiting"), "must report the waiting event");
-    assert!(once.contains("sessionID"), "must filter events to this session");
-    assert!(once.contains("ctx?.session?.list"), "must resolve its own session id");
-    assert!(!once.contains("__AGTX_BIN__"), "the binary path was not substituted in");
+    assert!(
+        once.contains("sessionID"),
+        "must filter events to this session"
+    );
+    assert!(
+        once.contains("ctx?.session?.list"),
+        "must resolve its own session id"
+    );
+    assert!(
+        !once.contains("__AGTX_BIN__"),
+        "the binary path was not substituted in"
+    );
 
     // A second deploy rewrites the same file rather than stacking a second one.
     write_skills_to_worktree(&wt, dir.path(), &None, &["opencode"], true);
@@ -13553,7 +13598,10 @@ fn test_opencode_hook_writes_its_plugin_file() {
 
     // Turning hooks off removes agtx's file, but leaves opencode's own files.
     write_skills_to_worktree(&wt, dir.path(), &None, &["opencode"], false);
-    assert!(!plugin.exists(), "the plugin should be removed when hooks are off");
+    assert!(
+        !plugin.exists(),
+        "the plugin should be removed when hooks are off"
+    );
     assert!(
         dir.path().join(".opencode/command").exists(),
         "must not clobber opencode's other files"
@@ -16553,7 +16601,11 @@ fn a_queued_task_that_left_backlog_resolves_its_request_with_an_error() {
         .unwrap();
     assert!(stored.processed_at.is_some());
     assert!(
-        stored.error.as_deref().unwrap_or_default().contains("Backlog"),
+        stored
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Backlog"),
         "the error says what changed: {:?}",
         stored.error
     );
@@ -16618,7 +16670,10 @@ fn a_conflicting_merge_leaves_the_task_in_review_with_a_note() {
     app.state.db.as_ref().unwrap().create_task(&task).unwrap();
 
     let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
-    let err = app.execute_transition_request(&req).unwrap_err().to_string();
+    let err = app
+        .execute_transition_request(&req)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("conflicts"), "{err}");
     assert!(err.contains("README.md"), "{err}");
 
@@ -16677,7 +16732,10 @@ fn merging_into_a_checkout_on_the_wrong_branch_is_refused_and_changes_nothing() 
     app.state.db.as_ref().unwrap().create_task(&task).unwrap();
 
     let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
-    let err = app.execute_transition_request(&req).unwrap_err().to_string();
+    let err = app
+        .execute_transition_request(&req)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("user-was-here"), "{err}");
     assert!(err.contains("Nothing was changed"), "{err}");
 
@@ -16719,11 +16777,17 @@ fn cleanup_reaps_pane_descendants_before_killing_the_window() {
 
     let mut mock_tmux = MockTmuxOperations::new();
     mock_tmux.expect_pane_pid().times(1).returning(|_| {
-        PANE_PID_AT.store(SEQ.fetch_add(1, AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
+        PANE_PID_AT.store(
+            SEQ.fetch_add(1, AtomicOrdering::SeqCst),
+            AtomicOrdering::SeqCst,
+        );
         None
     });
     mock_tmux.expect_kill_window().times(1).returning(|_| {
-        KILL_AT.store(SEQ.fetch_add(1, AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
+        KILL_AT.store(
+            SEQ.fetch_add(1, AtomicOrdering::SeqCst),
+            AtomicOrdering::SeqCst,
+        );
         Ok(())
     });
 
@@ -16769,7 +16833,10 @@ fn a_root_pid_is_refused_rather_than_reaped() {
 
     let mut mock_tmux = MockTmuxOperations::new();
     mock_tmux.expect_pane_pid().times(1).returning(|_| Some(0));
-    mock_tmux.expect_kill_window().times(1).returning(|_| Ok(()));
+    mock_tmux
+        .expect_kill_window()
+        .times(1)
+        .returning(|_| Ok(()));
     let mut mock_git = MockGitOperations::new();
     mock_git
         .expect_remove_worktree()
@@ -16850,7 +16917,13 @@ fn a_second_resume_moves_the_marker_forward() {
     mark_reviewed_point(&task);
     let first = std::fs::read_to_string(wt.join(".agtx").join(REVIEWED_AT_FILE)).unwrap();
 
-    git(&["commit", "-q", "--allow-empty", "-m", "addressed the feedback"]);
+    git(&[
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "addressed the feedback",
+    ]);
     mark_reviewed_point(&task);
     let second = std::fs::read_to_string(wt.join(".agtx").join(REVIEWED_AT_FILE)).unwrap();
 
@@ -16955,7 +17028,10 @@ fn refusing_a_merge_names_the_merge_and_the_way_out() {
     app.state.db.as_ref().unwrap().create_task(&task).unwrap();
 
     let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
-    let err = app.execute_transition_request(&req).unwrap_err().to_string();
+    let err = app
+        .execute_transition_request(&req)
+        .unwrap_err()
+        .to_string();
 
     assert!(err.contains("merge"), "names the action asked for: {err}");
     assert!(err.contains("running"), "names the state it is in: {err}");
@@ -17061,10 +17137,16 @@ fn merging_an_empty_branch_refuses_instead_of_reaching_done() {
     app.state.db.as_ref().unwrap().create_task(&task).unwrap();
 
     let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
-    let err = app.execute_transition_request(&req).unwrap_err().to_string();
+    let err = app
+        .execute_transition_request(&req)
+        .unwrap_err()
+        .to_string();
 
     assert!(err.contains("no commits"), "{err}");
-    assert!(err.contains("uncommitted"), "says where the work would be: {err}");
+    assert!(
+        err.contains("uncommitted"),
+        "says where the work would be: {err}"
+    );
     let stored = app
         .state
         .db
@@ -17075,8 +17157,6 @@ fn merging_an_empty_branch_refuses_instead_of_reaching_done() {
         .unwrap();
     assert_eq!(stored.status, TaskStatus::Review);
 }
-
-
 
 /// The parse behind `processes_for_task`. Split out because whether `ps` will
 /// expose another process's environment depends on the platform and on how the
@@ -17158,7 +17238,10 @@ fn agtx_files_are_hidden_from_git_in_a_worktree() {
     let dirty = |p: &std::path::Path| {
         String::from_utf8_lossy(&git(p, &["status", "--porcelain"]).stdout).to_string()
     };
-    assert!(!dirty(&wt).is_empty(), "precondition: agtx files show as noise");
+    assert!(
+        !dirty(&wt).is_empty(),
+        "precondition: agtx files show as noise"
+    );
 
     exclude_agtx_files_from_git(&wt);
 
@@ -17265,11 +17348,23 @@ fn an_artifact_from_before_the_phase_began_does_not_count() {
     let now = chrono::Utc::now();
 
     assert!(
-        phase_artifact_fresh(wt, TaskStatus::Running, &plugin, 1, Some(now - chrono::Duration::seconds(60))),
+        phase_artifact_fresh(
+            wt,
+            TaskStatus::Running,
+            &plugin,
+            1,
+            Some(now - chrono::Duration::seconds(60))
+        ),
         "written after the phase began: counts"
     );
     assert!(
-        !phase_artifact_fresh(wt, TaskStatus::Running, &plugin, 1, Some(now + chrono::Duration::seconds(60))),
+        !phase_artifact_fresh(
+            wt,
+            TaskStatus::Running,
+            &plugin,
+            1,
+            Some(now + chrono::Duration::seconds(60))
+        ),
         "written before the phase began — the previous cycle's — must not count"
     );
     assert!(
@@ -17289,16 +17384,31 @@ fn an_artifact_from_before_the_phase_began_does_not_count() {
 fn ready_waits_for_the_turn_to_end() {
     use crate::agent::hook_status::HookState;
     let gate = gate_ready_on_turn;
-    assert_eq!(gate(PhaseStatus::Ready, Some(HookState::Working)), PhaseStatus::Working);
-    assert_eq!(gate(PhaseStatus::Ready, Some(HookState::Blocked)), PhaseStatus::Working);
-    assert_eq!(gate(PhaseStatus::Ready, Some(HookState::Waiting)), PhaseStatus::Ready);
-    assert_eq!(gate(PhaseStatus::Ready, Some(HookState::Ended)), PhaseStatus::Ready);
+    assert_eq!(
+        gate(PhaseStatus::Ready, Some(HookState::Working)),
+        PhaseStatus::Working
+    );
+    assert_eq!(
+        gate(PhaseStatus::Ready, Some(HookState::Blocked)),
+        PhaseStatus::Working
+    );
+    assert_eq!(
+        gate(PhaseStatus::Ready, Some(HookState::Waiting)),
+        PhaseStatus::Ready
+    );
+    assert_eq!(
+        gate(PhaseStatus::Ready, Some(HookState::Ended)),
+        PhaseStatus::Ready
+    );
     assert_eq!(
         gate(PhaseStatus::Ready, None),
         PhaseStatus::Ready,
         "no trustworthy record — no hooks, or a stale one — falls back to the artifact"
     );
-    assert_eq!(gate(PhaseStatus::Working, Some(HookState::Waiting)), PhaseStatus::Working);
+    assert_eq!(
+        gate(PhaseStatus::Working, Some(HookState::Waiting)),
+        PhaseStatus::Working
+    );
 }
 
 /// The refresh snapshots tasks before it runs, so a pass in flight across a
@@ -17342,11 +17452,17 @@ fn a_refresh_verdict_for_a_status_the_task_has_left_is_dropped() {
     });
 
     assert!(
-        !matches!(app.state.phase_status_cache.get(&moved_on.id), Some((PhaseStatus::Ready, _))),
+        !matches!(
+            app.state.phase_status_cache.get(&moved_on.id),
+            Some((PhaseStatus::Ready, _))
+        ),
         "a Running verdict must not reach a task now in Review"
     );
     assert!(
-        matches!(app.state.phase_status_cache.get(&still_there.id), Some((PhaseStatus::Ready, _))),
+        matches!(
+            app.state.phase_status_cache.get(&still_there.id),
+            Some((PhaseStatus::Ready, _))
+        ),
         "a verdict for the task's current status still applies"
     );
 }
@@ -17443,7 +17559,13 @@ fn wait_for_transcript(app: &mut App) {
 
 #[cfg(feature = "test-mocks")]
 fn title_text(app: &App) -> String {
-    app.state.wizard.as_ref().unwrap().title.as_str().to_string()
+    app.state
+        .wizard
+        .as_ref()
+        .unwrap()
+        .title
+        .as_str()
+        .to_string()
 }
 
 #[cfg(feature = "test-mocks")]
@@ -17494,6 +17616,16 @@ fn keys_are_swallowed_while_recording() {
     press_key(&mut app, KeyCode::Enter);
     assert_eq!(title_text(&app), "");
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
+    assert!(is_recording(&app));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_paste_is_ignored_while_recording() {
+    let (mut app, _) = voice_app(Ok("unused"), false);
+    hold_space(&mut app);
+    app.handle_paste("pasted".to_string()).unwrap();
+    assert_eq!(title_text(&app), "");
     assert!(is_recording(&app));
 }
 
@@ -17587,7 +17719,14 @@ fn a_transcript_for_a_step_already_left_is_dropped() {
 
     wait_for_transcript(&mut app);
     assert_eq!(title_text(&app), "title");
-    assert!(!app.state.wizard.as_ref().unwrap().prompt.as_str().contains("late"));
+    assert!(!app
+        .state
+        .wizard
+        .as_ref()
+        .unwrap()
+        .prompt
+        .as_str()
+        .contains("late"));
 }
 
 #[test]
@@ -17600,7 +17739,10 @@ fn a_recorder_that_will_not_start_says_why_and_types_nothing() {
     assert_eq!(title_text(&app), "");
     let validation = app.state.wizard.as_ref().unwrap().validation.clone();
     assert!(
-        validation.as_deref().unwrap_or("").contains("No recorder found"),
+        validation
+            .as_deref()
+            .unwrap_or("")
+            .contains("No recorder found"),
         "{validation:?}"
     );
 }
@@ -17625,7 +17767,10 @@ fn the_field_border_shows_the_dictation_state() {
     hold_space(&mut app);
     assert!(voice_field_title("Title", WizardStep::Title, &app.state).contains("REC"));
     app.state.config.voice.enabled = false;
-    assert_eq!(voice_field_title("Title", WizardStep::Title, &app.state), "Title");
+    assert_eq!(
+        voice_field_title("Title", WizardStep::Title, &app.state),
+        "Title"
+    );
 }
 
 #[test]

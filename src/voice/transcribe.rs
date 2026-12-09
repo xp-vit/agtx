@@ -77,7 +77,9 @@ fn post(config: &VoiceConfig, wav: &Path) -> Result<String> {
         .arg(format!("file=@{};type=audio/wav", wav.to_string_lossy()))
         .args(["-F", "response_format=json"]);
     if !config.model.trim().is_empty() {
-        cmd.arg("-F").arg(format!("model={}", config.model.trim()));
+        // `--form-string`: a value starting with `@` or `<` is not a file to read.
+        cmd.arg("--form-string")
+            .arg(format!("model={}", config.model.trim()));
     }
     if token.is_some() {
         cmd.args(["-H", "@-"]);

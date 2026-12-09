@@ -547,7 +547,11 @@ fn test_send_to_task_requires_active_phase() {
     }
     // Review is included so a reviewer can be handed a small fix in place,
     // rather than the task being resumed to Running just to deliver a message.
-    for status in [TaskStatus::Planning, TaskStatus::Running, TaskStatus::Review] {
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Running,
+        TaskStatus::Review,
+    ] {
         assert!(accepts_task_input(status), "{status:?} must accept input");
     }
 }
@@ -584,7 +588,13 @@ fn local_merge_is_only_valid_from_review() {
     use agtx::core::actions::{validate_action, CallerKind};
 
     let task = review_task();
-    assert!(validate_action(&task, true, CallerKind::Orchestrator, "move_to_done_and_merge").is_ok());
+    assert!(validate_action(
+        &task,
+        true,
+        CallerKind::Orchestrator,
+        "move_to_done_and_merge"
+    )
+    .is_ok());
 
     for status in [
         TaskStatus::Backlog,
@@ -621,7 +631,9 @@ fn a_dead_instance_claim_is_reclaimed_and_becomes_pending_again() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_to_planning");
     db.create_transition_request(&req).unwrap();
-    assert!(db.claim_transition_request(&req.id, "dead-instance").unwrap());
+    assert!(db
+        .claim_transition_request(&req.id, "dead-instance")
+        .unwrap());
     assert!(
         db.get_pending_transition_requests().unwrap().is_empty(),
         "a claimed row is invisible to the drain — that is what strands it"
@@ -664,13 +676,17 @@ fn a_recent_claim_is_left_alone() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_to_planning");
     db.create_transition_request(&req).unwrap();
-    db.claim_transition_request(&req.id, "other-instance").unwrap();
+    db.claim_transition_request(&req.id, "other-instance")
+        .unwrap();
 
     let n = db
         .reclaim_stale_transition_requests("me", chrono::Duration::minutes(5))
         .unwrap();
 
-    assert_eq!(n, 0, "claimed seconds ago — the other instance may be alive");
+    assert_eq!(
+        n, 0,
+        "claimed seconds ago — the other instance may be alive"
+    );
 }
 
 /// A processed row is finished, whoever claimed it.
@@ -680,7 +696,8 @@ fn a_processed_request_is_not_reclaimed() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_to_planning");
     db.create_transition_request(&req).unwrap();
-    db.claim_transition_request(&req.id, "dead-instance").unwrap();
+    db.claim_transition_request(&req.id, "dead-instance")
+        .unwrap();
     db.mark_transition_processed(&req.id, None).unwrap();
 
     let n = db

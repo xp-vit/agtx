@@ -118,9 +118,7 @@ pub fn map_hook_event(kind: HookConfigKind, event: &str) -> Option<HookState> {
         // `BeforeAgent`/`AfterAgent` and the tool heartbeat is `BeforeTool`.
         // `Notification` fires on a ToolPermission alert and carries `message`.
         GeminiSettings => match event {
-            "SessionStart" | "BeforeAgent" | "BeforeTool" | "AfterTool" => {
-                Some(HookState::Working)
-            }
+            "SessionStart" | "BeforeAgent" | "BeforeTool" | "AfterTool" => Some(HookState::Working),
             "Notification" => Some(HookState::Blocked),
             "AfterAgent" => Some(HookState::Waiting),
             "SessionEnd" => Some(HookState::Ended),
@@ -175,7 +173,11 @@ pub fn map_hook_event(kind: HookConfigKind, event: &str) -> Option<HookState> {
 /// Lowercase and drop underscores, so one arm accepts both spellings grok uses
 /// for an event: `PreToolUse` when registered, `pre_tool_use` when reported.
 fn squash(event: &str) -> String {
-    event.chars().filter(|c| *c != '_').flat_map(char::to_lowercase).collect()
+    event
+        .chars()
+        .filter(|c| *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// The events agtx registers for one agent.
@@ -407,7 +409,10 @@ pub const ENV_WORKTREE: &str = "AGTX_WORKTREE";
 /// marker is returned unchanged.
 fn project_from_worktree(worktree: &Path) -> PathBuf {
     let comps: Vec<_> = worktree.components().collect();
-    match comps.iter().rposition(|c| c.as_os_str() == std::ffi::OsStr::new(".agtx")) {
+    match comps
+        .iter()
+        .rposition(|c| c.as_os_str() == std::ffi::OsStr::new(".agtx"))
+    {
         Some(pos) => {
             let mut prefix = PathBuf::new();
             for c in &comps[..pos] {

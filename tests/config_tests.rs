@@ -807,7 +807,10 @@ fn a_project_config_overrides_the_global_default_agent() {
         ..ProjectConfig::default()
     };
 
-    assert_eq!(MergedConfig::merge(&global, &project).default_agent, "claude");
+    assert_eq!(
+        MergedConfig::merge(&global, &project).default_agent,
+        "claude"
+    );
     assert_eq!(
         MergedConfig::merge(&global, &ProjectConfig::default()).default_agent,
         "opencode"

@@ -28,8 +28,7 @@ use crate::git::{
 };
 use crate::skills;
 use crate::tmux::{
-    self, pane_tail, InputConfig, InputError, PaneInput, PaneInputSink, RealTmuxOps,
-    TmuxOperations,
+    self, pane_tail, InputConfig, InputError, PaneInput, PaneInputSink, RealTmuxOps, TmuxOperations,
 };
 use crate::AppMode;
 
@@ -1045,7 +1044,11 @@ impl App {
                 .filter(|t| t.status != TaskStatus::Done)
                 .filter_map(|t| {
                     t.worktree_path.clone().map(|wt| {
-                        (wt, t.plugin.clone(), collect_phase_agents(&app.state.config, t))
+                        (
+                            wt,
+                            t.plugin.clone(),
+                            collect_phase_agents(&app.state.config, t),
+                        )
                     })
                 })
                 .collect();
@@ -1107,8 +1110,13 @@ impl App {
             // pass its name so readiness detection uses its real indicators.
             let agent_name = app.state.config.default_agent.clone();
             std::thread::spawn(move || {
-                if wait_for_agent_ready(&tmux_ops, &orch_target, Some(agent_name.as_str()), auto_trust)
-                    .is_some()
+                if wait_for_agent_ready(
+                    &tmux_ops,
+                    &orch_target,
+                    Some(agent_name.as_str()),
+                    auto_trust,
+                )
+                .is_some()
                 {
                     ready_flag.store(true, Ordering::Release);
                 }
@@ -4584,6 +4592,18 @@ impl App {
             return Ok(());
         }
 
+        // While the microphone is open the caret must stay put, as for a key:
+        // the transcript lands there.
+        if matches!(
+            self.state.voice,
+            Some(VoiceSession {
+                phase: VoicePhase::Recording(_),
+                ..
+            })
+        ) {
+            return Ok(());
+        }
+
         // A text step open: insert pasted text at the caret. A title is one
         // line, so a multi-line paste is flattened into it.
         match self.state.wizard_step() {
@@ -6164,7 +6184,13 @@ impl App {
         let Some(ref wt_path) = task.worktree_path else {
             return false;
         };
-        if phase_artifact_fresh(wt_path, current_status, &plugin, task.cycle, task.phase_entered_at) {
+        if phase_artifact_fresh(
+            wt_path,
+            current_status,
+            &plugin,
+            task.cycle,
+            task.phase_entered_at,
+        ) {
             return false;
         }
         let agent_running = task.session_name.as_ref().map_or(false, |target| {
@@ -7945,7 +7971,10 @@ impl App {
         if let Some(db) = self.state.db.as_ref() {
             match db.reclaim_stale_transition_requests(&instance_id, RECLAIM_CLAIMS_AFTER) {
                 Ok(n) if n > 0 => {
-                    tracing::info!(count = n, "Reclaimed transition requests from a dead instance")
+                    tracing::info!(
+                        count = n,
+                        "Reclaimed transition requests from a dead instance"
+                    )
                 }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "Failed to reclaim transition requests"),
@@ -7995,10 +8024,7 @@ impl App {
         Ok(())
     }
 
-    fn execute_transition_request(
-        &mut self,
-        req: &TransitionRequest,
-    ) -> Result<TransitionOutcome> {
+    fn execute_transition_request(&mut self, req: &TransitionRequest) -> Result<TransitionOutcome> {
         tracing::info!(
             task_id = %req.task_id,
             action = %req.action,
@@ -8419,8 +8445,13 @@ impl App {
                 // indicators.
                 let agent_name = self.state.config.default_agent.clone();
                 std::thread::spawn(move || {
-                    if wait_for_agent_ready(&tmux_ops, &target, Some(agent_name.as_str()), auto_trust)
-                        .is_some()
+                    if wait_for_agent_ready(
+                        &tmux_ops,
+                        &target,
+                        Some(agent_name.as_str()),
+                        auto_trust,
+                    )
+                    .is_some()
                     {
                         ready_flag.store(true, Ordering::Release);
                     }
@@ -12960,12 +12991,14 @@ fn phase_artifact_fresh(
         return artifact_path_exists(worktree_path, rel_template, cycle);
     }
     let entered_at = std::time::SystemTime::from(entered_at);
-    [format!("{:02}", cycle), cycle.to_string()].iter().any(|phase_str| {
-        let full = Path::new(worktree_path).join(rel_template.replace("{phase}", phase_str));
-        std::fs::metadata(&full)
-            .and_then(|m| m.modified())
-            .is_ok_and(|mtime| mtime >= entered_at)
-    })
+    [format!("{:02}", cycle), cycle.to_string()]
+        .iter()
+        .any(|phase_str| {
+            let full = Path::new(worktree_path).join(rel_template.replace("{phase}", phase_str));
+            std::fs::metadata(&full)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime >= entered_at)
+        })
 }
 
 /// `Ready` only once the agent's turn is over.
@@ -14630,12 +14663,9 @@ fn write_mcp_config(
         agent::McpConfigKind::CodexToml => {
             // Shared shape with the orchestrator's root registration — which
             // also carries the double-quote escaping this arm was missing.
-            let toml = agent::mcp::entry_toml(
-                agent::McpConfigKind::CodexToml,
-                agtx_bin,
-                project_path_str,
-            )
-            .unwrap_or_default();
+            let toml =
+                agent::mcp::entry_toml(agent::McpConfigKind::CodexToml, agtx_bin, project_path_str)
+                    .unwrap_or_default();
             let dir = Path::new(worktree_path).join(".codex");
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join("config.toml"), toml);
