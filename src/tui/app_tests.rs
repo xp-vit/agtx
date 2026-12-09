@@ -402,6 +402,7 @@ fn test_create_pr_with_content_success() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -506,6 +507,7 @@ fn test_create_pr_with_content_no_changes() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -569,6 +571,7 @@ fn test_create_pr_with_content_push_failure() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -638,6 +641,7 @@ fn test_push_changes_to_existing_pr_success() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -698,6 +702,7 @@ fn test_push_changes_to_existing_pr_no_changes() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -741,6 +746,7 @@ fn test_push_changes_to_existing_pr_no_url() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -6014,6 +6020,197 @@ fn test_delete_task_cancel() {
     press_key(&mut app, KeyCode::Esc);
     assert!(app.state.delete_confirm_popup.is_none());
     assert_eq!(app.state.board.tasks.len(), 1);
+}
+
+// --- Archive Done tasks ---
+
+/// Create a task straight into `status`.
+#[cfg(feature = "test-mocks")]
+fn seed_task(app: &App, title: &str, status: TaskStatus) -> Task {
+    let db = app.state.db.as_ref().unwrap();
+    let mut t = Task::new(title, "claude", "test-project");
+    db.create_task(&t).unwrap();
+    t.status = status;
+    db.update_task(&t).unwrap();
+    t
+}
+
+#[cfg(feature = "test-mocks")]
+fn select_done_column(app: &mut App) {
+    app.state.board.selected_column = 4;
+    app.state.board.selected_row = 0;
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_on_a_done_task_archives_it_after_confirmation() {
+    let mut app = make_test_app();
+    let done = seed_task(&app, "Shipped", TaskStatus::Done);
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+
+    press_key(&mut app, KeyCode::Char('x'));
+    assert!(app.state.delete_confirm_popup.is_none());
+    assert!(app.state.archive_confirm_popup.is_some());
+    assert!(app.draw().is_ok());
+
+    press_key(&mut app, KeyCode::Char('y'));
+    assert!(app.state.archive_confirm_popup.is_none());
+    assert!(app.state.board.tasks.is_empty());
+    let row = app.state.db.as_ref().unwrap().get_task(&done.id).unwrap().unwrap();
+    assert!(row.is_archived(), "the row is kept, flagged archived");
+    assert!(app.draw().is_ok(), "an empty Done column still draws");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn archive_confirmation_cancels_with_esc() {
+    let mut app = make_test_app();
+    seed_task(&app, "Shipped", TaskStatus::Done);
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+
+    press_key(&mut app, KeyCode::Char('x'));
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.archive_confirm_popup.is_none());
+    assert_eq!(app.state.board.tasks.len(), 1);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_outside_done_still_deletes() {
+    let mut app = make_test_app();
+    seed_task(&app, "Working", TaskStatus::Running);
+    app.refresh_tasks().unwrap();
+    app.state.board.selected_column = 2;
+    app.state.board.selected_row = 0;
+
+    press_key(&mut app, KeyCode::Char('x'));
+    assert!(app.state.delete_confirm_popup.is_some());
+    assert!(app.state.archive_confirm_popup.is_none());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn capital_x_outside_done_does_nothing() {
+    let mut app = make_test_app();
+    seed_task(&app, "Shipped", TaskStatus::Done);
+    app.refresh_tasks().unwrap();
+
+    press_key(&mut app, KeyCode::Char('X'));
+    assert!(app.state.archive_confirm_popup.is_none());
+    assert_eq!(app.state.board.tasks.len(), 1);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn capital_x_in_done_archives_every_eligible_task() {
+    let mut app = make_test_app();
+    seed_task(&app, "One", TaskStatus::Done);
+    seed_task(&app, "Two", TaskStatus::Done);
+    let running = seed_task(&app, "Busy", TaskStatus::Running);
+    // A Done child of an open epic stays: its lane counts it.
+    let mut epic = seed_task(&app, "Epic", TaskStatus::Backlog);
+    epic.kind = crate::db::TaskKind::Epic;
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    let mut child = seed_task(&app, "Child", TaskStatus::Done);
+    child.parent_id = Some(epic.id.clone());
+    app.state.db.as_ref().unwrap().update_task(&child).unwrap();
+    // A second, unfinished child keeps the epic open.
+    let mut open_child = seed_task(&app, "Open child", TaskStatus::Running);
+    open_child.parent_id = Some(epic.id.clone());
+    app.state.db.as_ref().unwrap().update_task(&open_child).unwrap();
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+
+    press_key(&mut app, KeyCode::Char('X'));
+    let popup = app.state.archive_confirm_popup.clone().expect("archive popup");
+    assert_eq!(popup.ids.len(), 2, "{:?}", popup.ids);
+    press_key(&mut app, KeyCode::Char('y'));
+
+    let ids: Vec<&str> = app.state.board.tasks.iter().map(|t| t.id.as_str()).collect();
+    assert!(ids.contains(&running.id.as_str()));
+    assert!(ids.contains(&child.id.as_str()));
+    assert!(ids.contains(&epic.id.as_str()));
+    assert_eq!(ids.len(), 4);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn capital_x_with_nothing_archivable_warns() {
+    let mut app = make_test_app();
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+    press_key(&mut app, KeyCode::Char('X'));
+    assert!(app.state.archive_confirm_popup.is_none());
+    let (msg, _) = app.state.warning_message.clone().expect("warning");
+    assert_eq!(msg, "Nothing to archive");
+}
+
+// --- Task search scoring ---
+
+#[test]
+fn search_matches_title_description_and_id_prefix() {
+    let mut t = Task::new("Fix login bug", "claude", "p");
+    t.id = "abcd1234-0000".to_string();
+    t.description = Some("Users get a 500 on the OAuth callback".to_string());
+
+    let (_, via) = task_match_score(&t, "login").unwrap();
+    assert_eq!(via, TaskMatchVia::Title);
+    let (_, via) = task_match_score(&t, "oauth callback").unwrap();
+    assert_eq!(via, TaskMatchVia::Description);
+    let (_, via) = task_match_score(&t, "abcd12").unwrap();
+    assert_eq!(via, TaskMatchVia::Id);
+    assert!(task_match_score(&t, "zzzz").is_none());
+}
+
+#[test]
+fn search_ignores_an_id_prefix_shorter_than_four() {
+    let mut t = Task::new("Unrelated", "claude", "p");
+    t.id = "abcd1234".to_string();
+    assert!(task_match_score(&t, "abc").is_none());
+}
+
+#[test]
+fn search_description_is_substring_not_fuzzy() {
+    let mut t = Task::new("Unrelated", "claude", "p");
+    t.description = Some("a long description with many letters".to_string());
+    // Every letter appears in order, but not as one run.
+    assert!(task_match_score(&t, "zqx").is_none());
+    assert!(task_match_score(&t, "dsc").is_none());
+}
+
+#[test]
+fn search_ranks_id_over_title_over_description() {
+    let mut by_desc = Task::new("Other", "claude", "p");
+    by_desc.description = Some("needs login rework".to_string());
+    let by_title = Task::new("login page", "claude", "p");
+    let mut by_id = Task::new("Third", "claude", "p");
+    by_id.id = "logi-1234".to_string();
+
+    let d = task_match_score(&by_desc, "logi").unwrap().0;
+    let t = task_match_score(&by_title, "logi").unwrap().0;
+    let i = task_match_score(&by_id, "logi").unwrap().0;
+    assert!(i > t && t > d, "id {i}, title {t}, description {d}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn search_popup_finds_a_task_by_description() {
+    let mut app = make_test_app();
+    let db = app.state.db.as_ref().unwrap();
+    let mut t = Task::new("Card", "claude", "test-project");
+    t.description = Some("rotate the signing keys".to_string());
+    db.create_task(&t).unwrap();
+    app.refresh_tasks().unwrap();
+
+    press_key(&mut app, KeyCode::Char('/'));
+    type_str(&mut app, "signing");
+    let search = app.state.task_search.as_ref().unwrap();
+    assert_eq!(search.matches.len(), 1);
+    assert_eq!(search.matches[0].id, t.id);
+    assert_eq!(search.matches[0].via, TaskMatchVia::Description);
+    assert!(app.draw().is_ok());
 }
 
 // --- Quit ---
@@ -18599,6 +18796,42 @@ fn the_board_draws_an_epic_lane_with_its_progress() {
 
 #[test]
 #[cfg(feature = "test-mocks")]
+fn the_epic_lane_header_shows_the_epic_phase_status() {
+    let mut app = make_test_app();
+    let mut epic = store_epic(&mut app, "Payments");
+    epic.session_name = Some("proj:payments".to_string());
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    store_child(&mut app, "Card form", &epic, TaskStatus::Done);
+    store_child(&mut app, "Refunds", &epic, TaskStatus::Review);
+    app.refresh_tasks().unwrap();
+    app.state
+        .phase_status_cache
+        .insert(epic.id.clone(), (PhaseStatus::Blocked, Instant::now()));
+    app.draw().unwrap();
+    let text = rendered_text(&app);
+    assert!(text.contains("\u{25c6} Payments"), "{text}");
+    assert!(text.contains("1/2 done"), "{text}");
+    assert!(text.contains("? Blocked"), "{text}");
+    assert!(!text.contains("session open"), "{text}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_epic_lane_header_says_session_open_until_a_status_is_known() {
+    let mut app = make_test_app();
+    let mut epic = store_epic(&mut app, "Payments");
+    epic.session_name = Some("proj:payments".to_string());
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    store_child(&mut app, "Card form", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.state.phase_status_cache.remove(&epic.id);
+    app.draw().unwrap();
+    let text = rendered_text(&app);
+    assert!(text.contains("session open"), "{text}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
 fn a_new_task_in_an_epic_lane_is_filed_under_that_epic() {
     let mut app = make_test_app();
     let epic = store_epic(&mut app, "Payments");
@@ -19412,6 +19645,557 @@ fn removing_the_first_repo_lands_on_the_workspace_header() {
         ProjectKind::Workspace
     );
     assert_eq!(app.state.repo_filter, None);
+}
+
+/// `F` with the sidebar focused starts a sync for the selected row's scope —
+/// the footer offers `[F] sync` there, so it must not be swallowed. The repos
+/// have no remote, so the threads end in `Skipped` without touching a network.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn f_with_the_sidebar_focused_syncs_the_selected_rows_repos() {
+    let _data = redirect_data_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    let mut tmux = MockTmuxOperations::new();
+    tmux.expect_has_session().returning(|_| true);
+    tmux.expect_window_exists().returning(|_| Ok(false));
+    let mut app = App::new_for_test(
+        Some(root.clone()),
+        Arc::new(tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    app.state
+        .global_db
+        .upsert_project(&crate::db::Project::new("ws", root.to_string_lossy()))
+        .unwrap();
+    app.refresh_projects().unwrap();
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+
+    // The workspace row: every repo.
+    app.state.selected_project = app
+        .state
+        .projects
+        .iter()
+        .position(|p| p.kind == ProjectKind::Workspace)
+        .unwrap();
+    app.handle_normal_key(KeyCode::Char('F')).unwrap();
+    let popup = app.state.sync_popup.as_ref().expect("F opens the overlay");
+    assert!(popup.visible);
+    let names: Vec<&str> = popup.rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["api", "web"]);
+    assert!(app.state.sidebar_focused, "the sidebar keeps focus");
+
+    // A repo row: that repo only. Moving the cursor narrows the board.
+    app.state.sync_popup = None;
+    app.handle_normal_key(KeyCode::Char('j')).unwrap();
+    assert_eq!(
+        app.state.projects[app.state.selected_project].kind,
+        ProjectKind::Repo("api".to_string())
+    );
+    app.handle_normal_key(KeyCode::Char('F')).unwrap();
+    let popup = app.state.sync_popup.as_ref().expect("F opens the overlay");
+    let names: Vec<&str> = popup.rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["api"]);
+}
+
+/// Draw the `F` overlay alone on a `w`×`h` terminal.
+#[cfg(feature = "test-mocks")]
+fn render_sync_popup(popup: &crate::tui::sync::SyncPopup, w: u16, h: u16) -> String {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("terminal");
+    let theme = crate::config::ThemeConfig::default();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            App::draw_sync_popup(popup, frame, area, &theme);
+        })
+        .expect("draw");
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(w as usize)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A workspace can hold more repos than a terminal has lines: the overlay
+/// keeps its title, progress line and keys on screen and scrolls the rows.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_sync_overlay_scrolls_a_workspace_taller_than_the_terminal() {
+    use crate::git::SyncOutcome;
+    use crate::tui::sync::{SyncPopup, SyncRow, SyncRowState};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rows = (0..67)
+        .map(|i| SyncRow {
+            name: format!("repo-{i:02}"),
+            base: "main".to_string(),
+            state: SyncRowState::Running,
+        })
+        .collect();
+    let mut popup = SyncPopup::with_receiver(rows, rx);
+    tx.send((0, SyncOutcome::FastForwarded(2))).unwrap();
+    tx.send((
+        1,
+        SyncOutcome::FetchedOnly("x".repeat(300)),
+    ))
+    .unwrap();
+    popup.pump();
+
+    let screen = render_sync_popup(&popup, 80, 24);
+    assert!(screen.contains(" Sync repos "), "{screen}");
+    assert!(screen.contains("2/67 done"), "{screen}");
+    assert!(screen.contains("repo-00"), "{screen}");
+    assert!(screen.contains("\u{2193}"), "{screen}");
+    assert!(screen.contains("j/k scroll"), "{screen}");
+    assert!(screen.contains("Esc hide"), "{screen}");
+    assert!(!screen.contains("repo-66"), "{screen}");
+    // The long reason is cut, not wrapped onto the next row's line.
+    assert!(screen.contains("repo-02"), "{screen}");
+
+    let max = popup.max_scroll.get();
+    assert!(max > 0);
+    popup.scroll = max;
+    let screen = render_sync_popup(&popup, 80, 24);
+    assert!(screen.contains("repo-66"), "{screen}");
+    assert!(!screen.contains("repo-00"), "{screen}");
+    assert!(screen.contains("\u{2191}"), "{screen}");
+    assert!(screen.contains("Esc hide"), "{screen}");
+}
+
+/// The overlay's scroll keys move within the last frame's bounds; close keys
+/// still close.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn sync_overlay_keys_scroll_within_bounds() {
+    use crate::tui::sync::{SyncPopup, SyncRow, SyncRowState};
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    let mut app = App::new_for_test(
+        None,
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let rows = (0..30)
+        .map(|i| SyncRow {
+            name: format!("r{i}"),
+            base: "main".to_string(),
+            state: SyncRowState::Running,
+        })
+        .collect();
+    let popup = SyncPopup::with_receiver(rows, rx);
+    popup.max_scroll.set(10);
+    app.state.sync_popup = Some(popup);
+    let scroll = |app: &App| app.state.sync_popup.as_ref().unwrap().scroll;
+    let key = |c| KeyEvent::from(c);
+
+    app.handle_sync_popup_key(key(KeyCode::Char('k'))).unwrap();
+    assert_eq!(scroll(&app), 0);
+    app.handle_sync_popup_key(key(KeyCode::Char('j'))).unwrap();
+    assert_eq!(scroll(&app), 1);
+    app.handle_sync_popup_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(scroll(&app), 10);
+    app.handle_sync_popup_key(key(KeyCode::Char('j'))).unwrap();
+    assert_eq!(scroll(&app), 10);
+    app.handle_sync_popup_key(key(KeyCode::Char('g'))).unwrap();
+    assert_eq!(scroll(&app), 0);
+    app.handle_sync_popup_key(key(KeyCode::Char('G'))).unwrap();
+    assert_eq!(scroll(&app), 10);
+
+    // Still running: Esc hides rather than drops.
+    app.handle_sync_popup_key(key(KeyCode::Esc)).unwrap();
+    assert!(app.state.sync_popup.as_ref().is_some_and(|p| !p.visible));
+}
+
+// --- Repository history (`L`) ---
+
+#[test]
+fn history_line_parts_split_hash_refs_and_subject() {
+    let line = "abc1234 (HEAD -> main, origin/main) Fix the thing (again)";
+    let parts = history_line_parts(line);
+    assert_eq!(
+        parts,
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Refs, " (HEAD -> main, origin/main)"),
+            (HistoryPart::Subject, " Fix the thing (again)"),
+        ]
+    );
+    assert_eq!(parts.iter().map(|(_, t)| *t).collect::<String>(), line);
+
+    assert_eq!(
+        history_line_parts("abc1234 Plain subject (x)"),
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Subject, " Plain subject (x)"),
+        ]
+    );
+    assert_eq!(
+        history_line_parts("abc1234 (tag: v1)"),
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Refs, " (tag: v1)"),
+        ]
+    );
+    assert_eq!(
+        history_line_parts("(no commits)")[0].0,
+        HistoryPart::Hash
+    );
+    assert!(history_line_parts("").iter().all(|(_, t)| t.is_empty()));
+}
+
+#[test]
+fn every_sidebar_row_offers_the_history_key() {
+    for row in SIDEBAR_ROWS {
+        assert!(sidebar_footer_text(row).contains("[L] log"), "{row:?}");
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+fn app_with_history_mock(rows: Vec<ProjectInfo>, expected: PathBuf) -> App {
+    let mut app = make_test_app();
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_log()
+        .withf(move |p, n| p == expected.as_path() && *n == REPO_HISTORY_COMMITS)
+        .times(1)
+        .returning(|_, _| "abc1234 (HEAD -> main) Initial commit".to_string());
+    app.state.git_ops = Arc::new(mock_git);
+    app.state.projects = rows;
+    app
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn sidebar_history_key_opens_the_project_log() {
+    let mut app = app_with_history_mock(
+        vec![ProjectInfo {
+            name: "proj".into(),
+            path: "/tmp/proj".into(),
+            kind: ProjectKind::Project,
+        }],
+        PathBuf::from("/tmp/proj"),
+    );
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 0;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    let popup = app.state.diff_popup.as_ref().expect("history popup");
+    assert_eq!(popup.kind, TextPopupKind::History);
+    assert_eq!(popup.title, "proj");
+    assert!(popup.diff_content.contains("Initial commit"));
+
+    // Keys go to the popup; Esc closes it and leaves the sidebar focused.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.diff_popup.is_none());
+    assert!(app.state.sidebar_focused);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn sidebar_history_key_on_a_repo_row_reads_the_repo_beneath_the_workspace() {
+    let mut app = app_with_history_mock(
+        vec![
+            ProjectInfo {
+                name: "ws".into(),
+                path: "/tmp/ws".into(),
+                kind: ProjectKind::Workspace,
+            },
+            ProjectInfo {
+                name: "api".into(),
+                path: "/tmp/ws".into(),
+                kind: ProjectKind::Repo("services/api".into()),
+            },
+        ],
+        PathBuf::from("/tmp/ws/services/api"),
+    );
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 1;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    let popup = app.state.diff_popup.as_ref().expect("history popup");
+    assert_eq!(popup.title, "services/api");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn history_key_on_a_workspace_that_is_not_a_repo_warns() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut app = make_test_app();
+    // A strict mock: any `log` call panics.
+    app.state.git_ops = Arc::new(MockGitOperations::new());
+    app.state.projects = vec![ProjectInfo {
+        name: "ws".into(),
+        path: dir.path().to_string_lossy().to_string(),
+        kind: ProjectKind::Workspace,
+    }];
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 0;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    assert!(app.state.diff_popup.is_none());
+    let (msg, _) = app.state.warning_message.as_ref().expect("warning");
+    assert!(msg.contains("repository row"), "{msg}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_history_key_opens_and_draws_the_log() {
+    let mut app = App::new_for_test(
+        None,
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_log()
+        .withf(|p, _| p == std::path::Path::new("/tmp/proj-b"))
+        .times(1)
+        .returning(|_, _| "abc1234 (HEAD -> main) Initial commit".to_string());
+    app.state.git_ops = Arc::new(mock_git);
+    app.state.projects = ["proj-a", "proj-b"]
+        .iter()
+        .map(|n| ProjectInfo {
+            name: n.to_string(),
+            path: format!("/tmp/{n}"),
+            kind: ProjectKind::Project,
+        })
+        .collect();
+    app.state.show_project_list = true;
+    app.state.selected_project = 1;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    assert!(app.state.diff_popup.is_some());
+
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("History: proj-b"), "{screen}");
+    assert!(screen.contains("Initial commit"), "{screen}");
+
+    // Esc closes the popup only; the project list stays open.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.diff_popup.is_none());
+    assert!(app.state.show_project_list);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_footer_shows_a_warning() {
+    let mut app = app_with_projects(1);
+    app.state.show_project_list = true;
+    app.state.warning_message = Some(("History works on a repository row".into(), Instant::now()));
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("History works on a repository row"), "{screen}");
+}
+
+
+// ── the `b` file browser ─────────────────────────────────────────────────────
+
+/// An app on `project` whose `list_files` returns `paths` and records the
+/// directory it was asked to list.
+#[cfg(feature = "test-mocks")]
+fn file_browser_app(
+    project: &Path,
+    paths: &[&str],
+) -> (App, std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>) {
+    let listed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = listed.clone();
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    let mut git = MockGitOperations::new();
+    git.expect_list_files().returning(move |root| {
+        seen.lock().unwrap().push(root.to_path_buf());
+        paths.clone()
+    });
+    let mut tmux = MockTmuxOperations::new();
+    tmux.expect_window_exists().returning(|_| Ok(false));
+    tmux.expect_has_session().returning(|_| false);
+    let app = App::new_for_test(
+        Some(project.to_path_buf()),
+        Arc::new(tmux),
+        Arc::new(git),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    (app, listed)
+}
+
+#[cfg(feature = "test-mocks")]
+fn test_workspace(root: &Path, rels: &[&str]) -> crate::workspace::Workspace {
+    crate::workspace::Workspace {
+        root: root.to_path_buf(),
+        repos: rels
+            .iter()
+            .map(|r| crate::workspace::RepoEntry {
+                rel: r.to_string(),
+                name: r.rsplit('/').next().unwrap().to_string(),
+                root: root.join(r),
+            })
+            .collect(),
+        warnings: Vec::new(),
+    }
+}
+
+/// `b` lists the project, `Enter` on a file shows it, `Esc` goes back to the
+/// tree with the cursor where it was, `q` closes.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn f_opens_the_project_files_and_enter_views_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "first line\nsecond line\n").unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["src/main.rs", "notes.txt"]);
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert_eq!(*listed.lock().unwrap(), [dir.path().to_path_buf()]);
+    app.draw().unwrap();
+    let screen = rendered_text(&app);
+    assert!(screen.contains("src/"), "{screen}");
+    assert!(screen.contains("notes.txt"), "{screen}");
+
+    app.handle_key(key(KeyCode::Char('j'))).unwrap();
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    let browser = app.state.file_browser.as_ref().expect("still open");
+    let view = browser.viewer.as_ref().expect("viewer open");
+    assert_eq!(view.lines, ["first line", "second line"]);
+    app.draw().unwrap();
+    assert!(rendered_text(&app).contains("second line"));
+
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    let browser = app.state.file_browser.as_ref().expect("back on the tree");
+    assert!(browser.viewer.is_none());
+    assert_eq!(browser.selected_file().as_deref(), Some("notes.txt"));
+
+    app.handle_key(key(KeyCode::Char('q'))).unwrap();
+    assert!(app.state.file_browser.is_none());
+}
+
+/// While the filter is being typed, `q` and `j` are text, not commands.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_filter_takes_letters_that_the_tree_binds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &["jq.rs", "other.rs"]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    app.handle_key(key(KeyCode::Char('/'))).unwrap();
+    app.handle_key(key(KeyCode::Char('j'))).unwrap();
+    app.handle_key(key(KeyCode::Char('q'))).unwrap();
+    app.handle_key(key_event(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .unwrap();
+    let browser = app.state.file_browser.as_ref().expect("q did not close");
+    assert_eq!(browser.filter.as_ref().unwrap().query, "jq", "a chord is not text");
+    assert_eq!(browser.match_count(), 1);
+
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    let browser = app.state.file_browser.as_ref().expect("Esc cancels the filter only");
+    assert!(browser.filter.is_none());
+}
+
+/// A listed path that is not a regular file (a directory here; a FIFO behind
+/// a symlink in the wild) is never read: reading a FIFO would block the UI.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_listed_path_that_is_not_a_regular_file_shows_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &["sub"]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    let view = app.state.file_browser.as_ref().unwrap().viewer.as_ref().unwrap();
+    assert_eq!(view.note.as_deref(), Some("not a regular file — not shown"));
+    assert!(view.lines.is_empty());
+}
+
+/// A file that cannot be read opens with a note instead of failing.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_listed_file_missing_on_disk_shows_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &["gone.rs"]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    let view = app.state.file_browser.as_ref().unwrap().viewer.as_ref().unwrap();
+    assert!(view.note.as_deref().unwrap().starts_with("cannot read"));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_empty_listing_warns_instead_of_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &[]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert!(app.state.file_browser.is_none());
+    let (msg, _) = app.state.warning_message.as_ref().expect("a warning");
+    assert!(msg.contains("no files"), "{msg}");
+}
+
+/// On a workspace board the selected repo row is browsed — never the
+/// workspace root, which is not a git toplevel.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn on_a_workspace_f_browses_the_selected_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.workspace = Some(test_workspace(dir.path(), &["api", "libs/web"]));
+    app.state.repo_filter = Some("libs/web".to_string());
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert_eq!(*listed.lock().unwrap(), [dir.path().join("libs/web")]);
+    assert_eq!(app.state.file_browser.as_ref().unwrap().label, "libs/web");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn on_a_workspace_with_no_repo_selected_f_browses_the_first_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.workspace = Some(test_workspace(dir.path(), &["api", "web"]));
+    app.state.repo_filter = None;
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert_eq!(*listed.lock().unwrap(), [dir.path().join("api")]);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_workspace_with_no_repos_warns_and_lists_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.workspace = Some(test_workspace(dir.path(), &[]));
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert!(app.state.file_browser.is_none());
+    assert!(listed.lock().unwrap().is_empty());
+    assert!(app.state.warning_message.is_some());
+}
+
+/// `b` works with the sidebar focused, on the repo its cursor is on.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn f_works_from_the_sidebar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert!(app.state.file_browser.is_some());
+    assert_eq!(listed.lock().unwrap().len(), 1);
 }
 
 // =============================================================================

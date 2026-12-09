@@ -43,6 +43,11 @@ pub trait GitOperations: Send + Sync {
     /// Get diff stats from main branch
     fn diff_stat_from_main(&self, worktree_path: &Path) -> String;
 
+    /// The latest `limit` commits on the current branch, one per line with
+    /// ref names. When git refuses (an unborn branch, not a repository) the
+    /// text says why, so a reader is never shown an empty list unexplained.
+    fn log(&self, repo_path: &Path, limit: usize) -> String;
+
     /// Stage all changes
     fn add_all(&self, worktree_path: &Path) -> Result<()>;
 
@@ -197,6 +202,40 @@ impl GitOperations for RealGitOps {
             .unwrap_or_default()
     }
 
+    fn log(&self, repo_path: &Path, limit: usize) -> String {
+        let limit = limit.to_string();
+        let output = std::process::Command::new("git")
+            .current_dir(repo_path)
+            .args([
+                "log",
+                "-n",
+                &limit,
+                "--oneline",
+                "--decorate",
+                "--no-color",
+            ])
+            .output();
+        match output {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout).trim_end().to_string();
+                if text.is_empty() {
+                    "(no commits)".to_string()
+                } else {
+                    text
+                }
+            }
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if err.is_empty() {
+                    "(git log failed)".to_string()
+                } else {
+                    err
+                }
+            }
+            Err(e) => format!("(could not run git: {e})"),
+        }
+    }
+
     fn add_all(&self, worktree_path: &Path) -> Result<()> {
         std::process::Command::new("git")
             .current_dir(worktree_path)
@@ -287,11 +326,15 @@ impl GitOperations for RealGitOps {
     fn list_files(&self, project_path: &Path) -> Vec<String> {
         std::process::Command::new("git")
             .current_dir(project_path)
-            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            // `-z`: paths verbatim, NUL-separated. Without it git C-quotes any
+            // path with a non-ASCII byte, quote or newline (`core.quotePath`),
+            // and the quoted form names no file on disk.
+            .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
             .output()
             .map(|o| {
                 String::from_utf8_lossy(&o.stdout)
-                    .lines()
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
                     .map(String::from)
                     .collect()
             })
