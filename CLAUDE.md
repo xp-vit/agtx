@@ -457,6 +457,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `J` | Sidebar, on a workspace's repo row: join that repo's own board into the workspace (asks first) |
 | `x` | Sidebar, on a workspace's repo row: remove that repo from the workspace board (asks first; config only) |
 | `a` | Sidebar, on a workspace's rows: add an undeclared child repo to the workspace board |
+| `L` | Sidebar: show the row's repo history — last 20 commits on its current branch (a workspace row only if it is itself a git toplevel) |
 | `q` | Quit |
 
 ### Dashboard Mode (`agtx -g`, or launched outside a git repo)
@@ -466,6 +467,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `n` | Adopt the current directory as a project (must be a git repo) and open it |
 | `j/k` or arrows | Navigate the project list |
 | `Enter` | Open the selected project |
+| `L` | Show the selected project's recent commits (read-only popup) |
 | `Esc` | Close the project list |
 | `q` | Quit |
 
