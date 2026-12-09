@@ -5586,6 +5586,7 @@ fn app_with_projects(n: usize) -> App {
         .map(|i| ProjectInfo {
             name: format!("proj-{i:02}"),
             path: format!("/tmp/proj-{i:02}"),
+            kind: ProjectKind::Project,
         })
         .collect();
     app
