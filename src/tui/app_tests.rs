@@ -68,7 +68,7 @@ fn styled_footer_emphasizes_shortcuts_without_changing_text() {
 
 #[test]
 fn footer_groups_related_shortcuts() {
-    let text = build_footer_text(None, false, 1, false, false);
+    let text = build_footer_text(None, false, 1, false, false, false);
     assert!(text.contains("[d] diff  ·  [m] run"), "{text}");
     assert!(text.contains("·  [?] help  [q] quit"), "{text}");
 }
@@ -78,18 +78,40 @@ fn footer_groups_related_shortcuts() {
 /// happened to be last.
 #[test]
 fn every_footer_fits_a_narrow_terminal() {
-    for cyclic in [false, true] {
-        for fullscreen in [false, true] {
-            for column in 0..=4 {
-                let text = build_footer_text(None, false, column, cyclic, fullscreen);
-                assert!(
-                    text.chars().count() <= 120,
-                    "column {column} is {} chars: {text}",
-                    text.chars().count()
-                );
+    for workspace in [false, true] {
+        for cyclic in [false, true] {
+            for fullscreen in [false, true] {
+                for column in 0..=4 {
+                    let text =
+                        build_footer_text(None, false, column, cyclic, fullscreen, workspace);
+                    assert!(
+                        text.chars().count() <= 120,
+                        "column {column} is {} chars: {text}",
+                        text.chars().count()
+                    );
+                }
             }
         }
+        let text = build_footer_text(None, true, 0, false, false, workspace);
+        assert!(text.chars().count() <= 120, "sidebar: {text}");
     }
+    let epic = with_sync_hint(EPIC_FOOTER, true);
+    assert!(epic.chars().count() <= 120, "epic: {epic}");
+}
+
+/// `F` is advertised on a workspace board, beside help, and nowhere else.
+#[test]
+fn workspace_footers_advertise_sync() {
+    for sidebar in [false, true] {
+        for column in 0..=4 {
+            let ws = build_footer_text(None, sidebar, column, false, false, true);
+            assert!(ws.contains("[F] sync  [?] help"), "column {column}: {ws}");
+            let single = build_footer_text(None, sidebar, column, false, false, false);
+            assert!(!single.contains("[F]"), "column {column}: {single}");
+        }
+    }
+    assert!(with_sync_hint(EPIC_FOOTER, true).contains("[F] sync"));
+    assert!(!build_footer_text(Some(WizardStep::Title), false, 0, false, false, true).contains("[F]"));
 }
 
 /// Whatever else it drops, it always says how to find the rest.
@@ -97,11 +119,11 @@ fn every_footer_fits_a_narrow_terminal() {
 fn every_footer_points_at_the_help_overlay() {
     for cyclic in [false, true] {
         for column in 0..=4 {
-            let text = build_footer_text(None, false, column, cyclic, false);
+            let text = build_footer_text(None, false, column, cyclic, false, false);
             assert!(text.contains("[?] help"), "column {column}: {text}");
         }
     }
-    assert!(build_footer_text(None, true, 0, false, false).contains("[?] help"));
+    assert!(build_footer_text(None, true, 0, false, false, false).contains("[?] help"));
 }
 
 /// Test that generate_pr_description correctly combines git diff and agent-generated text
@@ -1787,7 +1809,7 @@ fn test_build_highlighted_text_path_is_entire_line() {
 
 #[test]
 fn test_footer_text_sidebar_focused() {
-    let text = build_footer_text(None, true, 0, false, false);
+    let text = build_footer_text(None, true, 0, false, false, false);
     assert!(text.contains("[j/k] navigate"));
     assert!(text.contains("[e] hide"));
     assert!(text.contains("[E] active task"));
@@ -1796,7 +1818,7 @@ fn test_footer_text_sidebar_focused() {
 
 #[test]
 fn test_footer_text_backlog_column() {
-    let text = build_footer_text(None, false, 0, false, false);
+    let text = build_footer_text(None, false, 0, false, false, false);
     assert!(text.contains("[M] run"));
     assert!(text.contains("[m] plan"));
     assert!(!text.contains("[r] move left"));
@@ -1804,7 +1826,7 @@ fn test_footer_text_backlog_column() {
 
 #[test]
 fn test_footer_text_planning_column() {
-    let text = build_footer_text(None, false, 1, false, false);
+    let text = build_footer_text(None, false, 1, false, false, false);
     assert!(text.contains("[m] run"));
     assert!(!text.contains("[M] run"));
     assert!(!text.contains("[r] move left"));
@@ -1812,7 +1834,7 @@ fn test_footer_text_planning_column() {
 
 #[test]
 fn test_footer_text_running_column() {
-    let text = build_footer_text(None, false, 2, false, false);
+    let text = build_footer_text(None, false, 2, false, false, false);
     assert!(text.contains("[r] back"));
     assert!(text.contains("[m] move"));
 }
@@ -1821,7 +1843,7 @@ fn test_footer_text_running_column() {
 fn test_footer_text_fullscreen_on_enter_hides_ctrl_f() {
     // Columns 1-3 should hide [C-f] when fullscreen_on_enter is true
     for col in 1..=3 {
-        let text = build_footer_text(None, false, col, false, true);
+        let text = build_footer_text(None, false, col, false, true, false);
         assert!(
             !text.contains("[C-f]"),
             "Column {} should hide [C-f] when fullscreen_on_enter=true",
@@ -1830,7 +1852,7 @@ fn test_footer_text_fullscreen_on_enter_hides_ctrl_f() {
     }
     // And show it when false
     for col in 1..=3 {
-        let text = build_footer_text(None, false, col, false, false);
+        let text = build_footer_text(None, false, col, false, false, false);
         assert!(
             text.contains("[C-f]"),
             "Column {} should show [C-f] when fullscreen_on_enter=false",
@@ -1841,14 +1863,14 @@ fn test_footer_text_fullscreen_on_enter_hides_ctrl_f() {
 
 #[test]
 fn test_footer_text_review_column() {
-    let text = build_footer_text(None, false, 3, false, false);
+    let text = build_footer_text(None, false, 3, false, false, false);
     assert!(text.contains("[r] back"));
     assert!(text.contains("[m] move"));
 }
 
 #[test]
 fn test_footer_text_review_column_cyclic() {
-    let text = build_footer_text(None, false, 3, true, false);
+    let text = build_footer_text(None, false, 3, true, false, false);
     assert!(text.contains("[p] next phase"));
     assert!(text.contains("[r] resume"));
     assert!(text.contains("[m] done"));
@@ -1856,7 +1878,7 @@ fn test_footer_text_review_column_cyclic() {
 
 #[test]
 fn test_footer_text_done_column() {
-    let text = build_footer_text(None, false, 4, false, false);
+    let text = build_footer_text(None, false, 4, false, false, false);
     assert!(!text.contains("[m] move"));
     assert!(!text.contains("[r]"));
     assert!(!text.contains("[d] diff"));
@@ -1864,14 +1886,14 @@ fn test_footer_text_done_column() {
 
 #[test]
 fn test_footer_text_input_title() {
-    let text = build_footer_text(Some(WizardStep::Title), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Title), false, 0, false, false, false);
     assert!(text.contains("Enter task title"));
     assert!(text.contains("[Esc] cancel"));
 }
 
 #[test]
 fn test_footer_text_input_description() {
-    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false, false);
     assert!(text.contains("[#] files"));
     assert!(text.contains("[/] skills"));
     assert!(text.contains("[!] tasks"));
@@ -3008,7 +3030,7 @@ fn test_install_plugin_none_clears_config() {
 
 #[test]
 fn test_footer_text_backlog_includes_research() {
-    let text = build_footer_text(None, false, 0, false, false);
+    let text = build_footer_text(None, false, 0, false, false, false);
     assert!(text.contains("[R] research"));
 }
 
@@ -4045,7 +4067,7 @@ fn test_determine_phase_variant_review_passthrough() {
 
 #[test]
 fn test_footer_text_review_non_cyclic_no_next_phase() {
-    let text = build_footer_text(None, false, 3, false, false);
+    let text = build_footer_text(None, false, 3, false, false, false);
     assert!(!text.contains("[p] next phase"));
     assert!(text.contains("[m] move"));
 }
@@ -7925,7 +7947,7 @@ fn test_invariant_long_buffer_with_prefix() {
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_footer_text_select_plugin() {
-    let text = build_footer_text(Some(WizardStep::Plugin), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Plugin), false, 0, false, false, false);
     assert!(text.contains("[j/k] select"));
     assert!(text.contains("[/] filter"));
     assert!(text.contains("Tab"));
@@ -7936,7 +7958,7 @@ fn test_footer_text_select_plugin() {
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_footer_text_description_shows_all_triggers() {
-    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false, false);
     assert!(
         text.contains("[#] files"),
         "Missing files trigger: {}",

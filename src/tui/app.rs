@@ -56,6 +56,18 @@ fn hex_to_color(hex: &str) -> Color {
 const EPIC_FOOTER: &str =
     "[o] new  [Enter] open  ·  [R] research  [s] split  [z] collapse  ·  [x] delete  [?] help  [q] quit";
 
+/// On a workspace board, advertise `F` (sync the repos) beside `[?] help`.
+///
+/// Only there: a workspace is where repos drift apart one by one, and a
+/// single-repo footer has no width to spare for a key used once a day.
+fn with_sync_hint(text: &str, workspace: bool) -> String {
+    if workspace {
+        text.replacen("[?] help", "[F] sync  [?] help", 1)
+    } else {
+        text.to_string()
+    }
+}
+
 /// Build footer help text based on current UI state
 fn build_footer_text(
     wizard_step: Option<WizardStep>,
@@ -63,13 +75,14 @@ fn build_footer_text(
     selected_column: usize,
     has_cyclic_plugin: bool,
     fullscreen_on_enter: bool,
+    workspace: bool,
 ) -> String {
     // Only the column-specific actions plus the two universal ones; the `?`
     // overlay carries the full list. One line has to survive a narrow terminal,
     // and a truncated footer silently hides whatever comes last.
     match wizard_step {
         None => {
-            if sidebar_focused {
+            let text = if sidebar_focused {
                 "[j/k] navigate  [Enter] board  [E] active task  ·  [e] hide  [?] help  [q] quit".to_string()
             } else {
                 let fullscreen = if fullscreen_on_enter {
@@ -87,7 +100,8 @@ fn build_footer_text(
                     3 => format!("[o] new  [Enter] open{fullscreen}  [d] diff  ·  [r] back  [m] move  ·  [?] help  [q] quit"),
                     _ => "[o] new  [Enter] open  [x] delete  ·  [?] help  [q] quit".to_string(),
                 }
-            }
+            };
+            with_sync_hint(&text, workspace)
         }
         // Every step advertises how to leave it in both directions. `Esc` is
         // the back key now, and only cancels from the first step — which is
@@ -2151,7 +2165,7 @@ impl App {
         let epic_focused = state.board.selected_task().map_or(false, |t| t.is_epic());
         let board_footer = if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused
         {
-            EPIC_FOOTER.to_string()
+            with_sync_hint(EPIC_FOOTER, state.workspace.is_some())
         } else {
             build_footer_text(
                 state.wizard_step(),
@@ -2159,6 +2173,7 @@ impl App {
                 state.board.selected_column,
                 has_cyclic_plugin,
                 state.config.fullscreen_on_enter,
+                state.workspace.is_some(),
             )
         };
         let (footer_text, footer_style) = if let Some((ref msg, created)) = state.warning_message {
@@ -8357,14 +8372,14 @@ impl App {
         }
     }
 
-    /// `F`: show the running sync, or start one. Never two at once — a second
-    /// `git fetch` on the same repo would only contend for its lock.
+    /// `F`: show the hidden sync (running, or finished and not yet looked at),
+    /// or start one. Never two at once — a second `git fetch` on the same repo
+    /// would only contend for its lock. A popup closed after finishing is
+    /// dropped, so a kept one is always one the user has not seen out.
     fn start_repo_sync(&mut self) {
         if let Some(popup) = self.state.sync_popup.as_mut() {
-            if !popup.finished() {
-                popup.visible = true;
-                return;
-            }
+            popup.visible = true;
+            return;
         }
         let targets = self.sync_targets();
         if targets.is_empty() {
