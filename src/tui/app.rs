@@ -53,6 +53,42 @@ fn hex_to_color(hex: &str) -> Color {
 const EPIC_FOOTER: &str =
     "[o] new  [Enter] open  ·  [R] research  [s] split  [z] collapse  ·  [x] delete  [?] help  [q] quit";
 
+/// The kind of sidebar row the cursor is on, as far as the footer cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarRow {
+    Project,
+    Workspace,
+    Repo,
+}
+
+impl SidebarRow {
+    fn of(kind: Option<&ProjectKind>) -> Self {
+        match kind {
+            Some(ProjectKind::Workspace) => SidebarRow::Workspace,
+            Some(ProjectKind::Repo(_)) => SidebarRow::Repo,
+            Some(ProjectKind::Project) | None => SidebarRow::Project,
+        }
+    }
+}
+
+/// The footer while the sidebar has focus. A workspace's rows offer the keys
+/// that edit its repository list — only the ones that act on that row: `a`
+/// on the header and on a repo, `x`/`J` on a repo. `[E] active task` gives
+/// way on those rows to keep the line short; `?` still lists it.
+fn sidebar_footer_text(row: SidebarRow) -> &'static str {
+    match row {
+        SidebarRow::Project => {
+            "[j/k] navigate  [Enter] board  [E] active task  ·  [e] hide  [?] help  [q] quit"
+        }
+        SidebarRow::Workspace => {
+            "[j/k] navigate  [Enter] board  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
+        }
+        SidebarRow::Repo => {
+            "[j/k] navigate  [Enter] board  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
+        }
+    }
+}
+
 /// Build footer help text based on current UI state
 fn build_footer_text(
     wizard_step: Option<WizardStep>,
@@ -67,7 +103,7 @@ fn build_footer_text(
     match wizard_step {
         None => {
             if sidebar_focused {
-                "[j/k] navigate  [Enter] board  [E] active task  ·  [e] hide  [?] help  [q] quit".to_string()
+                sidebar_footer_text(SidebarRow::Project).to_string()
             } else {
                 let fullscreen = if fullscreen_on_enter {
                     ""
@@ -895,9 +931,17 @@ struct RepoRemovePopup {
 #[derive(Debug, Clone)]
 struct RepoAddPopup {
     workspace_root: PathBuf,
-    candidates: Vec<String>,
+    /// Child repositories off the board: what can be picked.
+    repos: Vec<String>,
+    /// Child folders that are not git repositories: shown, not addable.
+    other_dirs: Vec<String>,
+    /// `repos` is unset, so discovery already lists every child repository.
+    auto_discovery: bool,
     selected: usize,
 }
+
+/// How many non-repository folders the add picker names before summarising.
+const REPO_ADD_OTHER_DIRS_SHOWN: usize = 8;
 
 /// State for trust-on-first-use confirmation popup
 #[derive(Debug, Clone)]
@@ -2107,6 +2151,9 @@ impl App {
         let board_footer =
             if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused {
                 EPIC_FOOTER.to_string()
+            } else if state.wizard_step().is_none() && state.sidebar_focused {
+                let kind = state.projects.get(state.selected_project).map(|p| &p.kind);
+                sidebar_footer_text(SidebarRow::of(kind)).to_string()
             } else {
                 build_footer_text(
                     state.wizard_step(),
@@ -2817,14 +2864,26 @@ impl App {
 
         if let Some(ref popup) = state.repo_add_popup {
             let accent = hex_to_color(&state.config.theme.color_accent);
+            let dimmed = hex_to_color(&state.config.theme.color_dimmed);
             let mut lines: Vec<Line<'static>> = vec![
                 Line::from(Span::styled(
                     "Add a repository to this workspace's board".to_string(),
                     Style::default().fg(Color::White).bold(),
                 )),
+                Line::from(Span::styled(
+                    format!("in {}", popup.workspace_root.display()),
+                    Style::default().fg(dimmed),
+                )),
                 Line::from(String::new()),
             ];
-            for (i, rel) in popup.candidates.iter().enumerate() {
+            if popup.repos.is_empty() {
+                lines.push(Line::from(if popup.auto_discovery {
+                    "`repos` is unset — every child repository is already on the board.".to_string()
+                } else {
+                    "No child repository is missing from the board.".to_string()
+                }));
+            }
+            for (i, rel) in popup.repos.iter().enumerate() {
                 lines.push(if i == popup.selected {
                     Line::from(Span::styled(
                         format!("> {rel}"),
@@ -2836,9 +2895,36 @@ impl App {
                     Line::from(format!("  {rel}"))
                 });
             }
+            if !popup.other_dirs.is_empty() {
+                lines.push(Line::from(String::new()));
+                lines.push(Line::from(Span::styled(
+                    "Not git repositories (run `git init` there to add):".to_string(),
+                    Style::default().fg(dimmed),
+                )));
+                for rel in popup.other_dirs.iter().take(REPO_ADD_OTHER_DIRS_SHOWN) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {rel}"),
+                        Style::default().fg(dimmed),
+                    )));
+                }
+                let more = popup
+                    .other_dirs
+                    .len()
+                    .saturating_sub(REPO_ADD_OTHER_DIRS_SHOWN);
+                if more > 0 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  …and {more} more"),
+                        Style::default().fg(dimmed),
+                    )));
+                }
+            }
             lines.push(Line::from(String::new()));
             lines.push(Line::from(Span::styled(
-                "[Enter] add   [j/k] move   [Esc] cancel".to_string(),
+                if popup.repos.is_empty() {
+                    "[Esc] close".to_string()
+                } else {
+                    "[Enter] add   [j/k] move   [Esc] cancel".to_string()
+                },
                 Style::default().fg(accent),
             )));
             draw_text_popup(frame, area, " Add Repository ", lines);
@@ -4675,11 +4761,44 @@ impl App {
         let repos =
             crate::workspace::repos_after_removal(&popup.workspace_root, &config, &popup.rel)
                 .ok_or_else(|| anyhow::anyhow!("`{}` is not in the workspace", popup.rel))?;
-        self.write_workspace_repos(&popup.workspace_root, repos)
+        let root = popup.workspace_root.to_string_lossy().into_owned();
+        let removed_at = self
+            .state
+            .projects
+            .iter()
+            .position(|p| p.path == root && p.kind == ProjectKind::Repo(popup.rel.clone()));
+        let mut notes = self.write_workspace_repos(&popup.workspace_root, repos)?;
+        // The config is written by now: a failure to move the cursor is a
+        // note, not a failed removal.
+        if let Some(at) = removed_at {
+            if let Err(e) = self.select_row_above_removed(&root, at) {
+                notes.push(format!("selecting the row above failed: {e:#}"));
+            }
+        }
+        Ok(notes)
+    }
+
+    /// After a repository row at `removed_at` is gone, put the cursor on the
+    /// row that was above it — the previous repository, or the workspace's
+    /// header when the first one went — and narrow the board to match. The
+    /// rebuilt list would otherwise land on the header, because the removal
+    /// drops the repository filter it was found by.
+    fn select_row_above_removed(&mut self, workspace_path: &str, removed_at: usize) -> Result<()> {
+        let target = removed_at.saturating_sub(1);
+        let Some(row) = self.state.projects.get(target).cloned() else {
+            return Ok(());
+        };
+        if row.path != workspace_path || row.kind == ProjectKind::Project {
+            return Ok(());
+        }
+        self.state.selected_project = target;
+        self.switch_to_project_keep_sidebar(&row)
     }
 
     /// `a` on a workspace's sidebar row: pick a child repository its `repos`
-    /// list leaves out.
+    /// list leaves out. The picker always opens, so an empty list explains
+    /// itself, and child folders that are not git repositories are named
+    /// rather than silently missing.
     fn open_repo_add(&mut self, project: &ProjectInfo) {
         if let Some(msg) = self.repo_edit_refusal(project, "Add") {
             self.state.warning_message = Some((msg, Instant::now()));
@@ -4687,21 +4806,17 @@ impl App {
         }
         let workspace_root = PathBuf::from(&project.path);
         let config = ProjectConfig::load(&workspace_root).unwrap_or_default();
-        let message = if config.repos.is_none() {
-            "Add: every child repository is already on the board (`repos` is unset)"
-        } else {
-            let candidates = crate::workspace::undeclared_repos(&workspace_root, &config);
-            if !candidates.is_empty() {
-                self.state.repo_add_popup = Some(RepoAddPopup {
-                    workspace_root,
-                    candidates,
-                    selected: 0,
-                });
-                return;
-            }
-            "Add: no child repository is missing from the board"
-        };
-        self.state.warning_message = Some((message.to_string(), Instant::now()));
+        let (repos, other_dirs): (Vec<_>, Vec<_>) =
+            crate::workspace::unlisted_children(&workspace_root, &config)
+                .into_iter()
+                .partition(|c| c.is_repo);
+        self.state.repo_add_popup = Some(RepoAddPopup {
+            workspace_root,
+            repos: repos.into_iter().map(|c| c.rel).collect(),
+            other_dirs: other_dirs.into_iter().map(|c| c.rel).collect(),
+            auto_discovery: config.repos.is_none(),
+            selected: 0,
+        });
     }
 
     fn handle_repo_add_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
@@ -4710,7 +4825,7 @@ impl App {
         };
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
-                if popup.selected + 1 < popup.candidates.len() {
+                if popup.selected + 1 < popup.repos.len() {
                     popup.selected += 1;
                 }
             }
@@ -4722,7 +4837,7 @@ impl App {
                 let Some(popup) = self.state.repo_add_popup.take() else {
                     return Ok(());
                 };
-                let Some(rel) = popup.candidates.get(popup.selected).cloned() else {
+                let Some(rel) = popup.repos.get(popup.selected).cloned() else {
                     return Ok(());
                 };
                 let message = match self.add_repo_to_workspace(&popup.workspace_root, &rel) {

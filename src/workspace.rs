@@ -199,27 +199,50 @@ pub fn repos_after_removal(root: &Path, config: &ProjectConfig, rel: &str) -> Op
     }
 }
 
-/// Direct child repositories of the workspace that its `repos` list leaves
-/// out — what can be added. Non-hidden directories at the top of a git
-/// working tree, sorted. Empty when `repos` is unset: discovery already lists
-/// every child.
-pub fn undeclared_repos(root: &Path, config: &ProjectConfig) -> Vec<String> {
-    let Some(list) = &config.repos else {
-        return Vec::new();
-    };
-    let listed: Vec<String> = list.iter().map(|r| normalize_rel(r)).collect();
-    let mut names: Vec<String> = std::fs::read_dir(root)
+/// A direct child directory of a workspace that is not on its board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildDir {
+    pub rel: String,
+    /// At the top of a git working tree — only these can be added.
+    pub is_repo: bool,
+}
+
+/// Direct child directories of the workspace that are not on its board,
+/// sorted by name; hidden ones are skipped. With `repos` set, "on the board"
+/// means listed there; with it unset, discovery lists every child repository,
+/// so only the non-repository directories remain.
+pub fn unlisted_children(root: &Path, config: &ProjectConfig) -> Vec<ChildDir> {
+    let listed: Option<Vec<String>> = config
+        .repos
+        .as_ref()
+        .map(|list| list.iter().map(|r| normalize_rel(r)).collect());
+    let mut children: Vec<ChildDir> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .filter(|n| !n.starts_with('.'))
-        .filter(|n| !listed.contains(n))
-        .filter(|n| crate::git::is_git_toplevel(&root.join(n)))
+        .filter(|n| listed.as_ref().is_none_or(|l| !l.contains(n)))
+        .map(|rel| ChildDir {
+            is_repo: crate::git::is_git_toplevel(&root.join(&rel)),
+            rel,
+        })
+        .filter(|c| listed.is_some() || !c.is_repo)
         .collect();
-    names.sort();
-    names
+    children.sort_by(|a, b| a.rel.cmp(&b.rel));
+    children
+}
+
+/// Direct child repositories of the workspace that its `repos` list leaves
+/// out — what can be added. Empty when `repos` is unset: discovery already
+/// lists every child.
+pub fn undeclared_repos(root: &Path, config: &ProjectConfig) -> Vec<String> {
+    unlisted_children(root, config)
+        .into_iter()
+        .filter(|c| c.is_repo)
+        .map(|c| c.rel)
+        .collect()
 }
 
 /// The `repos` list with `rel` appended, unless an entry already names it.

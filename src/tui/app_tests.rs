@@ -107,6 +107,57 @@ fn every_footer_points_at_the_help_overlay() {
     assert!(build_footer_text(None, true, 0, false, false).contains("[?] help"));
 }
 
+const SIDEBAR_ROWS: [SidebarRow; 3] =
+    [SidebarRow::Project, SidebarRow::Workspace, SidebarRow::Repo];
+
+#[test]
+fn every_sidebar_footer_fits_and_points_at_help() {
+    for row in SIDEBAR_ROWS {
+        let text = sidebar_footer_text(row);
+        assert!(
+            text.chars().count() <= 120,
+            "{row:?} is {} chars: {text}",
+            text.chars().count()
+        );
+        assert!(text.contains("[?] help"), "{row:?}: {text}");
+        assert!(text.contains("[j/k] navigate"), "{row:?}: {text}");
+    }
+}
+
+/// The repo-list keys are offered only on the rows they act on.
+#[test]
+fn sidebar_footer_offers_the_repo_list_keys_per_row() {
+    let project = sidebar_footer_text(SidebarRow::Project);
+    assert!(!project.contains("[a]") && !project.contains("[x]") && !project.contains("[J]"));
+    assert_eq!(project, build_footer_text(None, true, 0, false, false));
+
+    let workspace = sidebar_footer_text(SidebarRow::Workspace);
+    assert!(workspace.contains("[a] add repo"), "{workspace}");
+    assert!(
+        !workspace.contains("[x]") && !workspace.contains("[J]"),
+        "{workspace}"
+    );
+
+    let repo = sidebar_footer_text(SidebarRow::Repo);
+    for k in ["[a] add repo", "[x] remove", "[J] join"] {
+        assert!(repo.contains(k), "{k}: {repo}");
+    }
+
+    assert_eq!(
+        SidebarRow::of(Some(&ProjectKind::Workspace)),
+        SidebarRow::Workspace
+    );
+    assert_eq!(
+        SidebarRow::of(Some(&ProjectKind::Repo("r".into()))),
+        SidebarRow::Repo
+    );
+    assert_eq!(
+        SidebarRow::of(Some(&ProjectKind::Project)),
+        SidebarRow::Project
+    );
+    assert_eq!(SidebarRow::of(None), SidebarRow::Project);
+}
+
 /// Test that generate_pr_description correctly combines git diff and agent-generated text
 #[test]
 #[cfg(feature = "test-mocks")]
@@ -19220,7 +19271,8 @@ fn x_then_n_changes_nothing() {
 }
 
 /// `a` offers the children an explicit list leaves out and appends the pick;
-/// on an auto-discovery workspace it says there is nothing to add.
+/// on an auto-discovery workspace the picker opens with nothing to pick and
+/// says why.
 #[test]
 #[cfg(feature = "test-mocks")]
 fn a_adds_an_undeclared_child_repo() {
@@ -19231,9 +19283,15 @@ fn a_adds_an_undeclared_child_repo() {
 
     let mut app = ws_sidebar_app(&root, None);
     app.handle_normal_key(KeyCode::Char('a')).unwrap();
-    assert!(app.state.repo_add_popup.is_none());
-    let msg = &app.state.warning_message.as_ref().unwrap().0;
-    assert!(msg.contains("already on the board"), "{msg}");
+    let popup = app.state.repo_add_popup.clone().expect("picker opens");
+    assert!(popup.repos.is_empty());
+    assert!(popup.auto_discovery);
+    app.handle_repo_add_key(key(KeyCode::Enter)).unwrap();
+    assert!(
+        app.state.repo_add_popup.is_none(),
+        "Enter closes an empty picker"
+    );
+    assert_eq!(ProjectConfig::load(&root).unwrap().repos, None);
 
     std::fs::write(
         root.join(".agtx/config.toml"),
@@ -19243,7 +19301,8 @@ fn a_adds_an_undeclared_child_repo() {
     let mut app = ws_sidebar_app(&root, Some("api"));
     app.handle_normal_key(KeyCode::Char('a')).unwrap();
     let popup = app.state.repo_add_popup.clone().expect("picker opens");
-    assert_eq!(popup.candidates, ["web"]);
+    assert_eq!(popup.repos, ["web"]);
+    assert!(!popup.auto_discovery);
     app.handle_repo_add_key(key(KeyCode::Enter)).unwrap();
     assert!(app.state.repo_add_popup.is_none());
     assert_eq!(
@@ -19255,4 +19314,75 @@ fn a_adds_an_undeclared_child_repo() {
         .projects
         .iter()
         .any(|p| p.kind == ProjectKind::Repo("web".to_string())));
+}
+
+/// A child folder that is not a git repository is named in the picker but
+/// cannot be picked.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_names_non_repository_folders_without_offering_them() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::write(
+        root.join(".agtx/config.toml"),
+        "workspace = true\nrepos = [\"api\", \"web\"]\n",
+    )
+    .unwrap();
+
+    let mut app = ws_sidebar_app(&root, None);
+    app.handle_normal_key(KeyCode::Char('a')).unwrap();
+    let popup = app.state.repo_add_popup.clone().expect("picker opens");
+    assert!(popup.repos.is_empty());
+    assert_eq!(popup.other_dirs, ["notes"]);
+    app.handle_repo_add_key(key(KeyCode::Enter)).unwrap();
+    assert!(app.state.repo_add_popup.is_none());
+    assert_eq!(
+        ProjectConfig::load(&root).unwrap().repos,
+        Some(vec!["api".to_string(), "web".to_string()])
+    );
+}
+
+/// After a removal the cursor stays on the row that was above the removed
+/// one, and the board narrows to it.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn removing_a_repo_keeps_the_cursor_on_the_row_above() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+
+    let mut app = ws_sidebar_app(&root, Some("web"));
+    app.handle_normal_key(KeyCode::Char('x')).unwrap();
+    app.handle_repo_remove_key(key(KeyCode::Char('y'))).unwrap();
+    let msg = &app.state.warning_message.as_ref().unwrap().0;
+    assert!(msg.starts_with("Removed `web`"), "{msg}");
+    assert_eq!(
+        app.state.projects[app.state.selected_project].kind,
+        ProjectKind::Repo("api".to_string())
+    );
+    assert_eq!(app.state.repo_filter.as_deref(), Some("api"));
+}
+
+/// Removing the first repository puts the cursor on the workspace's header
+/// row, with no repository filter.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn removing_the_first_repo_lands_on_the_workspace_header() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+
+    let mut app = ws_sidebar_app(&root, Some("api"));
+    app.handle_normal_key(KeyCode::Char('x')).unwrap();
+    app.handle_repo_remove_key(key(KeyCode::Char('y'))).unwrap();
+    assert_eq!(
+        app.state.projects[app.state.selected_project].kind,
+        ProjectKind::Workspace
+    );
+    assert_eq!(app.state.repo_filter, None);
 }
