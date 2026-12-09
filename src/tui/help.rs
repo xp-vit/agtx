@@ -57,6 +57,7 @@ pub const HELP: &[HelpSection] = &[
         entries: &[
             e(",", "Configuration"),
             e("P", "Select the workflow plugin"),
+            e("F", "Fetch the board's repos; fast-forward each base branch, when safe"),
             e("e", "Toggle the project sidebar"),
             e("E", "Focus the active task from the project sidebar"),
             e("J", "Join a repo's own board into its workspace (sidebar repo row)"),

@@ -5,6 +5,7 @@ pub mod dep_graph;
 pub mod help;
 pub mod serve_control;
 pub mod shell_popup;
+pub mod sync;
 pub mod text_input;
 mod theme;
 pub mod wizard;

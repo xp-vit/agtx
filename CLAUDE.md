@@ -253,6 +253,14 @@ startup → background thread → curl api.github.com/…/releases/latest
 - **The swap**: `rename(target, target.old)` → `rename(new, target)` → unlink, staged inside the target's own directory (same-filesystem; renaming over a running binary is legal on Unix). Replacing in place keeps worktrees valid (the absolute `agtx` path is baked into every hook command + MCP config). A package-managed binary (`/nix/store/…`, Homebrew) is refused. Never automatic — opt out with `update_check = false` or `AGTX_NO_UPDATE_CHECK=1`.
 - **Three files must agree on artifact naming** — `src/update/release.rs`, `install.sh`, `release.yml`; `tests/update_tests.rs` greps and asserts. `release.yml` publishes `<archive>.sha256`; `install.sh` verifies it.
 
+### Syncing Repos
+`F` fetches every repo on the board (a workspace's repos, narrowed by `repo_filter`; else the project) and fast-forwards each one's local base branch. `git::sync_repo` (pure git, tested in `tests/git_tests.rs`); `src/tui/sync.rs` runs one thread per repo and owns the overlay's rows.
+
+- **Fetch always, move base only fast-forward** — never a merge commit, rebase, stash or branch switch (same rule as `merge_task_branch`). On base with no tracked modifications → `git merge --ff-only`; base not checked out in any worktree (`git worktree list --porcelain`) → compare-and-swap `git update-ref`; otherwise (checked out elsewhere, uncommitted changes, diverged) → `FetchedOnly(reason)`. Local commits ahead with nothing behind = `UpToDate`.
+- **Upstream**: `branch.<base>.remote` + `<base>@{u}` (remote name from config, not split from the ref — names may contain `/`), else `origin/<base>`, else `Skipped("no remote")`.
+- **Non-interactive**: `GIT_TERMINAL_PROMPT=0`, `ssh -o BatchMode=yes` (unless `GIT_SSH_COMMAND` is set), null stdin — a fetch wanting a password fails instead of hanging a thread.
+- **Task worktrees are never touched** (`/agtx:merge-conflicts` owns them). No automatic sync, no MCP tool. Closing the overlay mid-run hides it; the run finishes and posts a summary to the header; `F` shows it again (never two runs at once).
+
 ### Serving the Board to a Phone
 `agtx serve` (feature = `serve`) is the MCP server re-exposed over HTTP with a PWA — talks to SQLite/tmux/git, never to `App`. `W` runs it as a child and shows the pairing QR.
 
@@ -380,7 +388,7 @@ A **workspace** is a directory whose `.agtx/config.toml` says `workspace = true`
 **agtx's own writes re-record trust** — any write to `.agtx/config.toml` (`P`, config editor save) changes the hash. `TrustStore::retrust_after_agtx_write` restores the *prior* decision, gated on the trust state read **before** the write. `TrustStore::path()`/`GlobalConfig::config_path()` honour `AGTX_CONFIG_DIR`; `Database::data_root` honours `AGTX_DATA_DIR`. `--no-init-scripts` suppresses scripts regardless of trust.
 
 ### Help Overlay
-`?` opens `tui::help`'s table: every binding, grouped, scrollable, closed with `?`/`Esc`/`q`. **`HELP` is the complete list**; `build_footer_text` shows only column-specific actions plus `[?] help`/`[q] quit` (one line; `every_footer_fits_a_narrow_terminal` caps every variant at 120 chars). Scrolls with the same chords as a task pane (`scroll_action_for` table). Two columns where wide enough (`help::columns(n)` balances but never splits a section). `help_max_scroll` is a `Cell` the renderer writes.
+`?` opens `tui::help`'s table: every binding, grouped, scrollable, closed with `?`/`Esc`/`q`. **`HELP` is the complete list**; `build_footer_text` shows only column-specific actions plus `[?] help`/`[q] quit`, and `[F] sync` on a workspace board (`with_sync_hint`) (one line; `every_footer_fits_a_narrow_terminal` caps every variant at 120 chars). Scrolls with the same chords as a task pane (`scroll_action_for` table). Two columns where wide enough (`help::columns(n)` balances but never splits a section). `help_max_scroll` is a `Cell` the renderer writes.
 
 ### First Run
 No separate flow. `main.rs` writes the default config, sets `FeatureFlags::first_run`; the TUI opens the **config editor** focused on `Default agent` (`open_first_run_editor`). `new_for_test_with_flags` calls the same path.
@@ -443,6 +451,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `?` | Show every binding (help overlay) |
 | `u` | Update agtx (only bound when a newer release was found) |
 | `W` | Serve the board to a phone: QR, pairing, paired devices |
+| `F` | Fetch the board's repos and fast-forward each base branch, when safe (see Syncing Repos) |
 | `O` | Toggle orchestrator agent (experimental) |
 | `e` | Toggle project sidebar (a workspace lists its repos beneath it; a repo row narrows the board to that repo) |
 | `J` | Sidebar, on a workspace's repo row: join that repo's own board into the workspace (asks first) |

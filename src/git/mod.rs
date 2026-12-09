@@ -329,3 +329,188 @@ pub fn delete_branch(path: &Path, branch: &str, force: bool) -> Result<()> {
 
     Ok(())
 }
+
+/// What bringing one repository up to date with its remote did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncOutcome {
+    /// Fetched; the local base branch already had everything its upstream has.
+    UpToDate,
+    /// Fetched, and the local base branch was fast-forwarded by this many commits.
+    FastForwarded(usize),
+    /// Fetched, but the local base branch was left where it was. Carries the
+    /// reason, for a user: off the base branch, uncommitted changes, diverged.
+    FetchedOnly(String),
+    /// Nothing was attempted: no remote to fetch from, or no base branch.
+    Skipped(String),
+    /// The fetch itself failed (network, authentication). Carries git's message.
+    Failed(String),
+}
+
+/// Run git in `path` with no terminal to prompt on.
+///
+/// A fetch that wants a password would otherwise wait forever on a background
+/// thread nobody can type into. `GIT_TERMINAL_PROMPT=0` stops git's own prompt,
+/// `BatchMode=yes` stops ssh's (left alone when the user set `GIT_SSH_COMMAND`
+/// themselves), and stdin is closed.
+fn git_noninteractive(path: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(path)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null());
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    cmd.output()
+        .with_context(|| format!("Failed to run git {}", args.join(" ")))
+}
+
+fn stdout_trimmed(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The line of git's stderr worth showing a user: the first `fatal:`/`error:`
+/// line, else the last non-empty one.
+fn stderr_summary(out: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = err.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines
+        .iter()
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .or(lines.last())
+        .map(|l| l.to_string())
+        .unwrap_or_else(|| format!("git exited with {}", out.status))
+}
+
+/// The upstream `base` follows and the remote to fetch it from:
+/// `(remote, upstream_ref)`, e.g. `("origin", "origin/main")`.
+///
+/// The configured upstream (`branch.<base>.remote` / `<base>@{u}`) wins; with
+/// none, `origin/<base>` when an `origin` remote exists. The remote name comes
+/// from config rather than splitting the ref, since a remote name may contain
+/// `/`.
+fn sync_upstream(path: &Path, base: &str) -> Result<Option<(String, String)>> {
+    let remote = git_noninteractive(path, &["config", &format!("branch.{base}.remote")])?;
+    let upstream = git_noninteractive(
+        path,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", &format!("{base}@{{u}}")],
+    )?;
+    let remote_name = stdout_trimmed(&remote);
+    let upstream_ref = stdout_trimmed(&upstream);
+    if remote.status.success()
+        && upstream.status.success()
+        && !remote_name.is_empty()
+        && remote_name != "."
+        && !upstream_ref.is_empty()
+    {
+        return Ok(Some((remote_name, upstream_ref)));
+    }
+
+    let remotes = git_noninteractive(path, &["remote"])?;
+    let has_origin = String::from_utf8_lossy(&remotes.stdout)
+        .lines()
+        .any(|l| l.trim() == "origin");
+    Ok(has_origin.then(|| ("origin".to_string(), format!("origin/{base}"))))
+}
+
+/// Whether some worktree of the repository has `base` checked out.
+fn branch_checked_out_anywhere(path: &Path, base: &str) -> Result<bool> {
+    let out = git_noninteractive(path, &["worktree", "list", "--porcelain"])?;
+    let wanted = format!("branch refs/heads/{base}");
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l.trim() == wanted))
+}
+
+fn rev_parse(path: &Path, rev: &str) -> Result<String> {
+    let out = git_noninteractive(path, &["rev-parse", "--verify", "--quiet", rev])?;
+    if !out.status.success() {
+        anyhow::bail!("'{rev}' does not resolve to a commit");
+    }
+    Ok(stdout_trimmed(&out))
+}
+
+/// Fetch the repository at `path` from its remote and fast-forward its local
+/// `base` branch, when that is safe.
+///
+/// The fetch always happens (it touches only remote-tracking refs). Moving
+/// `base` follows the same rule as [`merge_task_branch`], the other operation
+/// that writes to the user's checkout, and is stricter still: fast-forward
+/// only — never a merge commit, a rebase, a stash or a branch switch.
+///
+/// - **On `base`, no tracked modifications** — `git merge --ff-only`. git
+///   refuses on its own if an untracked file would be overwritten, and that
+///   arrives as `FetchedOnly`.
+/// - **`base` not checked out in any worktree** — the ref is moved with a
+///   compare-and-swap `git update-ref`. No index belongs to it, so nothing can
+///   come to disagree with it.
+/// - **Anything else** — `base` checked out in another worktree, uncommitted
+///   changes, local commits the upstream lacks — fetch only, with the reason.
+///
+/// Local commits *ahead* of the upstream with nothing behind are `UpToDate`:
+/// publishing them is not this function's business.
+pub fn sync_repo(path: &Path, base: &str) -> Result<SyncOutcome> {
+    if rev_parse(path, &format!("refs/heads/{base}")).is_err() {
+        return Ok(SyncOutcome::Skipped(format!("no local branch '{base}'")));
+    }
+    let Some((remote, upstream)) = sync_upstream(path, base)? else {
+        return Ok(SyncOutcome::Skipped("no remote".to_string()));
+    };
+
+    let fetch = git_noninteractive(path, &["fetch", "--prune", "--quiet", &remote])?;
+    if !fetch.status.success() {
+        return Ok(SyncOutcome::Failed(stderr_summary(&fetch)));
+    }
+
+    let Ok(new) = rev_parse(path, &upstream) else {
+        return Ok(SyncOutcome::FetchedOnly(format!("no '{upstream}' on the remote")));
+    };
+
+    let behind = commits_ahead(path, base, &upstream)?;
+    if behind == 0 {
+        return Ok(SyncOutcome::UpToDate);
+    }
+    if commits_ahead(path, &upstream, base)? > 0 {
+        return Ok(SyncOutcome::FetchedOnly(format!(
+            "'{base}' has diverged from '{upstream}'"
+        )));
+    }
+
+    let current = current_branch(path)?;
+    if current != base {
+        if branch_checked_out_anywhere(path, base)? {
+            return Ok(SyncOutcome::FetchedOnly(format!(
+                "'{base}' is checked out in another worktree"
+            )));
+        }
+        let old = rev_parse(path, &format!("refs/heads/{base}"))?;
+        let update = git_noninteractive(
+            path,
+            &[
+                "update-ref",
+                "-m",
+                &format!("agtx sync: fast-forward to {upstream}"),
+                &format!("refs/heads/{base}"),
+                &new,
+                &old,
+            ],
+        )?;
+        if !update.status.success() {
+            return Ok(SyncOutcome::FetchedOnly(stderr_summary(&update)));
+        }
+        return Ok(SyncOutcome::FastForwarded(behind));
+    }
+
+    let dirty = git_noninteractive(path, &["status", "--porcelain", "--untracked-files=no"])?;
+    if !dirty.stdout.is_empty() {
+        return Ok(SyncOutcome::FetchedOnly(format!(
+            "uncommitted changes on '{base}'"
+        )));
+    }
+
+    let merge = git_noninteractive(path, &["merge", "--ff-only", "--quiet", &upstream])?;
+    if !merge.status.success() {
+        return Ok(SyncOutcome::FetchedOnly(stderr_summary(&merge)));
+    }
+    Ok(SyncOutcome::FastForwarded(behind))
+}
