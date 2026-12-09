@@ -252,6 +252,50 @@ fn card_height_for_width(card_width: u16) -> u16 {
     (card_width / 2).clamp(6, 12)
 }
 
+/// A row of the lane stack the viewport may start at: a lane's header, or the
+/// top of one of its card rows (or its "No tasks" line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneStop {
+    pub(crate) row: i64,
+    pub(crate) lane: usize,
+    pub(crate) is_header: bool,
+}
+
+/// Where the lane stack starts, and which lane's header is pinned at the top
+/// of the viewport. Returns `(offset, pinned)`: `offset` is the stack row drawn
+/// at the first content row — viewport row 0 when nothing is pinned, row 1
+/// when a header is.
+///
+/// The stack only ever starts at a stop, so the top row is never a card cut
+/// in half (which would leave a blank band). The earliest stop that still
+/// keeps the cursor (`sel_top`, `sel_height` rows) on screen wins, so a board
+/// that fits starts at row 0 and leftover rows go to the bottom. Starting
+/// inside a lane's body pins that lane's header, so the epic stays named
+/// while its cards scroll.
+pub(crate) fn lane_scroll(
+    stops: &[LaneStop],
+    sel_top: i64,
+    sel_height: i64,
+    view_h: i64,
+) -> (i64, Option<usize>) {
+    let can_pin = view_h > 1;
+    for stop in stops.iter().filter(|s| s.row <= sel_top) {
+        if !stop.is_header && !can_pin {
+            continue;
+        }
+        let avail = if stop.is_header { view_h } else { view_h - 1 };
+        if sel_top + sel_height - stop.row <= avail {
+            return (stop.row, (!stop.is_header).then_some(stop.lane));
+        }
+    }
+    // The cursor is taller than the view: start at it.
+    match stops.iter().rev().find(|s| s.row <= sel_top) {
+        Some(stop) if !stop.is_header && can_pin => (stop.row, Some(stop.lane)),
+        Some(stop) => (stop.row, None),
+        None => (sel_top.max(0), None),
+    }
+}
+
 fn board_scrollbar_metrics(
     total_items: usize,
     visible_items: usize,
@@ -3661,8 +3705,10 @@ impl App {
 
     /// The board with epic lanes: column headers once across the top, then one
     /// band per lane — a header line naming the epic, and its children's cards
-    /// in the columns below it. The whole stack scrolls to keep the cursor in
-    /// view; a card that would be clipped is not drawn.
+    /// in the columns below it. The stack scrolls by whole rows of cards to keep
+    /// the cursor in view (`lane_scroll`); when the top of the view falls inside
+    /// a lane's cards, that lane's header is pinned to the top row. A card that
+    /// would be clipped at the bottom is not drawn.
     fn draw_lanes(
         state: &AppState,
         frame: &mut Frame,
@@ -3692,11 +3738,13 @@ impl App {
         };
         let card_height = card_height_for_width(board_areas[0].width) as i64;
 
-        // Lay every lane out top to bottom: (lane, top, open, body height).
+        // Lay every lane out top to bottom: (lane, top, open, body height), and
+        // the rows the stack may start at.
         let lanes = board.lanes();
         let mut layout: Vec<(&super::board::Lane, i64, bool, i64)> = Vec::new();
+        let mut stops: Vec<LaneStop> = Vec::new();
         let mut y: i64 = 0;
-        for lane in &lanes {
+        for (index, lane) in lanes.iter().enumerate() {
             let open = lane
                 .epic_id
                 .as_ref()
@@ -3710,6 +3758,20 @@ impl App {
                 (true, 0) => 1,
                 (true, n) => n * card_height,
             };
+            stops.push(LaneStop {
+                row: y,
+                lane: index,
+                is_header: true,
+            });
+            if open {
+                for k in 0..most.max(1) {
+                    stops.push(LaneStop {
+                        row: y + 1 + k * card_height,
+                        lane: index,
+                        is_header: false,
+                    });
+                }
+            }
             layout.push((lane, y, open, body));
             y += 1 + body;
         }
@@ -3728,63 +3790,31 @@ impl App {
             })
             .unwrap_or((0, 1));
         let view_h = viewport.height as i64;
-        let offset = if sel_height >= view_h {
-            sel_top
-        } else {
-            (sel_top + sel_height - view_h).max(0)
+        let (offset, pinned) = lane_scroll(&stops, sel_top, sel_height, view_h);
+        // Stack rows are drawn from this viewport row down; row 0 holds the
+        // pinned header, if any.
+        let content_y0: i64 = if pinned.is_some() { 1 } else { 0 };
+        let header_rect = |y: i64| Rect {
+            y: viewport.y + y as u16,
+            height: 1,
+            ..viewport
         };
 
         for &(lane, top, open, body) in &layout {
-            let header_y = top - offset;
-            if (0..view_h).contains(&header_y) {
+            let header_y = top - offset + content_y0;
+            if (content_y0..view_h).contains(&header_y) {
                 let selected = board.header_focused && lane.epic_id == board.selected_lane;
-                let style = if selected {
-                    Style::default().fg(styles.selected).bold()
-                } else {
-                    Style::default().fg(styles.column_header).bold()
-                };
-                let label = match lane.epic_id.as_deref() {
-                    Some(id) => {
-                        let epic = board.tasks.iter().find(|t| t.id == id);
-                        let children: Vec<&Task> = board
-                            .tasks
-                            .iter()
-                            .filter(|t| t.parent_id.as_deref() == Some(id))
-                            .collect();
-                        let progress = crate::db::EpicProgress::of(&children);
-                        // The epic is a header, not a card, so its research or
-                        // split session's phase status is drawn here; before the
-                        // first poll lands, only that a session exists is known.
-                        let session = epic.is_some_and(|e| e.session_name.is_some());
-                        let suffix = match state.phase_status_cache.get(id) {
-                            Some((status, _)) => format!("  \u{00b7} {}", phase_label(*status)),
-                            None if session => "  \u{00b7} session open".to_string(),
-                            None => String::new(),
-                        };
-                        format!(
-                            " {} \u{25c6} {}  {}/{} done{}",
-                            if open { "\u{25be}" } else { "\u{25b8}" },
-                            epic.map_or("", |e| e.title.as_str()),
-                            progress.done,
-                            progress.total,
-                            suffix,
-                        )
-                    }
-                    None => " no epic".to_string(),
-                };
-                let used = Span::raw(label.as_str()).width() + 1;
-                let rule = "\u{2500}".repeat((viewport.width as usize).saturating_sub(used));
                 frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(label, style),
-                        Span::raw(" "),
-                        Span::styled(rule, styles.muted()),
-                    ])),
-                    Rect {
-                        y: viewport.y + header_y as u16,
-                        height: 1,
-                        ..viewport
-                    },
+                    Paragraph::new(Self::lane_header_line(
+                        board,
+                        &state.phase_status_cache,
+                        lane,
+                        open,
+                        selected,
+                        styles,
+                        viewport.width,
+                    )),
+                    header_rect(header_y),
                 );
             }
             if !open {
@@ -3798,8 +3828,8 @@ impl App {
                 let cell = board.tasks_in_cell(lane.epic_id.as_deref(), i);
                 any |= !cell.is_empty();
                 for (j, task) in cell.iter().enumerate() {
-                    let card_y = body_top + j as i64 * card_height - offset;
-                    if card_y < 0 {
+                    let card_y = body_top + j as i64 * card_height - offset + content_y0;
+                    if card_y < content_y0 {
                         continue;
                     }
                     let room = view_h - card_y;
@@ -3832,18 +3862,84 @@ impl App {
                     );
                 }
             }
-            let empty_y = body_top - offset;
-            if !any && body > 0 && (0..view_h).contains(&empty_y) {
+            let empty_y = body_top - offset + content_y0;
+            if !any && body > 0 && (content_y0..view_h).contains(&empty_y) {
                 frame.render_widget(
                     Paragraph::new("  No tasks · [o] new").style(styles.muted()),
-                    Rect {
-                        y: viewport.y + empty_y as u16,
-                        height: 1,
-                        ..viewport
-                    },
+                    header_rect(empty_y),
                 );
             }
         }
+
+        if let Some(&(lane, _, open, _)) = pinned.and_then(|index| layout.get(index)) {
+            let selected = board.header_focused && lane.epic_id == board.selected_lane;
+            frame.render_widget(
+                Paragraph::new(Self::lane_header_line(
+                    board,
+                    &state.phase_status_cache,
+                    lane,
+                    open,
+                    selected,
+                    styles,
+                    viewport.width,
+                )),
+                header_rect(0),
+            );
+        }
+    }
+
+    /// A lane's header line: the epic's title and progress (or ` no epic` for
+    /// the default lane), then a rule to the edge of `width`.
+    fn lane_header_line(
+        board: &BoardState,
+        phase_status_cache: &HashMap<String, (PhaseStatus, Instant)>,
+        lane: &super::board::Lane,
+        open: bool,
+        selected: bool,
+        styles: TuiStyles,
+        width: u16,
+    ) -> Line<'static> {
+        let style = if selected {
+            Style::default().fg(styles.selected).bold()
+        } else {
+            Style::default().fg(styles.column_header).bold()
+        };
+        let label = match lane.epic_id.as_deref() {
+            Some(id) => {
+                let epic = board.tasks.iter().find(|t| t.id == id);
+                let children: Vec<&Task> = board
+                    .tasks
+                    .iter()
+                    .filter(|t| t.parent_id.as_deref() == Some(id))
+                    .collect();
+                let progress = crate::db::EpicProgress::of(&children);
+                // The epic is a header, not a card, so its research or
+                // split session's phase status is drawn here; before the
+                // first poll lands, only that a session exists is known.
+                let session = epic.is_some_and(|e| e.session_name.is_some());
+                let suffix = match phase_status_cache.get(id) {
+                    Some((status, _)) => format!("  \u{00b7} {}", phase_label(*status)),
+                    None if session => "  \u{00b7} session open".to_string(),
+                    None => String::new(),
+                };
+                format!(
+                    " {} \u{25c6} {}  {}/{} done{}",
+                    if open { "\u{25be}" } else { "\u{25b8}" },
+                    epic.map_or("", |e| e.title.as_str()),
+                    progress.done,
+                    progress.total,
+                    suffix,
+                )
+            }
+            None => " no epic".to_string(),
+        };
+        let used = Span::raw(label.as_str()).width() + 1;
+        let rule = "\u{2500}".repeat((width as usize).saturating_sub(used));
+        Line::from(vec![
+            Span::styled(label, style),
+            Span::raw(" "),
+            Span::styled(rule, styles.muted()),
+        ])
     }
 
     #[allow(clippy::too_many_arguments)]
