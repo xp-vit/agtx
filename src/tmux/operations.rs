@@ -223,7 +223,7 @@ impl PaneMetrics {
 ///
 /// So the inner command is quoted here rather than interpolated raw, closing the
 /// quote and reopening it around each literal `'` in the usual POSIX way.
-fn single_quote(text: &str) -> String {
+pub(crate) fn single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
@@ -596,8 +596,11 @@ mod tests {
     fn the_orchestrator_command_reaches_claude_with_its_json_intact() {
         let agent = crate::agent::Agent::new("claude", "claude", "", "");
         let ops = crate::agent::CodingAgent::new(agent);
-        let cmd =
-            crate::agent::AgentOperations::build_orchestrator_command(&ops, "/bin/agtx", "/tmp/repo");
+        let cmd = crate::agent::AgentOperations::build_orchestrator_command(
+            &ops,
+            "/bin/agtx",
+            "/tmp/repo",
+        );
         let (ok, seen) = argv_seen_by_fake_claude(&cmd);
         assert!(ok, "the wrapped orchestrator command must run: {seen}");
         // The JSON is built from (agtx_bin, project_path); serde_json's Map is
@@ -623,7 +626,8 @@ mod tests {
         );
         let (ok, seen) = argv_seen_by_fake_claude(&cmd);
         assert!(ok, "the wrapped orchestrator command must run: {seen}");
-        let raw = r#"{"args":["mcp-serve","/tmp/it's a repo"],"command":"/bin/agtx","type":"stdio"}"#;
+        let raw =
+            r#"{"args":["mcp-serve","/tmp/it's a repo"],"command":"/bin/agtx","type":"stdio"}"#;
         assert!(
             seen.lines().any(|l| l == raw),
             "claude must receive the unescaped JSON; got:\n{seen}"
@@ -653,7 +657,10 @@ mod tests {
             project.to_string_lossy().as_ref(),
         );
         let merged = std::fs::read_to_string(project.join("opencode.json")).expect("read merged");
-        assert!(merged.contains("agtx"), "precondition: the entry was merged in: {merged}");
+        assert!(
+            merged.contains("agtx"),
+            "precondition: the entry was merged in: {merged}"
+        );
 
         let fake_dir = tempfile::tempdir().expect("tempdir");
         let fake = fake_dir.path().join("opencode");
@@ -691,10 +698,16 @@ mod tests {
     #[test]
     fn existence_is_judged_by_membership_not_name_resolution() {
         assert!(!window_present_in(&[], "proj:task-abc"));
-        assert!(window_present_in(&["proj:task-abc".to_string()], "proj:task-abc"));
+        assert!(window_present_in(
+            &["proj:task-abc".to_string()],
+            "proj:task-abc"
+        ));
         // Duplicated name: present (the case name resolution got wrong).
         let dup = vec!["proj:task-abc".to_string(), "proj:task-abc".to_string()];
         assert!(window_present_in(&dup, "proj:task-abc"));
-        assert!(!window_present_in(&["proj:task-abc".to_string()], "proj:task-xyz"));
+        assert!(!window_present_in(
+            &["proj:task-abc".to_string()],
+            "proj:task-xyz"
+        ));
     }
 }

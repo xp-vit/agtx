@@ -51,9 +51,7 @@ impl Database {
         // Migration: if the new-hash DB doesn't exist, check for an old-hash DB and rename it
         if !db_path.exists() {
             let old_hash = Self::hash_path_legacy(&path_str);
-            let old_db_path = config_dir
-                .join("projects")
-                .join(format!("{}.db", old_hash));
+            let old_db_path = config_dir.join("projects").join(format!("{}.db", old_hash));
             if old_db_path.exists() {
                 let _ = std::fs::rename(&old_db_path, &db_path);
             }
@@ -571,9 +569,13 @@ impl Database {
     /// `agtx hook --worktree` identity form (opencode), which knows the worktree
     /// but not the task.
     pub fn get_task_by_worktree(&self, worktree_path: &str) -> Result<Option<Task>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM tasks WHERE worktree_path = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM tasks WHERE worktree_path = ?1")?;
 
-        let task = stmt.query_row(params![worktree_path], Self::task_from_row).ok();
+        let task = stmt
+            .query_row(params![worktree_path], Self::task_from_row)
+            .ok();
 
         Ok(task)
     }

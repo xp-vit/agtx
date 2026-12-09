@@ -516,12 +516,9 @@ fn vocabulary(kind: HookConfigKind) -> &'static [&'static str] {
         // agy 1.1.21 — the whole vocabulary is five events. `PreToolUse` is one
         // of them and is deliberately neither mapped nor registered; see the
         // antigravity arm of `hook_events`.
-        HookConfigKind::AntigravityHooksJson => &[
-            "PreInvocation",
-            "PostInvocation",
-            "PostToolUse",
-            "Stop",
-        ],
+        HookConfigKind::AntigravityHooksJson => {
+            &["PreInvocation", "PostInvocation", "PostToolUse", "Stop"]
+        }
         // opencode v2.1.3. `working` and `permission.ask` come from the single
         // `permission.evaluate` hook; the plugin picks which to report from
         // `event.effect`. `waiting` arrives when the turn ends.
@@ -536,7 +533,10 @@ fn vocabulary(kind: HookConfigKind) -> &'static [&'static str] {
 #[test]
 fn vocabularies_do_not_leak_across_agents() {
     assert_eq!(map_hook_event(HookConfigKind::GeminiSettings, "Stop"), None);
-    assert_eq!(map_hook_event(HookConfigKind::CursorHooksJson, "Stop"), None);
+    assert_eq!(
+        map_hook_event(HookConfigKind::CursorHooksJson, "Stop"),
+        None
+    );
     assert_eq!(
         map_hook_event(HookConfigKind::ClaudeSettings, "stop"),
         None,
@@ -683,25 +683,39 @@ fn opencode_reports_via_its_plugin_events() {
 
     agtx::agent::hook_status::record_hook_event("t-oc", &wt, "opencode", Some("prompt"), b"");
     assert_eq!(
-        read_status(dir.path(), "t-oc", 0).expect("a prompt must report Working").state,
+        read_status(dir.path(), "t-oc", 0)
+            .expect("a prompt must report Working")
+            .state,
         HookState::Working
     );
 
     agtx::agent::hook_status::record_hook_event("t-oc", &wt, "opencode", Some("working"), b"");
     assert_eq!(
-        read_status(dir.path(), "t-oc", 0).expect("a working event must report Working").state,
+        read_status(dir.path(), "t-oc", 0)
+            .expect("a working event must report Working")
+            .state,
         HookState::Working
     );
 
-    agtx::agent::hook_status::record_hook_event("t-oc", &wt, "opencode", Some("permission.ask"), b"");
+    agtx::agent::hook_status::record_hook_event(
+        "t-oc",
+        &wt,
+        "opencode",
+        Some("permission.ask"),
+        b"",
+    );
     assert_eq!(
-        read_status(dir.path(), "t-oc", 0).expect("a permission.ask must report Blocked").state,
+        read_status(dir.path(), "t-oc", 0)
+            .expect("a permission.ask must report Blocked")
+            .state,
         HookState::Blocked
     );
 
     agtx::agent::hook_status::record_hook_event("t-oc", &wt, "opencode", Some("waiting"), b"");
     assert_eq!(
-        read_status(dir.path(), "t-oc", 0).expect("a waiting event must report Waiting").state,
+        read_status(dir.path(), "t-oc", 0)
+            .expect("a waiting event must report Waiting")
+            .state,
         HookState::Waiting
     );
 
@@ -864,7 +878,10 @@ fn claude_only_subscribes_to_permission_notifications() {
 /// agent, and a missing one looks like a hung task nobody is told about.
 #[test]
 fn every_agent_that_subscribes_to_notification_scopes_it_to_permissions() {
-    for kind in [HookConfigKind::ClaudeSettings, HookConfigKind::GrokHooksJson] {
+    for kind in [
+        HookConfigKind::ClaudeSettings,
+        HookConfigKind::GrokHooksJson,
+    ] {
         if let Some((_, matcher)) = agtx::agent::hook_status::hook_events(kind)
             .iter()
             .find(|(event, _)| event.eq_ignore_ascii_case("notification"))

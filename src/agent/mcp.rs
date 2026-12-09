@@ -71,15 +71,17 @@ pub(crate) fn entry_json(
                 "args": ["mcp-serve", project_path]
             }),
         )),
-        McpConfigKind::ClaudeJson
-        | McpConfigKind::CodexToml
-        | McpConfigKind::GrokTomlMerge => None,
+        McpConfigKind::ClaudeJson | McpConfigKind::CodexToml | McpConfigKind::GrokTomlMerge => None,
     }
 }
 
 /// The agtx MCP server entry as a TOML table, for the TOML-based agents.
 /// Values are escaped for the double-quoted TOML strings.
-pub(crate) fn entry_toml(kind: McpConfigKind, agtx_bin: &str, project_path: &str) -> Option<String> {
+pub(crate) fn entry_toml(
+    kind: McpConfigKind,
+    agtx_bin: &str,
+    project_path: &str,
+) -> Option<String> {
     match kind {
         McpConfigKind::CodexToml | McpConfigKind::GrokTomlMerge => {
             let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
@@ -122,7 +124,10 @@ pub(crate) fn register(
     // Bail instead — the agent launches bare and the file stays untouched.
     // (A *new* file needs no backup; cleanup removes the file we create.)
     if pre_existed && backup_path.is_none() {
-        tracing::warn!("orchestrator MCP: cannot back up {}; not registering", file.display());
+        tracing::warn!(
+            "orchestrator MCP: cannot back up {}; not registering",
+            file.display()
+        );
         return None;
     }
 
@@ -189,9 +194,7 @@ fn merge_json(
     };
     servers.insert("agtx".to_string(), entry);
     root.insert(key.to_string(), Value::Object(servers));
-    Some(
-        serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default(),
-    )
+    Some(serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default())
 }
 
 /// Build the merged TOML content (the table appended to the existing file),
@@ -295,10 +298,7 @@ fn cleanup_fragment(file: &Path, backup_path: Option<&Path>) -> String {
 /// string, which `create_window` wraps in `sh -c '…'` — so, like the claude
 /// JSON, the wrapping quotes must **not** be pre-escaped here.
 fn quote(word: &Path) -> String {
-    format!(
-        "'{}'",
-        word.display().to_string().replace('\'', "'\"'\"'")
-    )
+    format!("'{}'", word.display().to_string().replace('\'', "'\"'\"'"))
 }
 
 /// Parse a JSON file as an object; `None` if it is missing, unreadable, not
@@ -429,7 +429,10 @@ mod tests {
             "/tmp/proj",
         );
 
-        assert!(result.is_none(), "unparseable existing file → no registration");
+        assert!(
+            result.is_none(),
+            "unparseable existing file → no registration"
+        );
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             before,
@@ -481,9 +484,18 @@ mod tests {
         let content = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(content.contains("[sandbox]"), "user table must survive");
         assert!(content.contains("[mcp_servers.agtx]"), "{content}");
-        assert!(content.contains(r#"command = "/usr/bin/agtx""#), "{content}");
-        assert!(content.contains(r#"args = ["mcp-serve", "/tmp/proj"]"#), "{content}");
-        assert!(cleanup.starts_with("cp -f '"), "pre-existing file → restore: {cleanup}");
+        assert!(
+            content.contains(r#"command = "/usr/bin/agtx""#),
+            "{content}"
+        );
+        assert!(
+            content.contains(r#"args = ["mcp-serve", "/tmp/proj"]"#),
+            "{content}"
+        );
+        assert!(
+            cleanup.starts_with("cp -f '"),
+            "pre-existing file → restore: {cleanup}"
+        );
         remove_backup_from(&cleanup);
     }
 
@@ -507,7 +519,10 @@ mod tests {
 
         let content = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(content.contains("[mcp_servers.agtx]"), "{content}");
-        assert!(cleanup.starts_with("cp -f '"), "pre-existing file → restore: {cleanup}");
+        assert!(
+            cleanup.starts_with("cp -f '"),
+            "pre-existing file → restore: {cleanup}"
+        );
         remove_backup_from(&cleanup);
     }
 
@@ -578,7 +593,10 @@ mod tests {
             "/tmp/proj",
         );
 
-        assert!(result.is_none(), "unparseable existing TOML → no registration");
+        assert!(
+            result.is_none(),
+            "unparseable existing TOML → no registration"
+        );
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             before,
@@ -604,10 +622,7 @@ mod tests {
         );
 
         assert!(result.is_none(), "no backup possible → no registration");
-        assert!(
-            cfg_path.is_dir(),
-            "the pre-existing path must be untouched"
-        );
+        assert!(cfg_path.is_dir(), "the pre-existing path must be untouched");
     }
 
     #[test]
@@ -622,10 +637,10 @@ mod tests {
             project,
         )
         .unwrap();
-        let cfg: Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join("opencode.json"))
-                .unwrap())
-            .unwrap();
+        let cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("opencode.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             cfg["mcp"]["agtx"]["command"][2], project,
             "the project path must be intact in the written file"

@@ -8,6 +8,7 @@ pub mod skills;
 pub mod tmux;
 pub mod tui;
 pub mod update;
+pub mod voice;
 pub mod workspace;
 
 /// The HTTP + WebSocket server behind `agtx serve`.

@@ -127,7 +127,7 @@ fn sections_wrap_and_reset_the_field_cursor() {
     ed.handle_key(key(KeyCode::Char('h')));
     assert_eq!(ed.current_section().title, "General");
     ed.handle_key(key(KeyCode::Char('h')));
-    assert_eq!(ed.current_section().title, "Theme", "sections wrap");
+    assert_eq!(ed.current_section().title, "Voice", "sections wrap");
 }
 
 #[test]

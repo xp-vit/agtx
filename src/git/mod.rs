@@ -265,8 +265,8 @@ pub fn merge_task_branch(
     match merge_branch(project_path, branch, message) {
         Ok(()) => Ok(MergeOutcome::Merged),
         Err(e) => {
-            let (conflicts, files) = check_merge_conflicts(project_path, base, branch)
-                .unwrap_or((false, Vec::new()));
+            let (conflicts, files) =
+                check_merge_conflicts(project_path, base, branch).unwrap_or((false, Vec::new()));
             if conflicts {
                 Ok(MergeOutcome::Conflicts(files))
             } else {
