@@ -370,6 +370,12 @@ struct AppState {
     diff_popup: Option<DiffPopup>,
     // Channel for receiving PR description generation results
     pr_generation_rx: Option<mpsc::Receiver<(String, String)>>,
+    /// Starts dictation recordings (injectable for testing). See `crate::voice`.
+    voice_engine: Arc<dyn crate::voice::VoiceEngine>,
+    /// Watches Space presses in the wizard for the autorepeat of a held key.
+    voice_hold: crate::voice::hold::HoldDetector,
+    /// The dictation in progress, recording or transcribing.
+    voice: Option<VoiceSession>,
     // PR creation status popup
     pr_status_popup: Option<PrStatusPopup>,
     // Channel for receiving PR creation results
@@ -600,6 +606,25 @@ struct SessionTaskStatus {
 /// Results sent back from the background session refresh thread.
 struct SessionRefreshResult {
     statuses: Vec<SessionTaskStatus>,
+}
+
+/// A dictation into one wizard field.
+struct VoiceSession {
+    /// The step it was started on. The transcript goes into that field, and
+    /// only while the wizard is still on it.
+    field: WizardStep,
+    /// Started by holding Space, so it ends when the repeats stop — rather
+    /// than by `C-r`, which ends only on a second `C-r`.
+    held: bool,
+    phase: VoicePhase,
+}
+
+enum VoicePhase {
+    /// The microphone is open. Every key but `Esc` and `C-r` is swallowed:
+    /// the transcript lands at the caret, and the caret must stay put.
+    Recording(Box<dyn crate::voice::ActiveRecording>),
+    /// The recorder stopped; a thread is turning the audio into text.
+    Transcribing(mpsc::Receiver<Result<String>>),
 }
 
 /// State for PR creation status popup (loading/success/error)
@@ -956,6 +981,9 @@ impl App {
                 review_to_running_task_id: None,
                 diff_popup: None,
                 pr_generation_rx: None,
+                voice_engine: Arc::new(crate::voice::SystemVoice),
+                voice_hold: crate::voice::hold::HoldDetector::new(),
+                voice: None,
                 pr_status_popup: None,
                 pr_creation_rx: None,
                 setup_rx: None,
@@ -1213,6 +1241,9 @@ impl App {
                 review_to_running_task_id: None,
                 diff_popup: None,
                 pr_generation_rx: None,
+                voice_engine: Arc::new(crate::voice::SystemVoice),
+                voice_hold: crate::voice::hold::HoldDetector::new(),
+                voice: None,
                 pr_status_popup: None,
                 pr_creation_rx: None,
                 setup_rx: None,
@@ -1353,6 +1384,7 @@ impl App {
             }
 
             dirty |= self.pump_background_results()?;
+            dirty |= self.pump_voice_result();
 
             if last_housekeeping.elapsed() >= HOUSEKEEPING_TICK {
                 last_housekeeping = Instant::now();
@@ -1549,6 +1581,8 @@ impl App {
     fn run_housekeeping(&mut self) -> bool {
         let mut changed = false;
         let now = Instant::now();
+
+        changed |= self.poll_voice_release(now);
 
         // Process MCP transition requests from the command queue, on their own
         // interval: this is a SQLite query, and housekeeping's tick is faster
@@ -4550,12 +4584,15 @@ impl App {
             return Ok(());
         }
 
-        // Prompt step open: insert pasted text at the caret.
-        if self.state.wizard_step() == Some(WizardStep::Prompt) {
-            let prompt = self.prompt_mut();
-            let cursor = prompt.cursor;
-            prompt.buffer.insert_str(cursor, &text);
-            prompt.cursor += text.len();
+        // A text step open: insert pasted text at the caret. A title is one
+        // line, so a multi-line paste is flattened into it.
+        match self.state.wizard_step() {
+            Some(WizardStep::Prompt) => self.prompt_mut().insert_str(&text),
+            Some(WizardStep::Title) => {
+                let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.wizard_mut().title.insert_str(&flat);
+            }
+            _ => {}
         }
 
         Ok(())
@@ -4854,6 +4891,12 @@ impl App {
                 || self.handle_skill_search_key(key)
                 || self.handle_file_search_key(key))
         {
+            return Ok(());
+        }
+
+        // Before the validation clear below, so the repeats of a held Space do
+        // not wipe a dictation error the moment it is shown.
+        if self.handle_voice_key(key) {
             return Ok(());
         }
 
@@ -5746,9 +5789,205 @@ impl App {
         }
     }
 
+    /// Dictation keys on the title and prompt steps. Returns whether the key
+    /// was consumed; an unconsumed key goes on to the field as usual.
+    ///
+    /// A Space is typed the moment it arrives unless it completes a hold, so
+    /// typing never waits on the detector. See `voice::hold`.
+    fn handle_voice_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crate::voice::hold::HoldEvent;
+        use crossterm::event::KeyModifiers;
+
+        if !self.state.config.voice.enabled {
+            return false;
+        }
+        let step = match self.state.wizard_step() {
+            Some(step @ (WizardStep::Title | WizardStep::Prompt)) => step,
+            _ => return false,
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let recording = matches!(
+            self.state.voice,
+            Some(VoiceSession {
+                phase: VoicePhase::Recording(_),
+                ..
+            })
+        );
+
+        // Esc stops the dictation, not the wizard: a second Esc still closes.
+        if key.code == KeyCode::Esc && self.state.voice.is_some() {
+            self.cancel_voice();
+            return true;
+        }
+
+        if key.code == KeyCode::Char('r') && ctrl {
+            if recording {
+                self.finish_voice();
+            } else if self.state.voice.is_none() {
+                self.start_voice(step, false);
+            }
+            return true;
+        }
+
+        let is_space = key.code == KeyCode::Char(' ') && !ctrl && !alt;
+        if recording {
+            if is_space {
+                // Keeps the release timer of a held recording fed.
+                self.state.voice_hold.on_space(Instant::now());
+            }
+            return true;
+        }
+
+        if !is_space {
+            self.state.voice_hold.on_other_key();
+            return false;
+        }
+        match self.state.voice_hold.on_space(Instant::now()) {
+            HoldEvent::Typed => false,
+            // A hold whose recording could not start, or that began while a
+            // transcription was still running: its repeats type nothing.
+            HoldEvent::Swallow => true,
+            HoldEvent::Start { remove_spaces } => {
+                let field = self.voice_field_mut(step);
+                for _ in 0..remove_spaces {
+                    if field.as_str()[..field.cursor].ends_with(' ') {
+                        field.backspace();
+                    }
+                }
+                if self.state.voice.is_none() {
+                    self.start_voice(step, true);
+                }
+                true
+            }
+        }
+    }
+
+    fn voice_field_mut(&mut self, step: WizardStep) -> &mut TextInput {
+        let wizard = self.wizard_mut();
+        if step == WizardStep::Title {
+            &mut wizard.title
+        } else {
+            &mut wizard.prompt
+        }
+    }
+
+    fn start_voice(&mut self, field: WizardStep, held: bool) {
+        match self.state.voice_engine.start(&self.state.config.voice) {
+            Ok(recording) => {
+                self.state.voice = Some(VoiceSession {
+                    field,
+                    held,
+                    phase: VoicePhase::Recording(recording),
+                });
+            }
+            Err(e) => {
+                // A failed hold leaves the detector recording, so the rest of
+                // its repeats are swallowed rather than typed as spaces and
+                // retried every third one.
+                if !held {
+                    self.state.voice_hold.reset();
+                }
+                self.wizard_mut().validation = Some(format!("Dictation: {e:#}"));
+            }
+        }
+    }
+
+    /// Stop recording and transcribe on a thread of its own: stopping waits
+    /// for the recorder to finalise its file, and a local model takes seconds.
+    fn finish_voice(&mut self) {
+        let Some(session) = self.state.voice.take() else {
+            return;
+        };
+        let VoicePhase::Recording(recording) = session.phase else {
+            self.state.voice = Some(session);
+            return;
+        };
+        let config = self.state.config.voice.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(recording.finish(&config));
+        });
+        self.state.voice = Some(VoiceSession {
+            phase: VoicePhase::Transcribing(rx),
+            ..session
+        });
+    }
+
+    /// Drop the dictation in progress. A recording is stopped and its audio
+    /// deleted; a transcription still running finishes into a closed channel.
+    ///
+    /// The hold detector is left alone: if Space is still held, its repeats
+    /// must keep being swallowed until the release, not typed.
+    fn cancel_voice(&mut self) {
+        if let Some(session) = self.state.voice.take() {
+            if let VoicePhase::Recording(recording) = session.phase {
+                recording.cancel();
+            }
+        }
+    }
+
+    /// End a held recording once its Space stops repeating. Returns whether
+    /// anything on screen changed.
+    fn poll_voice_release(&mut self, now: Instant) -> bool {
+        if !self.state.voice_hold.released(now) {
+            return false;
+        }
+        self.state.voice_hold.reset();
+        let held_recording = matches!(
+            self.state.voice,
+            Some(VoiceSession {
+                held: true,
+                phase: VoicePhase::Recording(_),
+                ..
+            })
+        );
+        if held_recording {
+            self.finish_voice();
+        }
+        true
+    }
+
+    /// Collect a finished transcription. Returns whether anything changed.
+    fn pump_voice_result(&mut self) -> bool {
+        let Some(VoiceSession {
+            field,
+            phase: VoicePhase::Transcribing(ref rx),
+            ..
+        }) = self.state.voice
+        else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("the transcriber stopped without an answer"))
+            }
+        };
+        self.state.voice = None;
+        // The wizard moved on, or closed, while this was running.
+        if self.state.wizard_step() != Some(field) {
+            return true;
+        }
+        match result {
+            Ok(text) if text.trim().is_empty() => {
+                self.wizard_mut().validation = Some("Dictation: heard nothing.".to_string());
+            }
+            Ok(text) => insert_dictation(self.voice_field_mut(field), &text),
+            Err(e) => {
+                tracing::warn!(error = %e, "dictation failed");
+                self.wizard_mut().validation = Some(format!("Dictation: {e:#}"));
+            }
+        }
+        true
+    }
+
     /// Close the wizard, discarding it. Any open dropdown goes with it, and so
-    /// does the note of which agent its plugin list was filtered by.
+    /// does the note of which agent its plugin list was filtered by, and any
+    /// dictation into it.
     fn cancel_wizard(&mut self) {
+        self.cancel_voice();
         self.state.wizard = None;
         self.state.plugins_filtered_for = None;
         self.state.task_ref_search = None;
@@ -11674,6 +11913,23 @@ fn char_display_width(ch: char) -> usize {
     ratatui::text::Span::raw(ch.to_string()).width()
 }
 
+/// Put a transcript in at the caret, separated by a space from any word
+/// directly on either side of it.
+fn insert_dictation(field: &mut TextInput, text: &str) {
+    let text = text.trim();
+    let before = field.as_str()[..field.cursor].chars().next_back();
+    let after = field.as_str()[field.cursor..].chars().next();
+    let mut piece = String::new();
+    if before.is_some_and(|c| !c.is_whitespace()) {
+        piece.push(' ');
+    }
+    piece.push_str(text);
+    if after.is_some_and(|c| !c.is_whitespace()) {
+        piece.push(' ');
+    }
+    field.insert_str(&piece);
+}
+
 /// Map a byte offset in `text` to the (col, row) of the terminal cell it
 /// will render on, using the same char-by-char wrap rule as `wrap_spans`.
 ///
@@ -15170,7 +15426,7 @@ fn draw_wizard(
     let body = rows[4];
     match wizard.step() {
         WizardStep::Title => draw_wizard_text_field(
-            "Title",
+            &voice_field_title("Title", WizardStep::Title, state),
             &wizard.title,
             state,
             frame,
@@ -15179,7 +15435,7 @@ fn draw_wizard(
             &HashSet::new(),
         ),
         WizardStep::Prompt => draw_wizard_text_field(
-            "Prompt",
+            &voice_field_title("Prompt", WizardStep::Prompt, state),
             &wizard.prompt,
             state,
             frame,
@@ -15207,6 +15463,26 @@ fn draw_wizard(
             ))),
             rows[5],
         );
+    }
+}
+
+/// A text field's border title, carrying the dictation state when dictation is
+/// on. Static labels: nothing on the board animates.
+fn voice_field_title(label: &str, step: WizardStep, state: &AppState) -> String {
+    if !state.config.voice.enabled {
+        return label.to_string();
+    }
+    match &state.voice {
+        Some(session) if session.field == step => match (&session.phase, session.held) {
+            (VoicePhase::Recording(_), true) => {
+                format!("{label} · ● REC — release Space to stop, Esc cancels")
+            }
+            (VoicePhase::Recording(_), false) => {
+                format!("{label} · ● REC — C-r to stop, Esc cancels")
+            }
+            (VoicePhase::Transcribing(_), _) => format!("{label} · transcribing…"),
+        },
+        _ => format!("{label} · hold Space to dictate"),
     }
 }
 

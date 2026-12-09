@@ -17350,3 +17350,307 @@ fn a_refresh_verdict_for_a_status_the_task_has_left_is_dropped() {
         "a verdict for the task's current status still applies"
     );
 }
+
+// --- Voice dictation in the wizard ---
+
+/// Stands in for the microphone: every recording "hears" `transcript`.
+#[cfg(feature = "test-mocks")]
+struct FakeVoice {
+    transcript: Result<String, String>,
+    starts: Arc<std::sync::atomic::AtomicUsize>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    refuse: bool,
+}
+
+#[cfg(feature = "test-mocks")]
+struct FakeRecording {
+    transcript: Result<String, String>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "test-mocks")]
+impl crate::voice::ActiveRecording for FakeRecording {
+    fn finish(self: Box<Self>, _: &crate::config::VoiceConfig) -> anyhow::Result<String> {
+        self.transcript.clone().map_err(|e| anyhow::anyhow!(e))
+    }
+    fn cancel(self: Box<Self>) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+impl crate::voice::VoiceEngine for FakeVoice {
+    fn start(
+        &self,
+        _: &crate::config::VoiceConfig,
+    ) -> anyhow::Result<Box<dyn crate::voice::ActiveRecording>> {
+        if self.refuse {
+            anyhow::bail!("No recorder found");
+        }
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(FakeRecording {
+            transcript: self.transcript.clone(),
+            cancelled: self.cancelled.clone(),
+        }))
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+struct VoiceProbe {
+    starts: Arc<std::sync::atomic::AtomicUsize>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// An app with dictation on, the wizard open on its title step, and a fake
+/// microphone that hears `transcript`.
+#[cfg(feature = "test-mocks")]
+fn voice_app(transcript: Result<&str, &str>, refuse: bool) -> (App, VoiceProbe) {
+    let mut app = make_test_app();
+    app.state.config.voice.enabled = true;
+    let probe = VoiceProbe {
+        starts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    app.state.voice_engine = Arc::new(FakeVoice {
+        transcript: transcript.map(str::to_string).map_err(str::to_string),
+        starts: probe.starts.clone(),
+        cancelled: probe.cancelled.clone(),
+        refuse,
+    });
+    app.state.wizard = Some(crate::tui::wizard::WizardState::creating());
+    (app, probe)
+}
+
+/// Spaces pressed back to back in a test arrive microseconds apart, which is
+/// exactly what a held key's autorepeat looks like.
+#[cfg(feature = "test-mocks")]
+fn hold_space(app: &mut App) {
+    for _ in 0..crate::voice::hold::HOLD_PRESSES {
+        press_key(app, KeyCode::Char(' '));
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+fn wait_for_transcript(app: &mut App) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !app.pump_voice_result() {
+        assert!(Instant::now() < deadline, "no transcript arrived");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+fn title_text(app: &App) -> String {
+    app.state.wizard.as_ref().unwrap().title.as_str().to_string()
+}
+
+#[cfg(feature = "test-mocks")]
+fn is_recording(app: &App) -> bool {
+    matches!(
+        app.state.voice,
+        Some(VoiceSession {
+            phase: VoicePhase::Recording(_),
+            ..
+        })
+    )
+}
+
+/// Off by default, and off means Space is a space however fast it comes.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn with_dictation_off_a_held_space_types_spaces() {
+    let (mut app, probe) = voice_app(Ok("unused"), false);
+    app.state.config.voice.enabled = false;
+    for _ in 0..6 {
+        press_key(&mut app, KeyCode::Char(' '));
+    }
+    assert_eq!(title_text(&app), "      ");
+    assert!(app.state.voice.is_none());
+    assert_eq!(probe.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn holding_space_records_and_takes_back_the_spaces_it_typed() {
+    let (mut app, probe) = voice_app(Ok("unused"), false);
+    type_str(&mut app, "fix");
+    hold_space(&mut app);
+    assert_eq!(title_text(&app), "fix");
+    assert!(is_recording(&app));
+    assert_eq!(probe.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The transcript lands at the caret, so the caret must not move while the
+/// microphone is open.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn keys_are_swallowed_while_recording() {
+    let (mut app, _) = voice_app(Ok("unused"), false);
+    hold_space(&mut app);
+    type_str(&mut app, "abc");
+    press_key(&mut app, KeyCode::Left);
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(title_text(&app), "");
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
+    assert!(is_recording(&app));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn releasing_space_transcribes_into_the_title() {
+    let (mut app, _) = voice_app(Ok("login bug"), false);
+    type_str(&mut app, "fix");
+    hold_space(&mut app);
+
+    // Still repeating: nothing ends.
+    assert!(!app.poll_voice_release(Instant::now()));
+    assert!(is_recording(&app));
+
+    let later = Instant::now() + crate::voice::hold::RELEASE_GAP * 2;
+    assert!(app.poll_voice_release(later));
+    assert!(matches!(
+        app.state.voice,
+        Some(VoiceSession {
+            phase: VoicePhase::Transcribing(_),
+            ..
+        })
+    ));
+
+    wait_for_transcript(&mut app);
+    assert_eq!(title_text(&app), "fix login bug");
+    assert!(app.state.voice.is_none());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn ctrl_r_dictates_into_the_prompt_without_holding_space() {
+    let (mut app, _) = voice_app(Ok("add tests"), false);
+    open_prompt_step(&mut app);
+    type_str(&mut app, "then");
+    let ctrl_r = crossterm::event::KeyEvent::new(
+        KeyCode::Char('r'),
+        crossterm::event::KeyModifiers::CONTROL,
+    );
+    app.handle_key(ctrl_r).unwrap();
+    assert!(is_recording(&app));
+    // A toggled recording does not end on silence.
+    assert!(!app.poll_voice_release(Instant::now() + std::time::Duration::from_secs(5)));
+    assert!(is_recording(&app));
+
+    app.handle_key(ctrl_r).unwrap();
+    wait_for_transcript(&mut app);
+    assert_eq!(wiz(&app).buffer, "then add tests");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn esc_cancels_the_dictation_but_not_the_wizard() {
+    let (mut app, probe) = voice_app(Ok("unused"), false);
+    hold_space(&mut app);
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.voice.is_none());
+    assert!(probe.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(app.state.wizard.is_some());
+
+    // The key is still held: its repeats type nothing and start nothing.
+    hold_space(&mut app);
+    assert_eq!(title_text(&app), "");
+    assert_eq!(probe.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.wizard.is_none());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn closing_the_wizard_stops_the_microphone() {
+    let (mut app, probe) = voice_app(Ok("unused"), false);
+    hold_space(&mut app);
+    app.cancel_wizard();
+    assert!(app.state.voice.is_none());
+    assert!(probe.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// A transcript that arrives after the user moved on goes nowhere, rather
+/// than into whichever field is open now.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_transcript_for_a_step_already_left_is_dropped() {
+    let (mut app, _) = voice_app(Ok("late words"), false);
+    type_str(&mut app, "title");
+    hold_space(&mut app);
+    app.finish_voice();
+    app.wizard_mut().advance();
+    assert_ne!(app.state.wizard_step(), Some(WizardStep::Title));
+
+    wait_for_transcript(&mut app);
+    assert_eq!(title_text(&app), "title");
+    assert!(!app.state.wizard.as_ref().unwrap().prompt.as_str().contains("late"));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_recorder_that_will_not_start_says_why_and_types_nothing() {
+    let (mut app, _) = voice_app(Ok("unused"), true);
+    hold_space(&mut app);
+    hold_space(&mut app);
+    assert!(app.state.voice.is_none());
+    assert_eq!(title_text(&app), "");
+    let validation = app.state.wizard.as_ref().unwrap().validation.clone();
+    assert!(
+        validation.as_deref().unwrap_or("").contains("No recorder found"),
+        "{validation:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_failed_transcription_is_reported_in_the_wizard() {
+    let (mut app, _) = voice_app(Err("voice.command failed: no model"), false);
+    hold_space(&mut app);
+    app.finish_voice();
+    wait_for_transcript(&mut app);
+    let validation = app.state.wizard.as_ref().unwrap().validation.clone();
+    assert!(validation.unwrap().contains("no model"));
+    assert_eq!(title_text(&app), "");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_field_border_shows_the_dictation_state() {
+    let (mut app, _) = voice_app(Ok("unused"), false);
+    assert!(voice_field_title("Title", WizardStep::Title, &app.state).contains("hold Space"));
+    hold_space(&mut app);
+    assert!(voice_field_title("Title", WizardStep::Title, &app.state).contains("REC"));
+    app.state.config.voice.enabled = false;
+    assert_eq!(voice_field_title("Title", WizardStep::Title, &app.state), "Title");
+}
+
+#[test]
+fn a_dictated_phrase_is_spaced_from_the_words_around_it() {
+    let mut field = TextInput::new();
+    field.set_text("fixbug");
+    field.cursor = 3;
+    insert_dictation(&mut field, " the login ");
+    assert_eq!(field.as_str(), "fix the login bug");
+
+    let mut field = TextInput::new();
+    insert_dictation(&mut field, "hello");
+    assert_eq!(field.as_str(), "hello");
+
+    let mut field = TextInput::new();
+    field.set_text("a ");
+    insert_dictation(&mut field, "b");
+    assert_eq!(field.as_str(), "a b");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_paste_into_the_title_is_flattened_to_one_line() {
+    let mut app = make_test_app();
+    app.state.wizard = Some(crate::tui::wizard::WizardState::creating());
+    app.handle_paste("fix\nthe   bug\n".to_string()).unwrap();
+    assert_eq!(title_text(&app), "fix the bug");
+}

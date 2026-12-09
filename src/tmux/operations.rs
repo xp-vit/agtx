@@ -223,7 +223,7 @@ impl PaneMetrics {
 ///
 /// So the inner command is quoted here rather than interpolated raw, closing the
 /// quote and reopening it around each literal `'` in the usual POSIX way.
-fn single_quote(text: &str) -> String {
+pub(crate) fn single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 

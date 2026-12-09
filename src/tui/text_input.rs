@@ -52,6 +52,12 @@ impl TextInput {
         self.cursor += c.len_utf8();
     }
 
+    /// Insert `text` at the caret, leaving the caret after it.
+    pub fn insert_str(&mut self, text: &str) {
+        self.buffer.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
             let start = prev_char_boundary(&self.buffer, self.cursor);
