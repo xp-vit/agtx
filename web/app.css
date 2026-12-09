@@ -160,6 +160,13 @@ main { flex: 1; padding: 0.7rem 0.9rem calc(var(--safe-bottom) + 2rem); }
 .chip.agent { color: var(--column); border-color: color-mix(in srgb, var(--column) 40%, var(--border)); }
 .chip.blocked { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border)); }
 .chip.deps { color: var(--selected); border-color: color-mix(in srgb, var(--selected) 45%, var(--border)); }
+.chip.blocks { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+
+/* Priority badge — same P0..P3 vocabulary as the TUI's cards. */
+.prio { font-size: 0.7rem; font-weight: 700; line-height: 1.6; flex: 0 0 auto; color: var(--dim); }
+.prio.urgent { color: var(--danger); }
+.prio.high   { color: var(--accent); }
+.prio.medium { color: var(--text); }
 
 /* Phase glyph — same vocabulary as the TUI's cards. */
 .phase { font-size: 0.95rem; line-height: 1.3; width: 1.1em; text-align: center; flex: 0 0 auto; }

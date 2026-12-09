@@ -15,7 +15,8 @@ you take over and drive it to Review — that's where your responsibility ends.
 
 You have access to these agtx MCP tools:
 
-- **list_tasks** — List all tasks, optionally filtered by status
+- **list_tasks** — List all tasks, optionally filtered by status. Ordered by priority
+  (urgent first), then the board's manual position.
 - **get_task** — Get full details of a specific task. Includes `allowed_actions`
   showing which transitions are valid given the task's status and plugin rules.
 - **move_task** — Queue a task state transition (the TUI executes it with full side effects)
@@ -67,7 +68,8 @@ Backlog → Research → Planning → Running → Review
    - If the task is in Running and running is complete → `move_forward` to Review
    - If the task is already in Review, your job is done for that task
 4. **Concurrency:** Don't worry about how many tasks are active — the user controls
-   what enters Planning/Running. Just advance what's there.
+   what enters Planning/Running. Just advance what's there. When several tasks are
+   ready to advance at once, take them in `list_tasks` order — higher priority first.
 5. **Error handling:** If `get_transition_status` shows an error, investigate
    and try a different approach.
 6. **When idle:** After processing all current work, output exactly

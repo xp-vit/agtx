@@ -73,11 +73,11 @@ You have access to these tools via the agtx MCP server. Tool parameters are self
 
 | Tool | Purpose |
 |------|---------|
-| `list_tasks` | List all tasks, optionally filter by status |
-| `get_task` | Get task details + `allowed_actions` |
+| `list_tasks` | List all tasks (priority order), optionally filter by status |
+| `get_task` | Get task details + `allowed_actions`, `blocking_tasks`, `dependents` |
 | `create_task` | Create a single backlog task |
 | `create_tasks_batch` | Batch create with index-based dependencies |
-| `update_task` | Modify backlog task (title, description, deps) |
+| `update_task` | Modify backlog task (title, description, deps); `priority` in any status |
 | `delete_task` | Delete backlog task |
 | `move_task` | Advance task (move_forward, escalate_to_user) |
 | `read_pane_content` | Read agent's tmux output (last N lines) |
@@ -98,6 +98,10 @@ create_tasks_batch({
 ```
 
 Tasks 1 and 2 run in parallel (both depend on 0). Task 3 waits for both.
+
+Any task may carry `"priority"`: `none` (default), `low`, `medium`, `high` or `urgent`.
+The board sorts by it (urgent on top, shown as `P0`) — set it only when one task should
+clearly be picked up before the others.
 
 ## Sweep — Push Conversation to Board
 
