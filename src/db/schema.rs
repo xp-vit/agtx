@@ -491,8 +491,7 @@ impl Database {
                 base_agent = ?18,
                 kind = ?19,
                 parent_id = ?20,
-                repo_path = ?21,
-                priority = ?22
+                repo_path = ?21
             WHERE id = ?1
             "#,
             params![
@@ -517,14 +516,16 @@ impl Database {
                 task.kind.as_str(),
                 task.parent_id,
                 task.repo_path,
-                task.priority.as_i64(),
             ],
         )?;
         Ok(())
     }
 
     /// Set one task's priority, touching nothing else in the row — the board's
-    /// `+`/`-` keys, so they cannot write back a stale copy of other fields.
+    /// `+`/`-` keys and MCP `update_task`. The only writer besides
+    /// `insert_task`: `update_task` leaves the column alone, so a stale copy
+    /// of the row (the TUI writes back its board copy on every move) cannot
+    /// undo a priority change made elsewhere.
     pub fn set_priority(&self, task_id: &str, priority: TaskPriority) -> Result<()> {
         self.conn.execute(
             "UPDATE tasks SET priority = ?2, updated_at = ?3 WHERE id = ?1",

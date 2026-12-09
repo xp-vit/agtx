@@ -2222,7 +2222,12 @@ impl AgtxMcpServer {
             return "No fields to update".to_string();
         }
 
-        match db.update_task(&task) {
+        // `update_task` never writes priority (see `Database::set_priority`).
+        let written = db.update_task(&task).and_then(|()| match priority {
+            Some(p) => db.set_priority(&task.id, p),
+            None => Ok(()),
+        });
+        match written {
             Ok(()) => {
                 let response = UpdateTaskResponse {
                     id: task.id,

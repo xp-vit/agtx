@@ -1307,17 +1307,20 @@ fn swap_positions_moves_tasks_sharing_a_position() {
 
 #[test]
 #[cfg(feature = "test-mocks")]
-fn set_priority_and_update_task_write_priority() {
+fn set_priority_writes_and_update_task_keeps_priority() {
     use agtx::db::TaskPriority;
     let db = Database::open_in_memory_project().unwrap();
     let t = Task::new("t", "claude", "p");
     db.create_task(&t).unwrap();
     db.set_priority(&t.id, TaskPriority::Urgent).unwrap();
     assert_eq!(db.get_task(&t.id).unwrap().unwrap().priority, TaskPriority::Urgent);
-    let mut t2 = db.get_task(&t.id).unwrap().unwrap();
-    t2.priority = TaskPriority::Low;
-    db.update_task(&t2).unwrap();
-    assert_eq!(db.get_task(&t.id).unwrap().unwrap().priority, TaskPriority::Low);
+    // A stale copy (priority None) written back does not undo the change.
+    let mut stale = t.clone();
+    stale.title = "t2".to_string();
+    db.update_task(&stale).unwrap();
+    let reread = db.get_task(&t.id).unwrap().unwrap();
+    assert_eq!(reread.title, "t2");
+    assert_eq!(reread.priority, TaskPriority::Urgent);
 }
 
 #[test]

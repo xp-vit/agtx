@@ -297,7 +297,9 @@ pub struct Task {
     /// and for a workspace epic that spans repositories. See `crate::workspace`.
     #[serde(default)]
     pub repo_path: Option<String>,
-    /// How urgent the task is; sorts the board before `position`.
+    /// How urgent the task is; sorts the board before `position`. Written
+    /// only by `Database::insert_task` and `Database::set_priority` — never by
+    /// `update_task`, for the same reason as `position`.
     #[serde(default)]
     pub priority: TaskPriority,
     /// Manual order within one priority level, ascending. Starts as the
