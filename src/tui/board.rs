@@ -11,6 +11,25 @@ pub struct Lane {
     pub epic_id: Option<String>,
 }
 
+/// A direction to move a card within its cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shift {
+    Up,
+    Down,
+}
+
+/// Why a card cannot move within its cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShiftBlocked {
+    /// No card selected, or the cursor is on a lane header.
+    NoCard,
+    /// Already first / last in the cell.
+    Edge,
+    /// The neighbour has a different priority; reorder never crosses levels.
+    /// Carries the neighbour's priority.
+    PriorityBoundary(crate::db::TaskPriority),
+}
+
 /// Where a task is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneSlot {
@@ -87,7 +106,8 @@ impl BoardState {
             .collect()
     }
 
-    /// Every lane, epic lanes first (in creation order), the default lane last.
+    /// Every lane, epic lanes first (in board order — priority, then manual
+    /// position), the default lane last.
     pub fn lanes(&self) -> Vec<Lane> {
         let mut lanes: Vec<Lane> = self
             .lane_epic_ids()
@@ -177,6 +197,31 @@ impl BoardState {
         }
         let column_tasks = self.tasks_in_column(self.selected_column);
         column_tasks.get(self.selected_row).copied()
+    }
+
+    /// The selected card and the card next to it in the same cell, for a
+    /// reorder. Reordering stays within one priority level: the board sorts by
+    /// priority first, so swapping positions across levels would change
+    /// nothing visible.
+    pub fn neighbour_in_cell(&self, dir: Shift) -> Result<(&Task, &Task), ShiftBlocked> {
+        if self.header_focused {
+            return Err(ShiftBlocked::NoCard);
+        }
+        let cell = self.tasks_in_column(self.selected_column);
+        let Some(&task) = cell.get(self.selected_row) else {
+            return Err(ShiftBlocked::NoCard);
+        };
+        let other = match dir {
+            Shift::Up => self.selected_row.checked_sub(1).and_then(|i| cell.get(i)),
+            Shift::Down => cell.get(self.selected_row + 1),
+        };
+        let Some(&other) = other else {
+            return Err(ShiftBlocked::Edge);
+        };
+        if other.priority != task.priority {
+            return Err(ShiftBlocked::PriorityBoundary(other.priority));
+        }
+        Ok((task, other))
     }
 
     /// Get the currently selected task (mutable)

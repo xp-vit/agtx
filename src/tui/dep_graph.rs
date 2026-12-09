@@ -10,7 +10,7 @@
 //! the "unblocked" rule stays consistent with the board's move-gating
 //! (`Database::deps_satisfied`).
 
-use crate::db::{Task, TaskStatus};
+use crate::db::{Task, TaskPriority, TaskStatus};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A single task rendered in the dependency graph.
@@ -26,17 +26,24 @@ pub struct DepNode {
     pub level: usize,
     /// Titles of the task's (in-graph) dependencies, for the per-node hint line.
     pub dep_titles: Vec<String>,
+    /// Titles of the (in-graph) tasks that depend on this one.
+    pub dependent_titles: Vec<String>,
+    /// The task's priority; orders nodes within a level.
+    pub priority: TaskPriority,
+    /// The task's manual position; breaks priority ties within a level.
+    pub position: i64,
 }
 
 /// The full dependency graph: nodes plus the level groupings used for layout.
 #[derive(Debug, Clone, Default)]
 pub struct DepGraph {
-    /// All nodes, ordered by `(level, title)`.
+    /// All nodes, ordered by `(level, priority desc, position, title)` —
+    /// board order within each level.
     pub nodes: Vec<DepNode>,
     /// Directed edges `(dependency_id, dependent_id)`.
     pub edges: Vec<(String, String)>,
     /// Indices into `nodes`, grouped by level. `levels[l]` lists every node at
-    /// column `l`, already sorted by title.
+    /// column `l`, already in board order.
     pub levels: Vec<Vec<usize>>,
 }
 
@@ -175,6 +182,14 @@ pub fn build_dep_graph(tasks: &[Task], deps_satisfied: impl Fn(&Task) -> bool) -
                         .collect()
                 })
                 .unwrap_or_default();
+            let dependent_titles = dependents
+                .get(&task.id)
+                .map(|d| {
+                    d.iter()
+                        .filter_map(|id| title_of.get(id.as_str()).map(|t| t.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
             DepNode {
                 task_id: task.id.clone(),
                 title: task.title.clone(),
@@ -182,14 +197,21 @@ pub fn build_dep_graph(tasks: &[Task], deps_satisfied: impl Fn(&Task) -> bool) -
                 unblocked,
                 level,
                 dep_titles,
+                dependent_titles,
+                priority: task.priority,
+                position: task.position,
             }
         })
         .collect();
 
-    // Stable ordering: by level, then title, then id.
+    // Stable ordering: by level, then board order (priority, position), then
+    // title and id. A batch move walks nodes in this order, so the most urgent
+    // unblocked task is queued first.
     nodes.sort_by(|a, b| {
         a.level
             .cmp(&b.level)
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| a.position.cmp(&b.position))
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.task_id.cmp(&b.task_id))
     });
@@ -207,6 +229,67 @@ pub fn build_dep_graph(tasks: &[Task], deps_satisfied: impl Fn(&Task) -> bool) -
         edges,
         levels,
     }
+}
+
+/// How a task relates to the selected one, for the board's highlight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepRole {
+    /// The selected task depends on this one.
+    Dependency,
+    /// This task depends on the selected one.
+    Dependent,
+}
+
+/// The selected task's dependencies and dependents among `tasks`, by id. A
+/// task that is both (a cycle) reads as a dependency. The selected task itself
+/// is never in the map.
+pub fn dep_roles<'a>(selected: &Task, tasks: &'a [Task]) -> HashMap<&'a str, DepRole> {
+    let deps: HashSet<String> = parse_refs(&selected.referenced_tasks).into_iter().collect();
+    let mut roles = HashMap::new();
+    for task in tasks {
+        if task.id == selected.id {
+            continue;
+        }
+        if deps.contains(&task.id) {
+            roles.insert(task.id.as_str(), DepRole::Dependency);
+        } else if parse_refs(&task.referenced_tasks).contains(&selected.id) {
+            roles.insert(task.id.as_str(), DepRole::Dependent);
+        }
+    }
+    roles
+}
+
+/// A card's dependency markers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DepCounts {
+    /// Dependencies not yet in Review/Done. A reference to a task that is
+    /// not on the board counts as satisfied, as in `Database::deps_satisfied`.
+    pub waits_on: usize,
+    /// Tasks held up by this one: they depend on it, they are not Done, and
+    /// it is not yet in Review/Done.
+    pub blocks: usize,
+}
+
+/// Every task's dependency markers, by id; tasks with neither count are
+/// left out.
+pub fn dep_counts(tasks: &[Task]) -> HashMap<String, DepCounts> {
+    let by_id: HashMap<&str, &Task> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut counts: HashMap<String, DepCounts> = HashMap::new();
+    for task in tasks {
+        for dep_id in parse_refs(&task.referenced_tasks) {
+            let Some(dep) = by_id.get(dep_id.as_str()) else {
+                continue;
+            };
+            if matches!(dep.status, TaskStatus::Review | TaskStatus::Done) {
+                continue;
+            }
+            counts.entry(task.id.clone()).or_default().waits_on += 1;
+            if task.status != TaskStatus::Done {
+                counts.entry(dep.id.clone()).or_default().blocks += 1;
+            }
+        }
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -237,6 +320,8 @@ mod tests {
             kind: crate::db::TaskKind::Task,
             parent_id: None,
             repo_path: None,
+            priority: crate::db::TaskPriority::None,
+            position: 0,
             archived_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -381,5 +466,67 @@ mod tests {
         let g = build_dep_graph(&[], |_| true);
         assert!(g.is_empty());
         assert_eq!(g.level_count(), 0);
+    }
+
+    #[test]
+    fn priority_orders_nodes_within_a_level() {
+        let mut low = task("a", TaskStatus::Backlog, None);
+        low.priority = TaskPriority::Low;
+        let mut urgent = task("b", TaskStatus::Backlog, None);
+        urgent.priority = TaskPriority::Urgent;
+        let mut late = task("c", TaskStatus::Backlog, None);
+        late.priority = TaskPriority::Urgent;
+        late.position = 5;
+        let tasks = vec![low, late, urgent];
+        let g = build_dep_graph(&tasks, satisfied_fn(tasks.clone()));
+        let order: Vec<&str> = g.nodes.iter().map(|n| n.task_id.as_str()).collect();
+        assert_eq!(order, vec!["b", "c", "a"]);
+        assert_eq!(g.unblocked_ids(), vec!["b", "c", "a"]);
+    }
+
+    #[test]
+    fn dependent_titles_lists_who_waits() {
+        let tasks = vec![
+            task("a", TaskStatus::Running, None),
+            task("b", TaskStatus::Backlog, Some("a")),
+            task("c", TaskStatus::Backlog, Some("a")),
+        ];
+        let g = build_dep_graph(&tasks, satisfied_fn(tasks.clone()));
+        let mut titles = node(&g, "a").dependent_titles.clone();
+        titles.sort();
+        assert_eq!(titles, vec!["Task b".to_string(), "Task c".to_string()]);
+        assert!(node(&g, "b").dependent_titles.is_empty());
+    }
+
+    #[test]
+    fn dep_roles_marks_dependencies_and_dependents() {
+        let tasks = vec![
+            task("a", TaskStatus::Done, None),
+            task("b", TaskStatus::Backlog, Some("a")),
+            task("c", TaskStatus::Backlog, Some("b")),
+            task("d", TaskStatus::Backlog, None),
+        ];
+        let roles = dep_roles(&tasks[1], &tasks);
+        assert_eq!(roles.get("a"), Some(&DepRole::Dependency));
+        assert_eq!(roles.get("c"), Some(&DepRole::Dependent));
+        assert!(!roles.contains_key("b"));
+        assert!(!roles.contains_key("d"));
+    }
+
+    #[test]
+    fn dep_counts_count_only_open_edges() {
+        let tasks = vec![
+            task("done", TaskStatus::Done, None),
+            task("open", TaskStatus::Running, None),
+            task("x", TaskStatus::Backlog, Some("done,open,ghost")),
+            task("finished", TaskStatus::Done, Some("open")),
+        ];
+        let c = dep_counts(&tasks);
+        // x waits only on the unfinished, known dependency.
+        assert_eq!(c["x"].waits_on, 1);
+        // open blocks x, but not the Done task that referenced it.
+        assert_eq!(c["open"].blocks, 1);
+        // A finished dependency holds nobody up.
+        assert!(!c.contains_key("done"));
     }
 }

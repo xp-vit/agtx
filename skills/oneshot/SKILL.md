@@ -127,6 +127,9 @@ Task quality decides whether the run survives:
 - **Dependencies are a real gate.** A Backlog task whose referenced tasks are not yet in
   Review or Done cannot be advanced at all — the move is refused. Use this deliberately
   to sequence, and don't over-wire it: a false dependency stalls a whole branch of the DAG.
+- **Priority is optional ordering, not a gate.** `"priority": "high"` (or `low`, `medium`,
+  `urgent`) on a task sorts it up the board and up `list_tasks`; take startable work in
+  that order.
 
 ```json
 create_tasks_batch({

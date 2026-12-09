@@ -402,6 +402,8 @@ fn test_create_pr_with_content_success() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        priority: crate::db::TaskPriority::None,
+        position: 0,
         archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -507,6 +509,8 @@ fn test_create_pr_with_content_no_changes() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        priority: crate::db::TaskPriority::None,
+        position: 0,
         archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -571,6 +575,8 @@ fn test_create_pr_with_content_push_failure() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        priority: crate::db::TaskPriority::None,
+        position: 0,
         archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -641,6 +647,8 @@ fn test_push_changes_to_existing_pr_success() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        priority: crate::db::TaskPriority::None,
+        position: 0,
         archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -702,6 +710,8 @@ fn test_push_changes_to_existing_pr_no_changes() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        priority: crate::db::TaskPriority::None,
+        position: 0,
         archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -746,6 +756,8 @@ fn test_push_changes_to_existing_pr_no_url() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        priority: crate::db::TaskPriority::None,
+        position: 0,
         archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -19647,6 +19659,85 @@ fn removing_the_first_repo_lands_on_the_workspace_header() {
     assert_eq!(app.state.repo_filter, None);
 }
 
+// === Priority and manual order keys ===
+
+#[cfg(feature = "test-mocks")]
+fn app_with_backlog(titles: &[&str]) -> (App, Vec<String>) {
+    let mut app = make_test_app();
+    let db = crate::db::Database::open_in_memory_project().unwrap();
+    let mut ids = Vec::new();
+    for (i, title) in titles.iter().enumerate() {
+        let mut t = Task::new(*title, "claude", "proj");
+        t.position = i as i64;
+        db.create_task(&t).unwrap();
+        ids.push(t.id);
+    }
+    app.state.db = Some(db);
+    app.refresh_tasks().unwrap();
+    (app, ids)
+}
+
+#[cfg(feature = "test-mocks")]
+fn backlog_titles(app: &App) -> Vec<String> {
+    app.state
+        .board
+        .tasks_in_column(0)
+        .iter()
+        .map(|t| t.title.clone())
+        .collect()
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn shift_j_and_k_reorder_and_the_cursor_follows() {
+    let (mut app, ids) = app_with_backlog(&["a", "b", "c"]);
+    app.state.board.select_task_by_id(&ids[0]);
+
+    app.handle_normal_key(KeyCode::Char('J')).unwrap();
+    assert_eq!(backlog_titles(&app), vec!["b", "a", "c"]);
+    assert_eq!(app.state.board.selected_task().unwrap().id, ids[0]);
+
+    app.handle_normal_key(KeyCode::Char('J')).unwrap();
+    assert_eq!(backlog_titles(&app), vec!["b", "c", "a"]);
+    // At the bottom edge nothing moves.
+    app.handle_normal_key(KeyCode::Char('J')).unwrap();
+    assert_eq!(backlog_titles(&app), vec!["b", "c", "a"]);
+
+    app.handle_normal_key(KeyCode::Char('K')).unwrap();
+    assert_eq!(backlog_titles(&app), vec!["b", "a", "c"]);
+    assert_eq!(app.state.board.selected_task().unwrap().id, ids[0]);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn plus_and_minus_change_priority_and_resort() {
+    let (mut app, ids) = app_with_backlog(&["a", "b"]);
+    app.state.board.select_task_by_id(&ids[1]);
+
+    app.handle_normal_key(KeyCode::Char('+')).unwrap();
+    assert_eq!(backlog_titles(&app), vec!["b", "a"]);
+    let selected = app.state.board.selected_task().unwrap();
+    assert_eq!(selected.id, ids[1]);
+    assert_eq!(selected.priority, crate::db::TaskPriority::Low);
+
+    // A reorder across priority levels is refused with a hint.
+    app.handle_normal_key(KeyCode::Char('J')).unwrap();
+    assert_eq!(backlog_titles(&app), vec!["b", "a"]);
+    assert!(app
+        .state
+        .warning_message
+        .as_ref()
+        .unwrap()
+        .0
+        .contains("priority"));
+
+    app.handle_normal_key(KeyCode::Char('-')).unwrap();
+    let selected = app.state.board.selected_task().unwrap();
+    assert_eq!(selected.priority, crate::db::TaskPriority::None);
+    assert_eq!(backlog_titles(&app), vec!["a", "b"]);
+    assert_eq!(selected.id, ids[1]);
+}
+
 /// `F` with the sidebar focused starts a sync for the selected row's scope —
 /// the footer offers `[F] sync` there, so it must not be swallowed. The repos
 /// have no remote, so the threads end in `Skipped` without touching a network.
@@ -20314,7 +20405,7 @@ fn scrolling_to_the_last_card_of_a_lane_leaves_no_gap_and_keeps_the_epic_named()
 fn board_page_and_jump_keys_move_the_selection() {
     let mut app = make_test_app();
     app.state.board.tasks = (0..6)
-        .map(|i| Task::new(&format!("t{i}"), "test-agent", "project"))
+        .map(|i| Task::new(format!("t{i}"), "test-agent", "project"))
         .collect();
 
     app.handle_normal_key(KeyCode::End).unwrap();

@@ -248,6 +248,19 @@ fn visible_column_range(selected: usize, width: u16) -> std::ops::Range<usize> {
 /// Terminal cells are typically about twice as tall as they are wide, so a
 /// card needs roughly half as many rows as columns to look visually square.
 /// Bounds keep narrow cards usable and very wide cards from dominating the board.
+/// How a card shows its dependencies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CardDeps {
+    /// Backlog task whose dependencies are not all in Review/Done (`⊘`).
+    blocked: bool,
+    /// Unfinished dependencies (`⧖N`).
+    waits_on: usize,
+    /// Tasks this one holds up (`⇢N`).
+    blocks: usize,
+    /// How the card relates to the selected one, if at all.
+    highlight: Option<crate::tui::dep_graph::DepRole>,
+}
+
 fn card_height_for_width(card_width: u16) -> u16 {
     (card_width / 2).clamp(6, 12)
 }
@@ -593,6 +606,9 @@ struct AppState {
     update_install_rx: Option<mpsc::Receiver<Result<String, String>>>,
     // Cache of dependency satisfaction per task ID (refreshed with tasks)
     deps_satisfied_cache: HashMap<String, bool>,
+    /// Each card's dependency markers ("waits on" / "blocks"), computed from
+    /// the whole board in `refresh_tasks`.
+    dep_counts: HashMap<String, crate::tui::dep_graph::DepCounts>,
     // Full-screen dependency-graph overlay (Shift+D)
     dep_graph_popup: Option<DepGraphPopup>,
     /// The `W` overlay: serve the board to a phone, and manage paired devices.
@@ -1376,6 +1392,7 @@ impl App {
                 update_popup: None,
                 update_install_rx: None,
                 deps_satisfied_cache: HashMap::new(),
+                dep_counts: HashMap::new(),
                 dep_graph_popup: None,
                 mobile_popup: None,
                 sync_popup: None,
@@ -1646,6 +1663,7 @@ impl App {
                 update_popup: None,
                 update_install_rx: None,
                 deps_satisfied_cache: HashMap::new(),
+                dep_counts: HashMap::new(),
                 dep_graph_popup: None,
                 mobile_popup: None,
                 sync_popup: None,
@@ -2204,6 +2222,7 @@ impl App {
         if state.board.has_epic_lanes() {
             Self::draw_lanes(state, frame, chunks[1], &board_areas, visible_range);
         } else {
+            let roles = Self::selected_dep_roles(state);
             for (slot, i) in visible_range.enumerate() {
                 let status = &statuses[i];
                 let column_area = board_areas[slot * 2];
@@ -2268,10 +2287,6 @@ impl App {
                         break;
                     }
 
-                    let deps_blocked = state
-                        .deps_satisfied_cache
-                        .get(&task.id)
-                        .is_some_and(|satisfied| !satisfied);
                     Self::draw_task_card(
                         frame,
                         task,
@@ -2279,7 +2294,7 @@ impl App {
                         is_selected,
                         &state.config.theme,
                         state.phase_status_cache.get(&task.id),
-                        deps_blocked,
+                        Self::card_deps(state, task, &roles),
                         state.workspace.is_some() && state.repo_filter.is_none(),
                     );
                 }
@@ -3609,9 +3624,19 @@ impl App {
                 Span::styled(marker, title_style),
                 Span::styled(title_text, title_style),
             ]);
-            // Status line.
+            // Status line: status, priority badge, then what this task holds
+            // up (`→ dependents`).
+            let mut status_text = format!("[{}]", node.status.as_str());
+            if let Some(badge) = node.priority.badge() {
+                status_text.push(' ');
+                status_text.push_str(badge);
+            }
+            if !node.dependent_titles.is_empty() {
+                status_text.push_str(" \u{2192} ");
+                status_text.push_str(&node.dependent_titles.join(", "));
+            }
             let status_line = Line::from(Span::styled(
-                format!("[{}]", node.status.as_str()),
+                truncate_str(&status_text, inner.width as usize),
                 Style::default().fg(hex_to_color(&theme.color_description)),
             ));
             // Dependency hint line.
@@ -3746,6 +3771,7 @@ impl App {
             ..area
         };
         let card_height = card_height_for_width(board_areas[0].width) as i64;
+        let roles = Self::selected_dep_roles(state);
 
         // Lay every lane out top to bottom: (lane, top, open, body height), and
         // the rows the stack may start at.
@@ -3855,10 +3881,6 @@ impl App {
                         && lane.epic_id == board.selected_lane
                         && board.selected_column == i
                         && board.selected_row == j;
-                    let deps_blocked = state
-                        .deps_satisfied_cache
-                        .get(&task.id)
-                        .is_some_and(|satisfied| !satisfied);
                     Self::draw_task_card(
                         frame,
                         task,
@@ -3866,7 +3888,7 @@ impl App {
                         is_selected,
                         &state.config.theme,
                         state.phase_status_cache.get(&task.id),
-                        deps_blocked,
+                        Self::card_deps(state, task, &roles),
                         state.workspace.is_some() && state.repo_filter.is_none(),
                     );
                 }
@@ -3951,6 +3973,40 @@ impl App {
         ])
     }
 
+    /// The selected task's dependencies and dependents on the board, for the
+    /// cards' highlight. Empty when nothing (or a lane header with no
+    /// dependency edges) is selected.
+    fn selected_dep_roles(state: &AppState) -> HashMap<String, crate::tui::dep_graph::DepRole> {
+        state
+            .board
+            .selected_task()
+            .map(|sel| {
+                crate::tui::dep_graph::dep_roles(sel, &state.board.tasks)
+                    .into_iter()
+                    .map(|(id, role)| (id.to_string(), role))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// One card's dependency rendering: lock, markers and highlight.
+    fn card_deps(
+        state: &AppState,
+        task: &Task,
+        roles: &HashMap<String, crate::tui::dep_graph::DepRole>,
+    ) -> CardDeps {
+        let counts = state.dep_counts.get(&task.id).copied().unwrap_or_default();
+        CardDeps {
+            blocked: state
+                .deps_satisfied_cache
+                .get(&task.id)
+                .is_some_and(|satisfied| !satisfied),
+            waits_on: counts.waits_on,
+            blocks: counts.blocks,
+            highlight: roles.get(&task.id).copied(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_task_card(
         frame: &mut Frame,
@@ -3959,14 +4015,23 @@ impl App {
         is_selected: bool,
         theme: &ThemeConfig,
         phase_status: Option<&(PhaseStatus, Instant)>,
-        deps_blocked: bool,
+        deps: CardDeps,
         show_repo: bool,
     ) {
+        use crate::tui::dep_graph::DepRole;
         let styles = TuiStyles::from_theme(theme);
+        // A card related to the selected one is outlined: its dependencies in
+        // the accent colour, its dependents in the column-header colour.
         let border_style = if is_selected {
             Style::default().fg(styles.selected)
         } else {
-            Style::default().fg(styles.dimmed)
+            match deps.highlight {
+                Some(DepRole::Dependency) => Style::default().fg(hex_to_color(&theme.color_accent)),
+                Some(DepRole::Dependent) => {
+                    Style::default().fg(hex_to_color(&theme.color_column_header))
+                }
+                None => Style::default().fg(styles.dimmed),
+            }
         };
 
         let title_style = if is_selected {
@@ -3975,24 +4040,6 @@ impl App {
                 .bold()
         } else {
             Style::default().fg(hex_to_color(&theme.color_text)).bold()
-        };
-
-        // An epic not yet heading a lane is a card; the badge says what it is.
-        let full_title = if task.is_epic() {
-            format!("\u{25c6} {}", task.title)
-        } else {
-            task.title.clone()
-        };
-        // Truncate title to fit (char-safe for UTF-8)
-        let max_title_len = area.width.saturating_sub(4) as usize;
-        let title: String = if full_title.chars().count() > max_title_len {
-            let truncated: String = full_title
-                .chars()
-                .take(max_title_len.saturating_sub(3))
-                .collect();
-            format!("{}...", truncated)
-        } else {
-            full_title
         };
 
         let card_block = Block::default()
@@ -4011,7 +4058,23 @@ impl App {
             ..block_inner
         };
 
-        // Title line with optional phase indicator
+        // Title line: priority badge, then the phase indicator (or the
+        // dependency lock), then the title.
+        let mut prefix: Vec<Span> = Vec::new();
+        if let Some(badge) = task.priority.badge() {
+            let style = match task.priority {
+                crate::db::TaskPriority::Urgent => Style::default().fg(Color::Red).bold(),
+                crate::db::TaskPriority::High => {
+                    Style::default().fg(hex_to_color(&theme.color_accent)).bold()
+                }
+                crate::db::TaskPriority::Medium => {
+                    Style::default().fg(hex_to_color(&theme.color_text))
+                }
+                _ => Style::default().fg(hex_to_color(&theme.color_dimmed)),
+            };
+            prefix.push(Span::styled(format!("{badge} "), style));
+        }
+
         let show_indicator = matches!(
             task.status,
             TaskStatus::Planning | TaskStatus::Running | TaskStatus::Review
@@ -4046,55 +4109,57 @@ impl App {
                 }
                 None => Span::raw(""),
             };
+            prefix.push(indicator);
             // Escalation warning indicator
-            let warn_span = if task.escalation_note.is_some() {
-                Span::styled(
+            if task.escalation_note.is_some() {
+                prefix.push(Span::styled(
                     "\u{26a0} ",
                     Style::default()
                         .fg(hex_to_color(&theme.color_accent))
                         .bold(),
-                )
-            } else {
-                Span::raw("")
-            };
-            let title_spans =
-                Line::from(vec![indicator, warn_span, Span::styled(title, title_style)]);
-            let title_line = Paragraph::new(title_spans);
-            let title_area = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            };
-            frame.render_widget(title_line, title_area);
-        } else if deps_blocked {
-            let lock_span = Span::styled(
+                ));
+            }
+        } else if deps.blocked {
+            prefix.push(Span::styled(
                 "\u{2298} ",
                 Style::default().fg(hex_to_color(&theme.color_dimmed)),
-            );
-            let title_spans = Line::from(vec![lock_span, Span::styled(title, title_style)]);
-            let title_line = Paragraph::new(title_spans);
-            let title_area = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            };
-            frame.render_widget(title_line, title_area);
-        } else {
-            let title_line = Paragraph::new(title).style(title_style);
-            let title_area = Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            };
-            frame.render_widget(title_line, title_area);
+            ));
         }
 
-        // Footer line with a compact phase label and agent badge.
+        // An epic not yet heading a lane is a card; the badge says what it is.
+        let full_title = if task.is_epic() {
+            format!("\u{25c6} {}", task.title)
+        } else {
+            task.title.clone()
+        };
+        // Truncate title to fit (char-safe for UTF-8)
+        let max_title_len = (inner.width as usize).saturating_sub(1);
+        let title: String = if full_title.chars().count() > max_title_len {
+            let truncated: String = full_title
+                .chars()
+                .take(max_title_len.saturating_sub(3))
+                .collect();
+            format!("{}...", truncated)
+        } else {
+            full_title
+        };
+        prefix.push(Span::styled(title, title_style));
+        frame.render_widget(
+            Paragraph::new(Line::from(prefix)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+
+        // Footer line: dependency markers, a compact phase label, the repo and
+        // the agent badge. A Backlog card without a session gets one only for
+        // its markers.
         let show_agent = task.status != TaskStatus::Backlog || task.session_name.is_some();
-        let footer_height = if show_agent && inner.height > 2 {
+        let has_markers = deps.waits_on > 0 || deps.blocks > 0 || deps.highlight.is_some();
+        let footer_height = if (show_agent || has_markers) && inner.height > 2 {
             1u16
         } else {
             0u16
@@ -4161,6 +4226,33 @@ impl App {
                 None => Style::default().fg(Color::White),
             };
             let phase_label = phase_status.map(|(status, _)| phase_label(*status));
+            let mut markers = Vec::new();
+            // Relation to the selected card first, then the counts.
+            match deps.highlight {
+                Some(DepRole::Dependency) => markers.push(Span::styled(
+                    "\u{21e0}dep ",
+                    Style::default().fg(hex_to_color(&theme.color_accent)).bold(),
+                )),
+                Some(DepRole::Dependent) => markers.push(Span::styled(
+                    "\u{21e2}waits ",
+                    Style::default()
+                        .fg(hex_to_color(&theme.color_column_header))
+                        .bold(),
+                )),
+                None => {}
+            }
+            if deps.waits_on > 0 {
+                markers.push(Span::styled(
+                    format!("\u{29d6}{} ", deps.waits_on),
+                    styles.muted(),
+                ));
+            }
+            if deps.blocks > 0 {
+                markers.push(Span::styled(
+                    format!("\u{21e2}{} ", deps.blocks),
+                    Style::default().fg(hex_to_color(&theme.color_accent)),
+                ));
+            }
             let mut spans = Vec::new();
             if let Some(label) = phase_label {
                 spans.push(Span::styled(label, styles.muted()));
@@ -4176,11 +4268,23 @@ impl App {
                 let sep = if spans.is_empty() { "" } else { "  " };
                 spans.push(Span::styled(format!("{sep}{repo}"), styles.muted()));
             }
-            let used: usize = spans.iter().map(|span| span.width()).sum();
-            let agent = format!(" {} ", task.agent);
-            let gap = (footer_area.width as usize).saturating_sub(used + agent.chars().count());
-            spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(agent, agent_style));
+            // Markers go first, but give way to the phase label, repo and agent
+            // on a narrow card rather than pushing the agent badge off it.
+            let agent_width = if show_agent { task.agent.chars().count() + 2 } else { 0 };
+            let rest: usize = spans.iter().map(|span| span.width()).sum();
+            let marker_width: usize = markers.iter().map(|span| span.width()).sum();
+            if rest + marker_width + agent_width <= footer_area.width as usize {
+                markers.append(&mut spans);
+                spans = markers;
+            }
+            if show_agent {
+                let used: usize = spans.iter().map(|span| span.width()).sum();
+                let agent = format!(" {} ", task.agent);
+                let gap =
+                    (footer_area.width as usize).saturating_sub(used + agent.chars().count());
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(agent, agent_style));
+            }
             frame.render_widget(Paragraph::new(Line::from(spans)), footer_area);
         }
     }
@@ -6293,6 +6397,11 @@ impl App {
             KeyCode::PageUp => self.state.board.page_up(self.state.board_page_rows.get()),
             KeyCode::Home | KeyCode::Char('g') => self.state.board.move_first(),
             KeyCode::End | KeyCode::Char('G') => self.state.board.move_last(),
+            KeyCode::Char('J') => self.shift_selected_task(crate::tui::board::Shift::Down)?,
+            KeyCode::Char('K') => self.shift_selected_task(crate::tui::board::Shift::Up)?,
+            // `=` is `+` without Shift on most layouts.
+            KeyCode::Char('+') | KeyCode::Char('=') => self.change_selected_priority(true)?,
+            KeyCode::Char('-') => self.change_selected_priority(false)?,
             KeyCode::Char('o') => {
                 // New task
                 self.state.wizard = Some(WizardState::creating());
@@ -6398,6 +6507,52 @@ impl App {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// `J`/`K`: move the selected card down/up within its cell, by swapping
+    /// manual positions with its neighbour. Never crosses a priority level —
+    /// the board sorts by priority first — and says so instead.
+    fn shift_selected_task(&mut self, dir: crate::tui::board::Shift) -> Result<()> {
+        use crate::tui::board::ShiftBlocked;
+        let (moved, other) = match self.state.board.neighbour_in_cell(dir) {
+            Ok((task, other)) => (task.id.clone(), other.id.clone()),
+            Err(ShiftBlocked::PriorityBoundary(p)) => {
+                let level = p.badge().unwrap_or("unprioritised");
+                self.state.warning_message = Some((
+                    format!("Change priority with + / - to move past a {level} task"),
+                    Instant::now(),
+                ));
+                return Ok(());
+            }
+            Err(ShiftBlocked::NoCard | ShiftBlocked::Edge) => return Ok(()),
+        };
+        let Some(db) = self.state.db.as_mut() else {
+            return Ok(());
+        };
+        db.swap_positions(&moved, &other)?;
+        self.refresh_tasks()?;
+        self.state.board.select_task_by_id(&moved);
+        Ok(())
+    }
+
+    /// `+`/`-`: raise or lower the selected task's priority (the epic itself
+    /// on a lane header). The card re-sorts; the cursor follows it.
+    fn change_selected_priority(&mut self, raise: bool) -> Result<()> {
+        let Some(task) = self.state.board.selected_task() else {
+            return Ok(());
+        };
+        let (id, current) = (task.id.clone(), task.priority);
+        let next = if raise { current.raise() } else { current.lower() };
+        if next == current {
+            return Ok(());
+        }
+        let Some(db) = self.state.db.as_ref() else {
+            return Ok(());
+        };
+        db.set_priority(&id, next)?;
+        self.refresh_tasks()?;
+        self.state.board.select_task_by_id(&id);
         Ok(())
     }
 
@@ -11155,6 +11310,9 @@ impl App {
         }
         if let Some(db) = &self.state.db {
             let mut tasks = db.get_board_tasks()?;
+            // From the whole board, before narrowing: a dependency in another
+            // repository still holds a task up.
+            self.state.dep_counts = crate::tui::dep_graph::dep_counts(&tasks);
             // Narrowing happens before `set_tasks`, so lanes, columns and the
             // cursor are derived from what is shown and need no filter of their
             // own.
