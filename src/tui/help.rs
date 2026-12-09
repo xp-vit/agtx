@@ -59,6 +59,7 @@ pub const HELP: &[HelpSection] = &[
             e("P", "Select the workflow plugin"),
             e("e", "Toggle the project sidebar"),
             e("E", "Focus the active task from the project sidebar"),
+            e("J", "Join a repo's own board into its workspace (sidebar repo row)"),
             e("u", "Install the update, when one was found"),
             e("O", "Toggle the orchestrator (--experimental)"),
         ],

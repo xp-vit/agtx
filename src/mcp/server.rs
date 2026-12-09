@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1028,7 +1028,10 @@ impl AgtxMcpServer {
                 let global_db = Database::open_global()
                     .map_err(|e| format!("Failed to open global database: {}", e))?;
                 match global_db.get_project_by_id(pid) {
-                    Ok(Some(p)) => Ok(PathBuf::from(p.path)),
+                    // A joined project's id still resolves — to its workspace.
+                    Ok(Some(p)) => Ok(crate::join::joined_redirect(&global_db, Path::new(&p.path))
+                        .map(|(workspace, _)| workspace)
+                        .unwrap_or_else(|| PathBuf::from(p.path))),
                     Ok(None) => Err(format!("Project not found: {}", pid)),
                     Err(e) => Err(format!("Failed to look up project: {}", e)),
                 }
@@ -1100,8 +1103,14 @@ impl AgtxMcpServer {
         match self.open_global_db() {
             Ok(db) => match db.get_all_projects() {
                 Ok(projects) => {
+                    // A project joined into a workspace is listed as the
+                    // workspace; its own board is no longer the live one.
                     let summaries: Vec<ProjectSummary> = projects
                         .into_iter()
+                        .filter(|p| {
+                            p.joined_into.is_none()
+                                || crate::join::joined_redirect(&db, Path::new(&p.path)).is_none()
+                        })
                         .map(|p| ProjectSummary {
                             id: p.id,
                             name: p.name,
@@ -2335,5 +2344,83 @@ mod epic_tests {
         assert!(validate_parent_epic(&db, "missing")
             .unwrap_err()
             .contains("not found"));
+    }
+    /// A workspace on disk with two repositories, `api` and `web`.
+    fn workspace_with_two_repos() -> tempfile::TempDir {
+        let ws = tempfile::tempdir().unwrap();
+        for repo in ["api", "web"] {
+            let dir = ws.path().join(repo);
+            std::fs::create_dir_all(&dir).unwrap();
+            let ok = Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        }
+        std::fs::create_dir_all(ws.path().join(".agtx")).unwrap();
+        std::fs::write(ws.path().join(".agtx/config.toml"), "workspace = true\n").unwrap();
+        ws
+    }
+
+    fn batch(value: serde_json::Value) -> Parameters<CreateTasksBatchParams> {
+        Parameters(serde_json::from_value(value).unwrap())
+    }
+
+    /// The split skill's call, end to end through the tool: children of one
+    /// epic land in different repositories of the workspace, a dependency
+    /// crosses repositories, and a child with no repo falls back to its epic's.
+    #[test]
+    fn a_split_creates_children_across_repositories_with_cross_repo_deps() {
+        let _data = crate::test_support::redirect_data_dir();
+        let ws = workspace_with_two_repos();
+        let root = ws.path().canonicalize().unwrap();
+        let server = AgtxMcpServer::new(ServerMode::Project(root.clone()));
+
+        let db = Database::open_project(&root).unwrap();
+        let mut repo_epic = Task::new("Auth", "claude", "ws");
+        repo_epic.kind = TaskKind::Epic;
+        repo_epic.repo_path = Some("web".to_string());
+        db.create_task(&repo_epic).unwrap();
+        let mut spanning = Task::new("Billing", "claude", "ws");
+        spanning.kind = TaskKind::Epic;
+        db.create_task(&spanning).unwrap();
+
+        let out = server.create_tasks_batch(batch(serde_json::json!({
+            "parent_id": repo_epic.id,
+            "tasks": [
+                { "title": "Login endpoint", "repo": "api" },
+                { "title": "Login form", "depends_on": [0] },
+            ]
+        })));
+        assert!(!out.starts_with("Error") && !out.contains("task["), "{out}");
+
+        let children = db.get_children(&repo_epic.id).unwrap();
+        let endpoint = children
+            .iter()
+            .find(|t| t.title == "Login endpoint")
+            .unwrap();
+        let form = children.iter().find(|t| t.title == "Login form").unwrap();
+        assert_eq!(endpoint.repo_path.as_deref(), Some("api"));
+        // No repo of its own: the repo epic's.
+        assert_eq!(form.repo_path.as_deref(), Some("web"));
+        // The dependency crosses repositories; one board, so it is just an id.
+        assert_eq!(form.referenced_tasks.as_deref(), Some(endpoint.id.as_str()));
+        assert!(!db.deps_satisfied(form));
+
+        // A child of a workspace-spanning epic must name its repository.
+        let out = server.create_tasks_batch(batch(serde_json::json!({
+            "parent_id": spanning.id,
+            "tasks": [{ "title": "Invoices" }]
+        })));
+        assert!(out.contains("list_repos"), "{out}");
+        // ...and an unknown one is refused.
+        let out = server.create_tasks_batch(batch(serde_json::json!({
+            "parent_id": spanning.id,
+            "tasks": [{ "title": "Invoices", "repo": "nope" }]
+        })));
+        assert!(out.contains("task[0]"), "{out}");
+        assert!(db.get_children(&spanning.id).unwrap().is_empty());
     }
 }

@@ -539,9 +539,9 @@ pub(super) enum WorktreeMode {
     /// `repo_root` itself, no worktree (`skip_worktree`).
     InPlace,
     /// A plain directory under the workspace, for an epic that spans its
-    /// repositories: `{board_root}/.agtx/epics/{slug}`, no git at all. Carries
-    /// the repositories so the directory can say what its codebase is.
-    Scratch(Vec<crate::workspace::RepoEntry>),
+    /// repositories: `{board_root}/.agtx/epics/{slug}`, no git at all. What its
+    /// codebase is comes from `SetupParams::epic_repos`.
+    Scratch,
 }
 
 /// Cut a git worktree; on failure, fall back to the path it would have had so
@@ -567,12 +567,16 @@ fn git_worktree(
     }
 }
 
-/// `.agtx/repos.md` in a scratch epic: what "the codebase" means there.
-pub(super) fn repos_md(repos: &[crate::workspace::RepoEntry]) -> String {
-    let mut out = String::from(
+/// `.agtx/repos.md` in a workspace epic's directory: what "the codebase" means
+/// there. Written for a scratch epic and for a repo epic alike — a repo epic's
+/// children may still land in the other repositories.
+pub(super) fn repos_md(board_root: &Path, repos: &[crate::workspace::RepoEntry]) -> String {
+    let mut out = format!(
         "# Workspace repositories\n\n\
-         This epic spans a workspace. Its codebase is these git repositories \
-         (read them in place; do not modify them here):\n\n",
+         This epic belongs to the workspace at `{}`. Its codebase is these git \
+         repositories (read them in place; do not modify them from here), and \
+         each child task it is split into names one of them:\n\n",
+        board_root.display()
     );
     for r in repos {
         out.push_str(&format!("- `{}` — {}\n", r.rel, r.root.display()));
@@ -607,6 +611,9 @@ pub(super) struct SetupParams {
     pub(super) init_script: Option<String>,
     pub(super) skip_init_scripts: bool,
     pub(super) mode: WorktreeMode,
+    /// The workspace's repositories, for an epic on a workspace board (written to
+    /// `.agtx/repos.md`); empty for every other task.
+    pub(super) epic_repos: Vec<crate::workspace::RepoEntry>,
     /// The board is a workspace: a git worktree must come from a repository
     /// beneath it, never from the board root itself.
     pub(super) workspace: bool,
@@ -646,6 +653,7 @@ pub(super) fn setup_task_worktree(
         init_script,
         skip_init_scripts,
         mode,
+        epic_repos,
         workspace,
         agent_hooks,
         plugin,
@@ -666,10 +674,9 @@ pub(super) fn setup_task_worktree(
         // `skip_worktree`: use the repository directly. Useful for isolated
         // environments (e.g. Docker) where the repo is already the working copy.
         WorktreeMode::InPlace => repo_root.to_string_lossy().to_string(),
-        WorktreeMode::Scratch(repos) => {
+        WorktreeMode::Scratch => {
             let dir = scratch_epic_dir(board_root, &unique_slug);
             std::fs::create_dir_all(dir.join(".agtx"))?;
-            std::fs::write(dir.join(".agtx").join("repos.md"), repos_md(repos))?;
             dir.to_string_lossy().to_string()
         }
         WorktreeMode::Git => {
@@ -690,7 +697,12 @@ pub(super) fn setup_task_worktree(
     // Initialize worktree: copy files and run init script
     // Merge plugin-level copy_files with project-level copy_files
     let worktree_path = Path::new(&worktree_path_str);
-    let scratch = matches!(mode, WorktreeMode::Scratch(_));
+    let scratch = matches!(mode, WorktreeMode::Scratch);
+    if !epic_repos.is_empty() {
+        let agtx_dir = worktree_path.join(".agtx");
+        std::fs::create_dir_all(&agtx_dir)?;
+        std::fs::write(agtx_dir.join("repos.md"), repos_md(board_root, epic_repos))?;
+    }
     let copy_dirs = plugin
         .as_ref()
         .map_or_else(Vec::new, |p| p.copy_dirs.clone());

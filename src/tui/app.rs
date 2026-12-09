@@ -398,6 +398,8 @@ struct AppState {
     review_confirm_popup: Option<ReviewConfirmPopup>,
     // Trust-on-first-use confirmation popup
     trust_confirm_popup: Option<TrustConfirmPopup>,
+    /// `J` on a workspace's repo row: join that repository's own board into it.
+    join_confirm_popup: Option<JoinConfirmPopup>,
     // Channel for receiving background worktree setup results
     setup_rx: Option<mpsc::Receiver<SetupResult>>,
     // Phase detection
@@ -565,8 +567,9 @@ struct SetupResult {
 }
 
 /// The prompt that follows `/agtx:split`: the epic, and the children it already
-/// has, so a re-run proposes only what is missing.
-fn split_prompt(epic: &Task, children: &[Task]) -> String {
+/// has, so a re-run proposes only what is missing. On a workspace board it also
+/// names each child's repository and every repository a new child may target.
+fn split_prompt(epic: &Task, children: &[Task], repos: &[crate::workspace::RepoEntry]) -> String {
     let mut out = format!(
         "Split the epic \"{}\" (id {}) into child tasks.\n",
         epic.title, epic.id
@@ -576,12 +579,31 @@ fn split_prompt(epic: &Task, children: &[Task]) -> String {
     } else {
         out.push_str("Existing children — add only what is missing:\n");
         for child in children {
+            let repo = child
+                .repo_path
+                .as_deref()
+                .map(|r| format!(" — repo `{r}`"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- [{}] {} ({})\n",
+                "- [{}] {} ({}){}\n",
                 child.status.as_str(),
                 child.title,
-                child.id
+                child.id,
+                repo
             ));
+        }
+    }
+    if !repos.is_empty() {
+        let names: Vec<String> = repos.iter().map(|r| format!("`{}`", r.rel)).collect();
+        out.push_str(&format!(
+            "This board is a workspace. Every child names one of its repositories: {}.\n",
+            names.join(", ")
+        ));
+        match epic.repo_path.as_deref() {
+            Some(r) => out.push_str(&format!(
+                "A child with no repo goes to the epic's own, `{r}`.\n"
+            )),
+            None => out.push_str("The epic spans the workspace: every child must name its repo.\n"),
         }
     }
     agent::spec::normalize_prompt(&out)
@@ -802,6 +824,15 @@ struct DeleteConfirmPopup {
     child_count: usize,
 }
 
+/// Confirmation before joining a repository's own board into its workspace.
+/// Holds only what was checked when it opened; the join re-checks everything.
+#[derive(Debug, Clone)]
+struct JoinConfirmPopup {
+    workspace_root: PathBuf,
+    repo_root: PathBuf,
+    task_count: usize,
+}
+
 /// State for trust-on-first-use confirmation popup
 #[derive(Debug, Clone)]
 struct TrustConfirmPopup {
@@ -892,6 +923,22 @@ impl App {
         // Detect available agents
         let available_agents = agent::detect_available_agents();
 
+        // A repository joined into a workspace opens as that workspace,
+        // narrowed to the repository: its own board is a pre-join copy.
+        let (mode, joined) = match mode {
+            AppMode::Project(path) => {
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                match crate::join::joined_redirect(&global_db, &canonical) {
+                    Some((workspace, rel)) => (
+                        AppMode::Project(workspace.clone()),
+                        Some((canonical, workspace, rel)),
+                    ),
+                    None => (AppMode::Project(path), None),
+                }
+            }
+            mode => (mode, None),
+        };
+
         // Setup based on mode
         let (db, project_path, project_name, tmux_project_name, project_config, trust_warning) =
             match &mode {
@@ -905,11 +952,7 @@ impl App {
                 ),
                 AppMode::Project(path) => {
                     let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-                    let name = canonical
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
+                    let name = crate::join::board_name(&canonical);
                     let tmux_name = tmux::safe_session_name(&name);
                     let mut project_config = ProjectConfig::load(&canonical).unwrap_or_default();
                     let db = Database::open_project(&canonical)?;
@@ -1024,6 +1067,7 @@ impl App {
                 delete_confirm_popup: None,
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
+                join_confirm_popup: None,
                 phase_status_cache: HashMap::new(),
                 last_transition_poll: Instant::now(),
                 window_events,
@@ -1053,7 +1097,7 @@ impl App {
                 setup_queue: VecDeque::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
                 workspace: None,
-                repo_filter: None,
+                repo_filter: joined.as_ref().map(|(_, _, rel)| rel.clone()),
             },
         };
         app.reload_workspace();
@@ -1069,28 +1113,9 @@ impl App {
         // Load projects from global database
         app.refresh_projects()?;
 
-        // Re-deploy agent configs for worktrees set up by a different agtx binary.
-        if let Some(ref project_path) = app.state.project_path {
-            let candidates: Vec<(String, Option<String>, Vec<String>)> = app
-                .state
-                .board
-                .tasks
-                .iter()
-                .filter(|t| t.status != TaskStatus::Done)
-                .filter_map(|t| {
-                    t.worktree_path.clone().map(|wt| {
-                        (wt, t.plugin.clone(), collect_phase_agents(&app.state.config, t))
-                    })
-                })
-                .collect();
-            if !candidates.is_empty() {
-                refresh_stale_worktree_configs(
-                    candidates,
-                    project_path.clone(),
-                    app.state.config.agent_hooks,
-                );
-            }
-        }
+        // Re-deploy agent configs for worktrees set up by a different agtx
+        // binary or for a different board.
+        app.redeploy_stale_worktree_configs();
 
         // Recover tasks whose tmux windows were lost (server restart, manual kill, etc.)
         {
@@ -1164,6 +1189,16 @@ impl App {
 
         if let Some(warning) = app.workspace_startup_warning() {
             app.state.warning_message = Some((warning, Instant::now()));
+        }
+        if let Some((repo, workspace, _)) = &joined {
+            app.state.warning_message = Some((
+                format!(
+                    "{} was joined into {} — showing the workspace",
+                    repo.display(),
+                    workspace.display()
+                ),
+                Instant::now(),
+            ));
         }
 
         // Display trust confirmation popup if project config was suppressed
@@ -1288,6 +1323,7 @@ impl App {
                 delete_confirm_popup: None,
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
+                join_confirm_popup: None,
                 phase_status_cache: HashMap::new(),
                 last_transition_poll: Instant::now(),
                 window_events: Arc::new(AtomicBool::new(false)),
@@ -2608,6 +2644,58 @@ impl App {
             frame.render_widget(content, inner);
         }
 
+        // Join confirmation popup
+        if let Some(ref popup) = state.join_confirm_popup {
+            let repo = popup.repo_root.display().to_string();
+            let workspace = popup.workspace_root.display().to_string();
+            let lines: Vec<Line<'static>> = vec![
+                Line::from(Span::styled(
+                    format!("Join {repo}"),
+                    Style::default().fg(Color::White).bold(),
+                )),
+                Line::from(format!("into the workspace {workspace}?")),
+                Line::from(String::new()),
+                Line::from(format!(
+                    "Its {} task(s) move to the workspace board. From then on,",
+                    popup.task_count
+                )),
+                Line::from("opening the repository opens the workspace instead.".to_string()),
+                Line::from("Its own board is kept but no longer used. One-way.".to_string()),
+                Line::from(String::new()),
+                Line::from(Span::styled(
+                    "[y] join   [n/Esc] cancel".to_string(),
+                    Style::default().fg(hex_to_color(&state.config.theme.color_accent)),
+                )),
+            ];
+            let widest = lines.iter().map(|l| l.width()).max().unwrap_or(60);
+            let width = (widest as u16 + 6).min(area.width.saturating_sub(4));
+            let height = (lines.len() as u16 + 4).min(area.height.saturating_sub(2));
+            let popup_area = Rect {
+                x: area.x + area.width.saturating_sub(width) / 2,
+                y: area.y + area.height.saturating_sub(height) / 2,
+                width,
+                height,
+            };
+            frame.render_widget(Clear, popup_area);
+            frame.render_widget(
+                Block::default()
+                    .title(" Join Workspace ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow)),
+                popup_area,
+            );
+            let inner = popup_area.inner(ratatui::layout::Margin {
+                horizontal: 2,
+                vertical: 1,
+            });
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(Style::default().fg(Color::White))
+                    .wrap(Wrap { trim: false }),
+                inner,
+            );
+        }
+
         // Trust confirmation popup
         if let Some(ref popup) = state.trust_confirm_popup {
             // Sized to the content. At a fixed 30% height the answer line fell
@@ -3852,6 +3940,10 @@ impl App {
             return self.handle_trust_confirm_key(key);
         }
 
+        if self.state.join_confirm_popup.is_some() {
+            return self.handle_join_confirm_key(key);
+        }
+
         // Handle diff popup if open
         if self.state.diff_popup.is_some() {
             return self.handle_diff_popup_key(key);
@@ -4091,6 +4183,108 @@ impl App {
             ));
         }
         Ok(())
+    }
+
+    /// `J` on a sidebar row: offer to join that repository's own board into the
+    /// workspace it is listed under. Refusals are reported now, before asking.
+    fn open_join_confirm(&mut self, project: &ProjectInfo) {
+        let ProjectKind::Repo(rel) = &project.kind else {
+            self.state.warning_message = Some((
+                "Join works on a repository row under a workspace".to_string(),
+                Instant::now(),
+            ));
+            return;
+        };
+        let workspace_root = PathBuf::from(&project.path);
+        let Some(repo) =
+            crate::workspace::Workspace::load(&workspace_root).and_then(|ws| ws.repo(rel).cloned())
+        else {
+            return;
+        };
+        let repo_root = repo.root.canonicalize().unwrap_or(repo.root);
+        let source = match Database::open_project(&repo_root) {
+            Ok(db) => db,
+            Err(e) => {
+                self.state.warning_message = Some((format!("Join: {e:#}"), Instant::now()));
+                return;
+            }
+        };
+        if let Err(e) = crate::join::check_join(
+            &workspace_root,
+            &repo_root,
+            &self.state.global_db,
+            &source,
+            self.state.tmux_ops.as_ref(),
+        ) {
+            self.state.warning_message = Some((format!("Join: {e:#}"), Instant::now()));
+            return;
+        }
+        let task_count = source.get_all_tasks().map(|t| t.len()).unwrap_or(0);
+        self.state.join_confirm_popup = Some(JoinConfirmPopup {
+            workspace_root,
+            repo_root,
+            task_count,
+        });
+    }
+
+    /// One-way and board-changing, so it takes a deliberate `y`, like trust.
+    fn handle_join_confirm_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {}
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.state.join_confirm_popup = None;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        let Some(popup) = self.state.join_confirm_popup.take() else {
+            return Ok(());
+        };
+        let message = match self.join_repo_into_workspace(&popup) {
+            Ok(report) => {
+                let mut msg = format!(
+                    "Joined `{}` into the workspace: {} task(s) moved",
+                    report.rel, report.moved
+                );
+                for w in &report.warnings {
+                    msg.push_str(" — ");
+                    msg.push_str(w);
+                }
+                msg
+            }
+            Err(e) => format!("Join failed: {e:#}"),
+        };
+        self.state.warning_message = Some((message, Instant::now()));
+        Ok(())
+    }
+
+    /// Run the join, then show the workspace narrowed to the joined repository
+    /// and point the moved worktrees' agent configs at the workspace.
+    fn join_repo_into_workspace(
+        &mut self,
+        popup: &JoinConfirmPopup,
+    ) -> Result<crate::join::JoinReport> {
+        let source = Database::open_project(&popup.repo_root)?;
+        // Its own connection even when the workspace is the open board: the
+        // import is one transaction, and WAL lets the board keep reading.
+        let mut target = Database::open_project(&popup.workspace_root)?;
+        let report = crate::join::join_repo(
+            &popup.workspace_root,
+            &popup.repo_root,
+            &self.state.global_db,
+            &source,
+            &mut target,
+            self.state.tmux_ops.as_ref(),
+        )?;
+        let workspace = ProjectInfo {
+            name: crate::join::board_name(&popup.workspace_root),
+            path: popup.workspace_root.to_string_lossy().to_string(),
+            kind: ProjectKind::Repo(report.rel.clone()),
+        };
+        self.switch_to_project_keep_sidebar(&workspace)?;
+        self.refresh_projects()?;
+        self.redeploy_stale_worktree_configs();
+        Ok(report)
     }
 
     /// Keys while the `?` overlay is up. It is a reference, so it only scrolls
@@ -5001,6 +5195,13 @@ impl App {
                         self.state.board.focus_active_task();
                     }
                     self.state.sidebar_focused = false;
+                }
+                KeyCode::Char('J') => {
+                    if let Some(project) =
+                        self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.open_join_confirm(&project);
+                    }
                 }
                 _ => {}
             }
@@ -7186,7 +7387,13 @@ impl App {
 
         let skill_cmd =
             skills::transform_plugin_command(&format!("/agtx:split {}", epic.id), &agent_name);
-        let prompt = split_prompt(&epic, &children);
+        let repos = self
+            .state
+            .workspace
+            .as_ref()
+            .map(|ws| ws.repos.clone())
+            .unwrap_or_default();
+        let prompt = split_prompt(&epic, &children, &repos);
         let launch_text = compose_launch_text(skill_cmd.as_deref(), &prompt);
         let agent_ops = self.state.agent_registry.get(&agent_name);
         let launched_with_prompt =
@@ -9099,8 +9306,8 @@ impl App {
         // A workspace epic with no repository spans them all: it gets a plain
         // directory under the workspace instead of a worktree in any one.
         let mode = match &self.state.workspace {
-            Some(ws) if task.is_epic() && self.task_repo_rel(task).is_none() => {
-                WorktreeMode::Scratch(ws.repos.clone())
+            Some(_) if task.is_epic() && self.task_repo_rel(task).is_none() => {
+                WorktreeMode::Scratch
             }
             _ if repo.skip_worktree => WorktreeMode::InPlace,
             _ => WorktreeMode::Git,
@@ -9118,6 +9325,10 @@ impl App {
             init_script: repo.init_script,
             skip_init_scripts: no_init_scripts,
             mode,
+            epic_repos: match &self.state.workspace {
+                Some(ws) if task.is_epic() => ws.repos.clone(),
+                _ => Vec::new(),
+            },
             workspace: self.state.workspace.is_some(),
             agent_hooks: config.agent_hooks,
             plugin: plugin.clone(),
@@ -9284,7 +9495,17 @@ impl App {
         // Load projects from global database
         let db_projects = self.state.global_db.get_all_projects()?;
 
-        let mut indexed: Vec<_> = db_projects.into_iter().collect();
+        // A project joined into a workspace is listed as the workspace's repo
+        // row; its own row would open a board nothing reads any more. A join
+        // whose workspace is gone keeps the row, so that board stays reachable.
+        let global_db = &self.state.global_db;
+        let mut indexed: Vec<_> = db_projects
+            .into_iter()
+            .filter(|p| {
+                p.joined_into.is_none()
+                    || crate::join::joined_redirect(global_db, Path::new(&p.path)).is_none()
+            })
+            .collect();
         // Sort alphabetically by name (case-insensitive)
         indexed.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
@@ -10104,6 +10325,37 @@ impl App {
         }
     }
 
+    /// Re-deploy agent configs for this board's worktrees whose marker names
+    /// another binary or another board (see `refresh_stale_worktree_configs`).
+    fn redeploy_stale_worktree_configs(&self) {
+        let Some(ref project_path) = self.state.project_path else {
+            return;
+        };
+        let candidates: Vec<(String, Option<String>, Vec<String>)> = self
+            .state
+            .board
+            .tasks
+            .iter()
+            .filter(|t| t.status != TaskStatus::Done)
+            .filter_map(|t| {
+                t.worktree_path.clone().map(|wt| {
+                    (
+                        wt,
+                        t.plugin.clone(),
+                        collect_phase_agents(&self.state.config, t),
+                    )
+                })
+            })
+            .collect();
+        if !candidates.is_empty() {
+            refresh_stale_worktree_configs(
+                candidates,
+                project_path.clone(),
+                self.state.config.agent_hooks,
+            );
+        }
+    }
+
     fn switch_to_project(&mut self, project: &ProjectInfo) -> Result<()> {
         self.switch_to_project_keep_sidebar(project)?;
         // Unfocus sidebar
@@ -10128,6 +10380,21 @@ impl App {
         if !project_path.exists() {
             // Skip non-existent projects silently
             return Ok(());
+        }
+
+        // A repository joined into a workspace opens as the workspace, narrowed
+        // to it. `refresh_projects` hides such rows; this covers any other way in.
+        if project.kind == ProjectKind::Project {
+            if let Some((workspace, rel)) =
+                crate::join::joined_redirect(&self.state.global_db, &project_path)
+            {
+                let redirected = ProjectInfo {
+                    name: crate::join::board_name(&workspace),
+                    path: workspace.to_string_lossy().to_string(),
+                    kind: ProjectKind::Repo(rel),
+                };
+                return self.switch_to_project_keep_sidebar(&redirected);
+            }
         }
 
         // Update current project
@@ -13712,7 +13979,11 @@ fn claude_shaped_hooks(
 }
 
 /// Re-deploy agent configs for worktrees that were set up by a different agtx
-/// binary.
+/// binary, or for a different board.
+///
+/// A different board means a repository joined into a workspace (`crate::join`):
+/// its worktrees' MCP configs still name the repository's own board, which
+/// nothing reads after the join.
 ///
 /// The hook command and every MCP config embed an absolute path from
 /// `current_exe()`. After `cargo install`, a Homebrew upgrade, or a `cargo clean`
@@ -13742,7 +14013,7 @@ fn refresh_stale_worktree_configs(
             }
             // A missing marker means the worktree predates the marker itself, so
             // its paths cannot be verified — redeploy to be sure.
-            if read_deploy_marker(wt).as_deref() == Some(current_bin.as_str()) {
+            if !worktree_configs_stale(wt, &current_bin, &project_path) {
                 continue;
             }
             let plugin = plugin_cache
@@ -13757,7 +14028,7 @@ fn refresh_stale_worktree_configs(
 
             tracing::info!(
                 worktree = %worktree,
-                "Re-deploying agent configs: worktree was set up by a different agtx binary"
+                "Re-deploying agent configs: worktree was set up by a different agtx binary or board"
             );
             let refs: Vec<&str> = agent_names.iter().map(|s| s.as_str()).collect();
             write_skills_to_worktree(&worktree, &project_path, &plugin, &refs, agent_hooks);
@@ -13771,18 +14042,30 @@ fn is_agtx_hook_command(command: &str) -> bool {
     command.contains(" hook --env")
 }
 
-/// Records which agtx binary deployed a worktree's agent configs.
+/// Records which agtx binary deployed a worktree's agent configs, and for which
+/// board: the binary path on the first line, the board root on the second.
 ///
-/// The absolute path from `current_exe()` is baked into the hook command and
-/// every MCP config, so moving or reinstalling agtx silently breaks both for
-/// worktrees deployed earlier. This marker makes the mismatch detectable in O(1)
-/// per task instead of parsing seven different config formats.
+/// Both are baked into the hook command and every MCP config (`mcp-serve
+/// <board>`), so moving or reinstalling agtx — or joining the repository into a
+/// workspace — silently breaks them for worktrees deployed earlier. This marker
+/// makes the mismatch detectable in O(1) per task instead of parsing seven
+/// different config formats.
 const DEPLOY_MARKER: &str = ".agtx/deployed-by";
 
 fn read_deploy_marker(worktree: &Path) -> Option<String> {
     std::fs::read_to_string(worktree.join(DEPLOY_MARKER))
         .ok()
         .map(|s| s.trim().to_string())
+}
+
+fn deploy_marker(agtx_bin: &str, board_root: &Path) -> String {
+    format!("{}\n{}", agtx_bin, board_root.display())
+}
+
+/// True when the worktree's agent configs were written by another binary or
+/// for another board — or the marker is missing or in an older format.
+fn worktree_configs_stale(worktree: &Path, agtx_bin: &str, board_root: &Path) -> bool {
+    read_deploy_marker(worktree).as_deref() != Some(deploy_marker(agtx_bin, board_root).as_str())
 }
 
 /// Compose the opening message handed to an agent at launch: the phase skill
@@ -13971,7 +14254,10 @@ fn write_skills_to_worktree(
         .to_string();
     let project_path_str = project_path.to_string_lossy().to_string();
     // Marker for the startup drift check; see DEPLOY_MARKER.
-    let _ = std::fs::write(Path::new(worktree_path).join(DEPLOY_MARKER), &agtx_bin);
+    let _ = std::fs::write(
+        Path::new(worktree_path).join(DEPLOY_MARKER),
+        deploy_marker(&agtx_bin, project_path),
+    );
     for agent_name in agent_names {
         if let Some(spec) = agent::spec(agent_name) {
             write_mcp_config(spec, worktree_path, &project_path_str, &agtx_bin);

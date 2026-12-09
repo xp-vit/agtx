@@ -231,7 +231,14 @@ fn visible_projects(state: &ServerState, global: &Database) -> ApiResult<Vec<cra
             .into_iter()
             .filter(|p| std::path::Path::new(&p.path) == path)
             .collect(),
-        ServeMode::Global => all,
+        // A project joined into a workspace is reached through the workspace.
+        ServeMode::Global => all
+            .into_iter()
+            .filter(|p| {
+                p.joined_into.is_none()
+                    || crate::join::joined_redirect(global, std::path::Path::new(&p.path)).is_none()
+            })
+            .collect(),
     })
 }
 
