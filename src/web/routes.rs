@@ -280,6 +280,53 @@ struct TaskCard {
     /// rather than as clean, which is the answer someone might merge on.
     conflicted: Option<bool>,
     conflicting_files: Vec<String>,
+    /// none, low, medium, high or urgent. The list arrives already sorted by
+    /// it, then by the board's manual position.
+    priority: String,
+    /// Unfinished dependencies (not yet in Review/Done).
+    waits_on: usize,
+    /// Unfinished tasks this one holds up.
+    blocks: usize,
+    /// Every dependency's title, finished or not.
+    dependency_titles: Vec<String>,
+    /// Titles of the tasks that depend on this one.
+    dependent_titles: Vec<String>,
+}
+
+/// One card's dependency fields, from the whole board.
+#[derive(Default)]
+struct DepInfo {
+    counts: crate::tui::dep_graph::DepCounts,
+    dependency_titles: Vec<String>,
+    dependent_titles: Vec<String>,
+}
+
+/// Every task's `DepInfo`, by id.
+fn dep_infos(all: &[Task]) -> std::collections::HashMap<String, DepInfo> {
+    let counts = crate::tui::dep_graph::dep_counts(all);
+    let title_of: std::collections::HashMap<&str, &str> =
+        all.iter().map(|t| (t.id.as_str(), t.title.as_str())).collect();
+    let mut infos: std::collections::HashMap<String, DepInfo> = all
+        .iter()
+        .map(|t| {
+            let info = DepInfo {
+                counts: counts.get(&t.id).copied().unwrap_or_default(),
+                dependency_titles: crate::db::references(t)
+                    .filter_map(|id| title_of.get(id).map(|s| s.to_string()))
+                    .collect(),
+                dependent_titles: Vec::new(),
+            };
+            (t.id.clone(), info)
+        })
+        .collect();
+    for t in all {
+        for dep in crate::db::references(t) {
+            if let Some(info) = infos.get_mut(dep) {
+                info.dependent_titles.push(t.title.clone());
+            }
+        }
+    }
+    infos
 }
 
 fn card(
@@ -287,6 +334,7 @@ fn card(
     t: Task,
     runtime: Option<&crate::db::TaskRuntime>,
     conflict: Option<ConflictState>,
+    deps: DepInfo,
 ) -> TaskCard {
     let deps_ok = db.deps_satisfied(&t);
     // A verdict computed for a status the task has since left describes the
@@ -318,6 +366,11 @@ fn card(
         deps_satisfied: deps_ok,
         phase_status: runtime.map(|r| r.phase_status.as_str().to_string()),
         phase_age_secs: runtime.map(|r| (chrono::Utc::now() - r.updated_at).num_seconds()),
+        priority: t.priority.as_str().to_string(),
+        waits_on: deps.counts.waits_on,
+        blocks: deps.counts.blocks,
+        dependency_titles: deps.dependency_titles,
+        dependent_titles: deps.dependent_titles,
         id: t.id,
         title: t.title,
         status: t.status.as_str().to_string(),
@@ -352,13 +405,15 @@ async fn tasks(
     // Kick off a conflict pass for anything in Review whose answer is missing
     // or stale. It runs *after* this response: the board never waits on git.
     spawn_conflict_refresh(state.clone(), &pid, &all);
+    let mut deps = dep_infos(&all);
 
     Ok(Json(
         all.into_iter()
             .map(|t| {
                 let rt = runtime.iter().find(|r| r.task_id == t.id);
                 let conflict = state.conflicts.get(&t.id);
-                card(&db, t, rt, conflict)
+                let info = deps.remove(&t.id).unwrap_or_default();
+                card(&db, t, rt, conflict, info)
             })
             .collect(),
     ))
@@ -512,9 +567,12 @@ async fn task_detail(
     let base_branch = t.base_branch.clone();
     let referenced_tasks = t.referenced_tasks.clone();
     let created_at = t.created_at.to_rfc3339();
+    let info = dep_infos(&db.get_all_tasks().unwrap_or_default())
+        .remove(&t.id)
+        .unwrap_or_default();
 
     Ok(Json(TaskDetail {
-        card: card(&db, t, runtime.as_ref(), conflict),
+        card: card(&db, t, runtime.as_ref(), conflict, info),
         description,
         worktree_path,
         session_name,

@@ -88,6 +88,94 @@ impl TaskKind {
     }
 }
 
+/// How urgent a task is. Sorts the board first (`Urgent` on top); a task's
+/// manual `position` breaks ties within one level. Stored as an integer so the
+/// SQL `ORDER BY priority DESC` needs no mapping.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskPriority {
+    #[default]
+    None,
+    Low,
+    Medium,
+    High,
+    Urgent,
+}
+
+impl TaskPriority {
+    /// Every level, lowest first.
+    pub const ALL: [TaskPriority; 5] = [
+        TaskPriority::None,
+        TaskPriority::Low,
+        TaskPriority::Medium,
+        TaskPriority::High,
+        TaskPriority::Urgent,
+    ];
+
+    pub fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    /// Reads a stored level. Out-of-range values clamp, so a row written by a
+    /// newer binary still loads.
+    pub fn from_i64(n: i64) -> Self {
+        match n {
+            i64::MIN..=0 => TaskPriority::None,
+            1 => TaskPriority::Low,
+            2 => TaskPriority::Medium,
+            3 => TaskPriority::High,
+            _ => TaskPriority::Urgent,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskPriority::None => "none",
+            TaskPriority::Low => "low",
+            TaskPriority::Medium => "medium",
+            TaskPriority::High => "high",
+            TaskPriority::Urgent => "urgent",
+        }
+    }
+
+    /// Parses a level name (`none|low|medium|high|urgent`, case-insensitive) or
+    /// its number (`0`–`4`). Anything else is `None` (the `Option`).
+    // Infallible / `Option`-returning lookup, not a `FromStr` parse.
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "none" | "0" => Some(TaskPriority::None),
+            "low" | "1" => Some(TaskPriority::Low),
+            "medium" | "2" => Some(TaskPriority::Medium),
+            "high" | "3" => Some(TaskPriority::High),
+            "urgent" | "4" => Some(TaskPriority::Urgent),
+            _ => None,
+        }
+    }
+
+    /// One level up; `Urgent` stays.
+    pub fn raise(self) -> Self {
+        Self::from_i64(self.as_i64() + 1)
+    }
+
+    /// One level down; `None` stays.
+    pub fn lower(self) -> Self {
+        Self::from_i64(self.as_i64() - 1)
+    }
+
+    /// The card badge: `P0` is the most urgent. `None` shows no badge.
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            TaskPriority::None => None,
+            TaskPriority::Low => Some("P3"),
+            TaskPriority::Medium => Some("P2"),
+            TaskPriority::High => Some("P1"),
+            TaskPriority::Urgent => Some("P0"),
+        }
+    }
+}
+
 /// An epic's state, derived from the epic row and its children rather than
 /// stored: `TaskStatus` keeps its five values for every row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +239,17 @@ pub fn ready_to_close(children: &[&Task]) -> bool {
     !children.is_empty() && children.iter().all(|c| c.status == TaskStatus::Done)
 }
 
+/// The ids a task depends on (`referenced_tasks`, comma-separated), empty
+/// entries skipped. Never the parent epic.
+pub fn references(task: &Task) -> impl Iterator<Item = &str> {
+    task.referenced_tasks
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// A task on the kanban board
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -198,6 +297,16 @@ pub struct Task {
     /// and for a workspace epic that spans repositories. See `crate::workspace`.
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// How urgent the task is; sorts the board before `position`.
+    #[serde(default)]
+    pub priority: TaskPriority,
+    /// Manual order within one priority level, ascending. Starts as the
+    /// creation time in milliseconds, so a new task lands at the bottom of its
+    /// level. Written only by `Database::insert_task` and
+    /// `Database::swap_positions` — never by `update_task`, so a stale copy of
+    /// the row cannot undo a reorder.
+    #[serde(default)]
+    pub position: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -233,6 +342,8 @@ impl Task {
             kind: TaskKind::Task,
             parent_id: None,
             repo_path: None,
+            priority: TaskPriority::None,
+            position: now.timestamp_millis(),
             created_at: now,
             updated_at: now,
         }

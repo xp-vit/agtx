@@ -392,3 +392,95 @@ fn focus_active_task_finds_a_card_inside_an_epic_lane() {
     board.focus_active_task();
     assert_eq!(board.selected_task().unwrap().id, running.id);
 }
+
+// === Reorder within a cell ===
+
+mod reorder {
+    use agtx::db::{Task, TaskPriority, TaskStatus};
+    use agtx::tui::board::{BoardState, Shift, ShiftBlocked};
+
+    fn t(title: &str, priority: TaskPriority) -> Task {
+        let mut task = Task::new(title, "claude", "p");
+        task.priority = priority;
+        task
+    }
+
+    /// Board order as the DB would return it.
+    fn board(tasks: Vec<Task>) -> BoardState {
+        let mut b = BoardState::new();
+        b.set_tasks(tasks);
+        b
+    }
+
+    #[test]
+    fn neighbour_within_the_same_priority() {
+        let mut b = board(vec![
+            t("a", TaskPriority::None),
+            t("b", TaskPriority::None),
+            t("c", TaskPriority::None),
+        ]);
+        b.selected_row = 1;
+        let (me, down) = b.neighbour_in_cell(Shift::Down).unwrap();
+        assert_eq!((me.title.as_str(), down.title.as_str()), ("b", "c"));
+        let (me, up) = b.neighbour_in_cell(Shift::Up).unwrap();
+        assert_eq!((me.title.as_str(), up.title.as_str()), ("b", "a"));
+    }
+
+    #[test]
+    fn edges_and_priority_boundaries_refuse() {
+        let mut b = board(vec![t("hi", TaskPriority::High), t("lo", TaskPriority::None)]);
+        b.selected_row = 0;
+        assert_eq!(b.neighbour_in_cell(Shift::Up).unwrap_err(), ShiftBlocked::Edge);
+        assert_eq!(
+            b.neighbour_in_cell(Shift::Down).unwrap_err(),
+            ShiftBlocked::PriorityBoundary(TaskPriority::None)
+        );
+        b.selected_row = 1;
+        assert_eq!(
+            b.neighbour_in_cell(Shift::Up).unwrap_err(),
+            ShiftBlocked::PriorityBoundary(TaskPriority::High)
+        );
+        assert_eq!(b.neighbour_in_cell(Shift::Down).unwrap_err(), ShiftBlocked::Edge);
+    }
+
+    #[test]
+    fn never_leaves_the_column() {
+        let a = t("a", TaskPriority::None);
+        let mut r = t("r", TaskPriority::None);
+        r.status = TaskStatus::Running;
+        let mut b = board(vec![a, r]);
+        b.selected_row = 0;
+        assert_eq!(b.neighbour_in_cell(Shift::Down).unwrap_err(), ShiftBlocked::Edge);
+    }
+
+    #[test]
+    fn never_leaves_the_lane() {
+        let mut epic = t("epic", TaskPriority::None);
+        epic.kind = agtx::db::TaskKind::Epic;
+        let mut child = t("child", TaskPriority::None);
+        child.parent_id = Some(epic.id.clone());
+        let plain = t("plain", TaskPriority::None);
+        let mut b = board(vec![epic.clone(), child, plain]);
+        b.selected_lane = Some(epic.id.clone());
+        b.selected_row = 0;
+        assert_eq!(b.neighbour_in_cell(Shift::Down).unwrap_err(), ShiftBlocked::Edge);
+        b.header_focused = true;
+        assert_eq!(b.neighbour_in_cell(Shift::Down).unwrap_err(), ShiftBlocked::NoCard);
+    }
+
+    #[test]
+    fn epic_lanes_follow_board_order() {
+        let mut low = t("low epic", TaskPriority::None);
+        low.kind = agtx::db::TaskKind::Epic;
+        let mut high = t("high epic", TaskPriority::High);
+        high.kind = agtx::db::TaskKind::Epic;
+        let mut c1 = t("c1", TaskPriority::None);
+        c1.parent_id = Some(low.id.clone());
+        let mut c2 = t("c2", TaskPriority::None);
+        c2.parent_id = Some(high.id.clone());
+        // DB order: priority first.
+        let b = board(vec![high.clone(), low.clone(), c1, c2]);
+        let lanes: Vec<Option<String>> = b.lanes().into_iter().map(|l| l.epic_id).collect();
+        assert_eq!(lanes, vec![Some(high.id), Some(low.id), None]);
+    }
+}

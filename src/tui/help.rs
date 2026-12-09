@@ -45,6 +45,15 @@ pub const HELP: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        title: "Order & dependencies",
+        entries: &[
+            e("J / K", "Move the card down / up within its priority (board)"),
+            e("+ / -", "Raise / lower the task's priority (P0 most urgent)"),
+            e("⧖N  ⇢N", "Card waits on N unfinished tasks / holds up N tasks"),
+            e("⇠dep  ⇢waits", "Selected card's dependencies / dependents"),
+        ],
+    },
+    HelpSection {
         title: "Epics",
         entries: &[
             e("R", "Research an epic, in place"),

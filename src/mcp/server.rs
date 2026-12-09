@@ -206,6 +206,11 @@ pub struct CreateTaskParams {
         description = "Workspace boards only: the repository this task runs in (a path or name from list_repos). Required for a task, optional for an epic; must be omitted on a single-repo project."
     )]
     pub repo: Option<String>,
+    /// Priority: none, low, medium, high, urgent (or 0-4).
+    #[schemars(
+        description = "Priority: \"none\" (default), \"low\", \"medium\", \"high\" or \"urgent\" (or 0-4). The board, list_tasks and the dependency graph sort by priority first (urgent on top)."
+    )]
+    pub priority: Option<String>,
     /// Project ID (required in global mode — call list_projects first to get IDs).
     #[schemars(
         description = "Project ID. Required in global mode. Call list_projects first to get project IDs."
@@ -244,6 +249,11 @@ pub struct BatchTask {
         description = "ID of the epic this task belongs to. Overrides the batch-level parent_id."
     )]
     pub parent_id: Option<String>,
+    /// Priority: none, low, medium, high, urgent (or 0-4).
+    #[schemars(
+        description = "Priority: \"none\" (default), \"low\", \"medium\", \"high\" or \"urgent\" (or 0-4). The board, list_tasks and the dependency graph sort by priority first (urgent on top)."
+    )]
+    pub priority: Option<String>,
     /// The workspace repository the task runs in (overrides the batch-level repo).
     #[schemars(
         description = "Workspace boards only: the repository this task runs in (from list_repos). Overrides the batch-level repo; defaults to the parent epic's repo."
@@ -309,6 +319,11 @@ pub struct UpdateTaskParams {
         description = "Workspace boards only: the repository this task runs in (from list_repos). An empty string clears it, which only an epic may do. Not once the task has a worktree."
     )]
     pub repo: Option<String>,
+    /// Priority: none, low, medium, high, urgent (or 0-4).
+    #[schemars(
+        description = "Priority: \"none\" (default), \"low\", \"medium\", \"high\" or \"urgent\" (or 0-4). Allowed in any status (other fields are Backlog-only). The board, list_tasks and the dependency graph sort by priority first (urgent on top)."
+    )]
+    pub priority: Option<String>,
     /// Project ID (required in global mode — call list_projects first to get IDs).
     #[schemars(
         description = "Project ID. Required in global mode. Call list_projects first to get project IDs."
@@ -358,6 +373,19 @@ fn parse_kind(kind: Option<&str>) -> Result<TaskKind, String> {
     }
 }
 
+/// Parses an optional `priority` argument. `None` when not given.
+fn parse_priority(priority: Option<&str>) -> Result<Option<crate::db::TaskPriority>, String> {
+    match priority {
+        None => Ok(None),
+        Some(p) => crate::db::TaskPriority::from_str(p).map(Some).ok_or_else(|| {
+            format!(
+                "Error: unknown priority {:?}; use none, low, medium, high or urgent (or 0-4)",
+                p
+            )
+        }),
+    }
+}
+
 // === Response types ===
 
 #[derive(Serialize)]
@@ -389,6 +417,9 @@ struct TaskSummary {
     /// An epic's derived state: backlog, researching, tracking or done.
     #[serde(skip_serializing_if = "Option::is_none")]
     epic_state: Option<String>,
+    /// low, medium, high or urgent. Absent for no priority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<String>,
     /// An epic's children: how many are Done of how many.
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<crate::db::EpicProgress>,
@@ -578,9 +609,14 @@ struct TaskDetail {
     /// An epic's progress: children Done of children total.
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<crate::db::EpicProgress>,
-    /// An epic's children, oldest first.
+    /// An epic's children, in board order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     children: Vec<ChildTask>,
+    /// none, low, medium, high or urgent.
+    priority: String,
+    /// Manual order within the priority level, ascending (set by the board's
+    /// J/K keys).
+    position: i64,
     description: Option<String>,
     status: String,
     agent: String,
@@ -601,6 +637,8 @@ struct TaskDetail {
     deps_satisfied: bool,
     /// Dependencies that are not yet in Review or Done status.
     blocking_tasks: Vec<BlockingTask>,
+    /// Tasks that depend on this one (list it in their referenced_tasks).
+    dependents: Vec<BlockingTask>,
     /// Actions the orchestrator can take on this task given its current status and plugin rules.
     allowed_actions: Vec<String>,
     /// The agent's own report of what it is doing: "working", "blocked",
@@ -835,6 +873,8 @@ impl AgtxMcpServer {
                     repo: t.repo_path,
                     epic_state,
                     children,
+                    priority: (t.priority != crate::db::TaskPriority::None)
+                        .then(|| t.priority.as_str().to_string()),
                     id: t.id,
                     title: t.title,
                     description: t.description.filter(|_| include_description),
@@ -1211,7 +1251,7 @@ impl AgtxMcpServer {
     }
 
     #[tool(
-        description = "List tasks for a project, optionally filtered by status (backlog, planning, running, review, done). Descriptions are left out unless include_description is true — get_task has the full task. To watch the board, call wait_for_board_change instead of calling this in a loop. In global mode, project_id is required — call list_projects first."
+        description = "List tasks for a project, optionally filtered by status (backlog, planning, running, review, done). Ordered by priority (urgent first), then the board's manual position — take startable or advanceable tasks in this order. Descriptions are left out unless include_description is true — get_task has the full task. To watch the board, call wait_for_board_change instead of calling this in a loop. In global mode, project_id is required — call list_projects first."
     )]
     fn list_tasks(&self, Parameters(params): Parameters<ListTasksParams>) -> String {
         tracing::info!(tool = "list_tasks", status = ?params.status, project_id = ?params.project_id, "MCP tool called");
@@ -1254,7 +1294,7 @@ impl AgtxMcpServer {
     }
 
     #[tool(
-        description = "Get full details of a specific task by its ID. Includes allowed_actions based on the task's current status and plugin rules, and agent_state (working/blocked/waiting/ended) as reported by the agent itself — when it is \"blocked\", blocked_reason names what the agent is waiting for. In global mode, project_id is required — call list_projects first."
+        description = "Get full details of a specific task by its ID. Includes allowed_actions based on the task's current status and plugin rules, blocking_tasks (unfinished dependencies) and dependents (tasks waiting on this one), and agent_state (working/blocked/waiting/ended) as reported by the agent itself — when it is \"blocked\", blocked_reason names what the agent is waiting for. In global mode, project_id is required — call list_projects first."
     )]
     fn get_task(&self, Parameters(params): Parameters<GetTaskParams>) -> String {
         tracing::info!(tool = "get_task", task_id = %params.task_id, "MCP tool called");
@@ -1348,7 +1388,20 @@ impl AgtxMcpServer {
                             status: c.status.as_str().to_string(),
                         })
                         .collect();
+                    let dependents = db
+                        .dependents_of(&t.id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|d| BlockingTask {
+                            id: d.id,
+                            title: d.title,
+                            status: d.status.as_str().to_string(),
+                        })
+                        .collect();
                     let detail = TaskDetail {
+                        priority: t.priority.as_str().to_string(),
+                        position: t.position,
+                        dependents,
                         phase_status,
                         phase_age_secs,
                         tui_connected,
@@ -1813,6 +1866,10 @@ impl AgtxMcpServer {
             Ok(k) => k,
             Err(e) => return e,
         };
+        let priority = match parse_priority(params.priority.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
         let parent_id = params.parent_id.filter(|p| !p.trim().is_empty());
         if let Some(ref parent) = parent_id {
             if kind == TaskKind::Epic {
@@ -1854,6 +1911,7 @@ impl AgtxMcpServer {
         };
         task.referenced_tasks = params.referenced_tasks;
         task.base_branch = params.base_branch;
+        task.priority = priority.unwrap_or_default();
 
         match db.create_task(&task) {
             Ok(()) => {
@@ -1885,7 +1943,14 @@ impl AgtxMcpServer {
             return "Error: maximum 50 tasks per batch".to_string();
         }
 
-        // Pass 1: Validate index-based dependencies
+        // Pass 1: Validate priorities and index-based dependencies
+        let mut priorities = Vec::with_capacity(params.tasks.len());
+        for (i, batch_task) in params.tasks.iter().enumerate() {
+            match parse_priority(batch_task.priority.as_deref()) {
+                Ok(p) => priorities.push(p.unwrap_or_default()),
+                Err(e) => return format!("task[{}] '{}': {}", i, batch_task.title, e),
+            }
+        }
         for (i, batch_task) in params.tasks.iter().enumerate() {
             if let Some(ref deps) = batch_task.depends_on {
                 let mut seen = std::collections::HashSet::new();
@@ -1971,8 +2036,14 @@ impl AgtxMcpServer {
 
         // Pass 2: Create all tasks, collect IDs
         let mut created_tasks: Vec<Task> = Vec::with_capacity(params.tasks.len());
-        for (batch_task, repo_path) in params.tasks.iter().zip(repos) {
+        for (i, (batch_task, repo_path)) in params.tasks.iter().zip(repos).enumerate() {
             let mut task = Task::new(&batch_task.title, &default_agent, &project_name);
+            // Tasks created in the same millisecond would share a position;
+            // offsetting by index keeps the batch in the order it was given.
+            if let Some(first) = created_tasks.first() {
+                task.position = first.position + i as i64;
+            }
+            task.priority = priorities[i];
             task.repo_path = repo_path;
             task.description = batch_task.description.clone();
             task.plugin = batch_task.plugin.clone().or_else(|| default_plugin.clone());
@@ -2027,7 +2098,7 @@ impl AgtxMcpServer {
     }
 
     #[tool(
-        description = "Update a backlog task's fields. Only tasks in Backlog status can be updated. All fields are optional — only provided fields are changed. In global mode, project_id is required — call list_projects first."
+        description = "Update a backlog task's fields. Only tasks in Backlog status can be updated, except priority, which may change in any status. All fields are optional — only provided fields are changed. In global mode, project_id is required — call list_projects first."
     )]
     fn update_task(&self, Parameters(params): Parameters<UpdateTaskParams>) -> String {
         tracing::info!(tool = "update_task", task_id = %params.task_id, "MCP tool called");
@@ -2042,15 +2113,44 @@ impl AgtxMcpServer {
             Err(e) => return format!("Error getting task: {}", e),
         };
 
+        let priority = match parse_priority(params.priority.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let content_changed = params.title.is_some()
+            || params.description.is_some()
+            || params.plugin.is_some()
+            || params.referenced_tasks.is_some()
+            || params.base_branch.is_some()
+            || params.parent_id.is_some()
+            || params.repo.is_some();
+
         if task.status != TaskStatus::Backlog {
+            // Priority is ordering, not content: it may change in any column.
+            if let (Some(priority), false) = (priority, content_changed) {
+                return match db.set_priority(&task.id, priority) {
+                    Ok(()) => serde_json::to_string_pretty(&UpdateTaskResponse {
+                        id: task.id,
+                        title: task.title,
+                        updated_fields: vec!["priority".to_string()],
+                    })
+                    .unwrap_or_else(|e| format!("Error serializing: {}", e)),
+                    Err(e) => format!("Error updating task: {}", e),
+                };
+            }
             return format!(
-                "Error: can only update Backlog tasks. Task '{}' is in {} status.",
+                "Error: can only update Backlog tasks (priority alone may change in any status). Task '{}' is in {} status.",
                 task.title,
                 task.status.as_str()
             );
         }
 
         let mut updated_fields = Vec::new();
+
+        if let Some(priority) = priority {
+            task.priority = priority;
+            updated_fields.push("priority".to_string());
+        }
 
         if let Some(title) = params.title {
             task.title = title;
@@ -2421,5 +2521,82 @@ mod epic_tests {
         })));
         assert!(out.contains("task[0]"), "{out}");
         assert!(db.get_children(&spanning.id).unwrap().is_empty());
+    }
+
+    fn params<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Parameters<T> {
+        Parameters(serde_json::from_value(value).unwrap())
+    }
+
+    /// Priority through every MCP writer and reader: create, batch, update
+    /// (any status for a priority-only change), list order, and get_task's
+    /// dependents.
+    #[test]
+    fn priority_and_dependents_through_the_tools() {
+        let _data = crate::test_support::redirect_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        let server = AgtxMcpServer::new(ServerMode::Project(root.clone()));
+        let db = Database::open_project(&root).unwrap();
+
+        let out = server.create_task(params(serde_json::json!({
+            "title": "Bad", "priority": "p0"
+        })));
+        assert!(out.contains("unknown priority"), "{out}");
+
+        let out = server.create_task(params(serde_json::json!({ "title": "Base" })));
+        let base: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let base_id = base["id"].as_str().unwrap().to_string();
+
+        let out = server.create_tasks_batch(params(serde_json::json!({
+            "tasks": [
+                { "title": "First", "depends_on_ids": [base_id] },
+                { "title": "Second", "priority": "urgent" },
+                { "title": "Third" },
+            ]
+        })));
+        assert!(!out.starts_with("Error") && !out.contains("task["), "{out}");
+
+        let order: Vec<String> = db
+            .get_all_tasks()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(order, vec!["Second", "Base", "First", "Third"]);
+
+        let listing = server.list_tasks(params(serde_json::json!({})));
+        let v: serde_json::Value = serde_json::from_str(&listing).unwrap();
+        assert_eq!(v["tasks"][0]["title"], "Second");
+        assert_eq!(v["tasks"][0]["priority"], "urgent");
+        assert!(v["tasks"][1].get("priority").is_none());
+
+        let detail = server.get_task(params(serde_json::json!({ "task_id": base_id })));
+        let v: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(v["priority"], "none");
+        assert_eq!(v["dependents"][0]["title"], "First");
+
+        // Out of Backlog: priority alone is allowed, content is not.
+        let mut running = db.get_task(&base_id).unwrap().unwrap();
+        running.status = TaskStatus::Running;
+        db.update_task(&running).unwrap();
+        let out = server.update_task(params(serde_json::json!({
+            "task_id": base_id, "priority": "high"
+        })));
+        assert!(out.contains("priority") && !out.starts_with("Error"), "{out}");
+        assert_eq!(
+            db.get_task(&base_id).unwrap().unwrap().priority,
+            crate::db::TaskPriority::High
+        );
+        let out = server.update_task(params(serde_json::json!({
+            "task_id": base_id, "priority": "low", "title": "Renamed"
+        })));
+        assert!(out.starts_with("Error"), "{out}");
+        assert_eq!(db.get_task(&base_id).unwrap().unwrap().title, "Base");
     }
 }

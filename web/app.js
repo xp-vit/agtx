@@ -719,6 +719,15 @@ function phaseGlyph(task) {
   });
 }
 
+/// The card badge for a priority, as on the TUI board: P0 is the most urgent.
+const PRIORITY_BADGE = { urgent: "P0", high: "P1", medium: "P2", low: "P3" };
+
+function priorityBadge(t) {
+  const badge = PRIORITY_BADGE[t.priority];
+  if (!badge) return null;
+  return el("span", { class: `prio ${t.priority}`, text: badge, title: `${t.priority} priority` });
+}
+
 function taskCard(pid, t) {
   return el(
     "button",
@@ -729,6 +738,7 @@ function taskCard(pid, t) {
     el(
       "div",
       { class: "card-top" },
+      priorityBadge(t),
       phaseGlyph(t),
       el("span", { class: "card-title", text: t.title }),
       t.escalation_note ? el("span", { class: "dot", title: "escalated" }) : null,
@@ -742,9 +752,12 @@ function taskCard(pid, t) {
       t.plugin ? el("span", { class: "chip", text: t.plugin }) : null,
       t.cycle > 1 ? el("span", { class: "chip", text: `cycle ${t.cycle}` }) : null,
       t.pr_number ? el("span", { class: "chip", text: `#${t.pr_number}` }) : null,
-      t.deps_satisfied === false
-        ? el("span", { class: "chip deps", text: "blocked on deps" })
-        : null,
+      t.waits_on > 0
+        ? el("span", { class: "chip deps", text: `waits on ${t.waits_on}` })
+        : t.deps_satisfied === false
+          ? el("span", { class: "chip deps", text: "blocked on deps" })
+          : null,
+      t.blocks > 0 ? el("span", { class: "chip blocks", text: `blocks ${t.blocks}` }) : null,
       // `null` is "not checked yet", which must not read as clean — that is
       // the answer someone might merge on. Only a definite `true` shows.
       t.conflicted === true
@@ -860,7 +873,10 @@ function detailsBody(pid, task) {
     ["Base", task.base_branch || "—"],
     ["Worktree", task.worktree_path || "—"],
     ["Session", task.session_name || "—"],
+    ["Priority", task.priority || "none"],
     ["Dependencies", task.deps_satisfied ? "satisfied" : "not satisfied"],
+    ["Depends on", (task.dependency_titles || []).join(", ") || "—"],
+    ["Blocks", (task.dependent_titles || []).join(", ") || "—"],
     ["Updated", new Date(task.updated_at).toLocaleString()],
   ];
 

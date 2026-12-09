@@ -1216,3 +1216,173 @@ fn an_old_database_gains_repo_path() {
     db.update_task(&t).unwrap();
     assert_eq!(db.get_task("t1").unwrap().unwrap().repo_path.as_deref(), Some("api"));
 }
+
+// === Priority and manual order ===
+
+#[test]
+fn task_priority_parses_names_and_numbers() {
+    use agtx::db::TaskPriority;
+    assert_eq!(TaskPriority::from_str("urgent"), Some(TaskPriority::Urgent));
+    assert_eq!(TaskPriority::from_str(" High "), Some(TaskPriority::High));
+    assert_eq!(TaskPriority::from_str("2"), Some(TaskPriority::Medium));
+    assert_eq!(TaskPriority::from_str("p1"), None);
+    assert_eq!(TaskPriority::from_i64(99), TaskPriority::Urgent);
+    assert_eq!(TaskPriority::from_i64(-3), TaskPriority::None);
+    assert_eq!(TaskPriority::Urgent.raise(), TaskPriority::Urgent);
+    assert_eq!(TaskPriority::None.lower(), TaskPriority::None);
+    assert_eq!(TaskPriority::Low.raise(), TaskPriority::Medium);
+    assert_eq!(TaskPriority::Urgent.badge(), Some("P0"));
+    assert_eq!(TaskPriority::None.badge(), None);
+    for p in TaskPriority::ALL {
+        assert_eq!(TaskPriority::from_str(p.as_str()), Some(p));
+        assert_eq!(TaskPriority::from_i64(p.as_i64()), p);
+    }
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn tasks_sort_by_priority_then_position() {
+    use agtx::db::TaskPriority;
+    let db = Database::open_in_memory_project().unwrap();
+    let mut a = Task::new("a", "claude", "p");
+    a.position = 1;
+    let mut b = Task::new("b", "claude", "p");
+    b.position = 2;
+    b.priority = TaskPriority::High;
+    let mut c = Task::new("c", "claude", "p");
+    c.position = 0;
+    let mut d = Task::new("d", "claude", "p");
+    d.position = 3;
+    d.priority = TaskPriority::High;
+    for t in [&a, &b, &c, &d] {
+        db.create_task(t).unwrap();
+    }
+    let titles = |v: Vec<Task>| v.into_iter().map(|t| t.title).collect::<Vec<_>>();
+    assert_eq!(titles(db.get_all_tasks().unwrap()), vec!["b", "d", "c", "a"]);
+    assert_eq!(
+        titles(db.get_tasks_by_status(TaskStatus::Backlog).unwrap()),
+        vec!["b", "d", "c", "a"]
+    );
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn swap_positions_reorders_and_update_task_keeps_position() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let mut a = Task::new("a", "claude", "p");
+    a.position = 10;
+    let mut b = Task::new("b", "claude", "p");
+    b.position = 20;
+    db.create_task(&a).unwrap();
+    db.create_task(&b).unwrap();
+
+    db.swap_positions(&a.id, &b.id).unwrap();
+    assert_eq!(db.get_task(&a.id).unwrap().unwrap().position, 20);
+    assert_eq!(db.get_task(&b.id).unwrap().unwrap().position, 10);
+
+    // A stale copy (position 10) written back does not undo the reorder.
+    let mut stale = a.clone();
+    stale.title = "a2".to_string();
+    db.update_task(&stale).unwrap();
+    let reread = db.get_task(&a.id).unwrap().unwrap();
+    assert_eq!(reread.title, "a2");
+    assert_eq!(reread.position, 20);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn swap_positions_moves_tasks_sharing_a_position() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let mut a = Task::new("a", "claude", "p");
+    a.position = 5;
+    let mut b = Task::new("b", "claude", "p");
+    b.position = 5;
+    db.create_task(&a).unwrap();
+    db.create_task(&b).unwrap();
+    db.swap_positions(&a.id, &b.id).unwrap();
+    let pa = db.get_task(&a.id).unwrap().unwrap().position;
+    let pb = db.get_task(&b.id).unwrap().unwrap().position;
+    assert!(pa > pb, "a must now sort after b ({pa} vs {pb})");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn set_priority_and_update_task_write_priority() {
+    use agtx::db::TaskPriority;
+    let db = Database::open_in_memory_project().unwrap();
+    let t = Task::new("t", "claude", "p");
+    db.create_task(&t).unwrap();
+    db.set_priority(&t.id, TaskPriority::Urgent).unwrap();
+    assert_eq!(db.get_task(&t.id).unwrap().unwrap().priority, TaskPriority::Urgent);
+    let mut t2 = db.get_task(&t.id).unwrap().unwrap();
+    t2.priority = TaskPriority::Low;
+    db.update_task(&t2).unwrap();
+    assert_eq!(db.get_task(&t.id).unwrap().unwrap().priority, TaskPriority::Low);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn import_tasks_carries_priority_and_position() {
+    use agtx::db::TaskPriority;
+    let mut db = Database::open_in_memory_project().unwrap();
+    let mut t = Task::new("t", "claude", "p");
+    t.priority = TaskPriority::High;
+    t.position = 42;
+    db.import_tasks(std::slice::from_ref(&t)).unwrap();
+    let r = db.get_task(&t.id).unwrap().unwrap();
+    assert_eq!(r.priority, TaskPriority::High);
+    assert_eq!(r.position, 42);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn dependents_of_lists_tasks_referencing_it() {
+    let db = Database::open_in_memory_project().unwrap();
+    let a = Task::new("a", "claude", "p");
+    let mut b = Task::new("b", "claude", "p");
+    b.referenced_tasks = Some(a.id.clone());
+    let mut c = Task::new("c", "claude", "p");
+    c.referenced_tasks = Some(format!("x,{}", a.id));
+    let d = Task::new("d", "claude", "p");
+    for t in [&a, &b, &c, &d] {
+        db.create_task(t).unwrap();
+    }
+    let mut ids: Vec<String> = db.dependents_of(&a.id).unwrap().into_iter().map(|t| t.title).collect();
+    ids.sort();
+    assert_eq!(ids, vec!["b", "c"]);
+    assert!(db.dependents_of(&d.id).unwrap().is_empty());
+}
+
+/// A database created before the columns existed gains them: every row has
+/// no priority and a position from its creation time (real RFC3339 format,
+/// nanoseconds and offset), so the board keeps its creation order.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_old_database_gains_priority_and_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+                status TEXT NOT NULL DEFAULT 'backlog', agent TEXT NOT NULL,
+                project_id TEXT NOT NULL, session_name TEXT, worktree_path TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks (id, title, status, agent, project_id, created_at, updated_at)
+             VALUES ('late', 'late', 'backlog', 'claude', 'p',
+                     '2026-12-09T16:57:02.208890187+00:00', '2026-12-09T16:57:02+00:00'),
+                    ('early', 'early', 'backlog', 'claude', 'p',
+                     '2026-12-09T18:00:00.5+02:00', '2026-12-09T16:00:00+00:00');",
+        )
+        .unwrap();
+    }
+    let db = Database::open_project_at_path(&path).unwrap();
+    let late = db.get_task("late").unwrap().unwrap();
+    let early = db.get_task("early").unwrap().unwrap();
+    assert_eq!(late.priority, agtx::db::TaskPriority::None);
+    assert_eq!(late.position, 1_796_835_422_209);
+    assert_eq!(early.position, early.created_at.timestamp_millis());
+    let order: Vec<String> = db.get_all_tasks().unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(order, vec!["early", "late"]);
+}

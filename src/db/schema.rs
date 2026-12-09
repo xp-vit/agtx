@@ -4,8 +4,13 @@ use std::path::Path;
 
 use super::models::{
     MobileDevice, Notification, NotificationKind, PhaseStatus, Project, Task, TaskKind,
-    TaskRuntime, TaskStatus, TransitionRequest,
+    TaskPriority, TaskRuntime, TaskStatus, TransitionRequest,
 };
+
+/// The board's one task order: priority first (most urgent on top), then the
+/// manual position, then creation time. Every task list query uses it, so the
+/// TUI, the MCP server and the phone all show the same order without sorting.
+const TASK_ORDER: &str = "ORDER BY priority DESC, position ASC, created_at ASC";
 
 /// Database wrapper for SQLite operations
 pub struct Database {
@@ -220,6 +225,25 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE tasks ADD COLUMN repo_path TEXT", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN position INTEGER", []);
+        // A row stored before `position` existed takes its creation time in
+        // milliseconds — the value `Task::new` gives a new task — so the board
+        // keeps its creation order. `julianday` parses the stored RFC3339
+        // (nanoseconds and offset included); a row it cannot parse falls back
+        // to its rowid, still in insertion order.
+        let _ = self.conn.execute(
+            "UPDATE tasks SET position = COALESCE(\
+                 CAST(ROUND((julianday(created_at) - 2440587.5) * 86400000) AS INTEGER),\
+                 rowid)\
+             WHERE position IS NULL",
+            [],
+        );
         let _ = self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)",
             [],
@@ -467,7 +491,8 @@ impl Database {
                 base_agent = ?18,
                 kind = ?19,
                 parent_id = ?20,
-                repo_path = ?21
+                repo_path = ?21,
+                priority = ?22
             WHERE id = ?1
             "#,
             params![
@@ -492,9 +517,63 @@ impl Database {
                 task.kind.as_str(),
                 task.parent_id,
                 task.repo_path,
+                task.priority.as_i64(),
             ],
         )?;
         Ok(())
+    }
+
+    /// Set one task's priority, touching nothing else in the row — the board's
+    /// `+`/`-` keys, so they cannot write back a stale copy of other fields.
+    pub fn set_priority(&self, task_id: &str, priority: TaskPriority) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET priority = ?2, updated_at = ?3 WHERE id = ?1",
+            params![task_id, priority.as_i64(), chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Swap two tasks' manual positions, in one transaction — the board's
+    /// `J`/`K` reorder. When both hold the same position (two tasks created in
+    /// the same millisecond), `b` is first moved one past `a`, so the swap
+    /// always changes their order.
+    pub fn swap_positions(&mut self, a_id: &str, b_id: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let read = |id: &str| -> Result<i64> {
+            tx.query_row(
+                "SELECT position FROM tasks WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+            .with_context(|| format!("task {id} has no position"))
+        };
+        let a = read(a_id)?;
+        let mut b = read(b_id)?;
+        if a == b {
+            b = a + 1;
+        }
+        tx.execute(
+            "UPDATE tasks SET position = ?2 WHERE id = ?1",
+            params![a_id, b],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET position = ?2 WHERE id = ?1",
+            params![b_id, a],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The tasks that list `task_id` among their dependencies
+    /// (`referenced_tasks`), in board order.
+    pub fn dependents_of(&self, task_id: &str) -> Result<Vec<Task>> {
+        Ok(self
+            .get_all_tasks()?
+            .into_iter()
+            .filter(|t| crate::db::references(t).any(|r| r == task_id))
+            .collect())
     }
 
     pub fn delete_task(&self, task_id: &str) -> Result<()> {
@@ -504,6 +583,10 @@ impl Database {
     }
 
     fn task_from_row(row: &rusqlite::Row) -> rusqlite::Result<Task> {
+        let created_at =
+            chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("created_at")?)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
         Ok(Task {
             id: row.get("id")?,
             title: row.get("title")?,
@@ -537,9 +620,9 @@ impl Database {
                 .unwrap_or_default(),
             parent_id: row.get("parent_id").ok().flatten(),
             repo_path: row.get("repo_path").ok().flatten(),
-            created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("created_at")?)
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|_| chrono::Utc::now()),
+            priority: TaskPriority::from_i64(row.get::<_, Option<i64>>("priority").ok().flatten().unwrap_or(0)),
+            position: row.get::<_, Option<i64>>("position").ok().flatten().unwrap_or(created_at.timestamp_millis()),
+            created_at,
             updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("updated_at")?)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
                 .unwrap_or_else(|_| chrono::Utc::now()),
@@ -572,7 +655,7 @@ impl Database {
     pub fn get_tasks_by_status(&self, status: TaskStatus) -> Result<Vec<Task>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT * FROM tasks WHERE status = ?1 ORDER BY created_at")?;
+            .prepare(&format!("SELECT * FROM tasks WHERE status = ?1 {TASK_ORDER}"))?;
 
         let tasks = stmt
             .query_map(params![status.as_str()], Self::task_from_row)?
@@ -585,7 +668,7 @@ impl Database {
     pub fn get_all_tasks(&self) -> Result<Vec<Task>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT * FROM tasks ORDER BY created_at")?;
+            .prepare(&format!("SELECT * FROM tasks {TASK_ORDER}"))?;
 
         let tasks = stmt
             .query_map([], Self::task_from_row)?
@@ -595,11 +678,11 @@ impl Database {
         Ok(tasks)
     }
 
-    /// An epic's children, oldest first.
+    /// An epic's children, in board order.
     pub fn get_children(&self, epic_id: &str) -> Result<Vec<Task>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT * FROM tasks WHERE parent_id = ?1 ORDER BY created_at")?;
+            .prepare(&format!("SELECT * FROM tasks WHERE parent_id = ?1 {TASK_ORDER}"))?;
 
         let tasks = stmt
             .query_map(params![epic_id], Self::task_from_row)?
@@ -623,11 +706,7 @@ impl Database {
     /// Reads `referenced_tasks` only: a task's parent epic is not a dependency.
     /// Returns true if the task has no dependencies or all deps are satisfied.
     pub fn deps_satisfied(&self, task: &Task) -> bool {
-        let refs_str = match &task.referenced_tasks {
-            Some(s) if !s.is_empty() => s,
-            _ => return true,
-        };
-        refs_str.split(',').filter(|s| !s.is_empty()).all(|ref_id| {
+        crate::db::references(task).all(|ref_id| {
             self.get_task(ref_id)
                 .ok()
                 .flatten()
@@ -1235,8 +1314,8 @@ impl Database {
 fn insert_task(conn: &Connection, task: &Task) -> rusqlite::Result<usize> {
     conn.execute(
         r#"
-        INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+        INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path, priority, position)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
         "#,
         params![
             task.id,
@@ -1262,6 +1341,8 @@ fn insert_task(conn: &Connection, task: &Task) -> rusqlite::Result<usize> {
             task.kind.as_str(),
             task.parent_id,
             task.repo_path,
+            task.priority.as_i64(),
+            task.position,
         ],
     )
 }
