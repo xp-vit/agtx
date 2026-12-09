@@ -17959,6 +17959,50 @@ fn setup_params_route_a_workspace_task_to_its_repo_and_an_epic_to_scratch() {
     assert_eq!(p.repo_root, ws.path().join("web"));
 }
 
+/// Editing a Backlog task never moves it to another repository behind the
+/// user's back: with one repo the step stays hidden and the stored repo is kept;
+/// a stored repo that is no longer in the workspace brings the step back.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn editing_a_task_keeps_its_repo_unless_the_user_picks_one() {
+    let root = tempfile::tempdir().unwrap();
+    ws_git_init(&root.path().join("api"));
+    std::fs::create_dir_all(root.path().join(".agtx")).unwrap();
+    std::fs::write(root.path().join(".agtx/config.toml"), "workspace = true\n").unwrap();
+    let mut app = App::new_for_test(
+        Some(root.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+
+    let mut kept = Task::new("Kept", "claude", "ws");
+    kept.repo_path = Some("api".to_string());
+    let mut gone = Task::new("Gone", "claude", "ws");
+    gone.repo_path = Some("removed".to_string());
+    {
+        let db = app.state.db.as_ref().unwrap();
+        db.create_task(&kept).unwrap();
+        db.create_task(&gone).unwrap();
+    }
+    app.refresh_tasks().unwrap();
+
+    // The only repo is the stored one: no step, and saving keeps it.
+    app.state.wizard = Some(filled_wizard("Kept again", "", "agtx", Some(&kept.id)));
+    app.seed_repo_step();
+    assert!(!app.state.wizard.as_ref().unwrap().offers_repo());
+    app.try_save_wizard().unwrap();
+    let saved = app.state.db.as_ref().unwrap().get_task(&kept.id).unwrap().unwrap();
+    assert_eq!(saved.repo_path.as_deref(), Some("api"));
+
+    // The stored repo is gone: the step is offered so a valid one can be set.
+    app.state.wizard = Some(filled_wizard("Gone", "", "agtx", Some(&gone.id)));
+    app.seed_repo_step();
+    assert!(app.state.wizard.as_ref().unwrap().offers_repo());
+}
+
 /// A single-repo project: `repo_path` is ignored even if set, and both roots
 /// are the project — the behaviour before workspaces existed.
 #[test]

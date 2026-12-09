@@ -5822,15 +5822,11 @@ impl App {
         // it is; elsewhere its seeded value is the stored one, unchanged.
         let epic_step_offered = wizard.steps().contains(&WizardStep::Epic);
         // Likewise the repo: stored only where it could still be chosen.
+        // An edit changes the repository only through a step the user saw: a
+        // hidden step's pick is a default, and saving it would silently move
+        // the task to another repository (or clear it) when its own is gone.
         let repo_decided = self.state.workspace.is_some()
-            && (wizard.offers_repo() || wizard.editing_task_id.is_none() || {
-                let id = wizard.editing_task_id.as_deref();
-                self.state.board.tasks.iter().any(|t| {
-                    Some(t.id.as_str()) == id
-                        && t.status == TaskStatus::Backlog
-                        && t.session_name.is_none()
-                })
-            });
+            && (wizard.offers_repo() || wizard.editing_task_id.is_none());
         let repo_path = wizard.repo_rel().map(str::to_string);
         let refs = if wizard.referenced_task_ids.is_empty() {
             None
@@ -6042,7 +6038,14 @@ impl App {
         let selected = wanted
             .and_then(|w| options.iter().position(|o| o.name == w))
             .unwrap_or(0);
-        let offer = offer && options.len() > 1;
+        // A single option is no choice — unless an edited task's stored repo is
+        // not among the options (removed from the workspace, or never set),
+        // where the step is the only way to give it a valid one.
+        let stored_missing = editing.as_ref().is_some_and(|t| {
+            let stored = t.repo_path.clone().unwrap_or_default();
+            !options.iter().any(|o| o.name == stored)
+        });
+        let offer = offer && !options.is_empty() && (options.len() > 1 || stored_missing);
         let wizard = self.wizard_mut();
         wizard.repo.options = options;
         wizard.repo.selected = selected;
