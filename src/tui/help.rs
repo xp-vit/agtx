@@ -87,6 +87,11 @@ pub const HELP: &[HelpSection] = &[
             e("#  @", "Insert a file path"),
             e("/", "Insert a skill command"),
             e("!", "Reference another task, creating a dependency"),
+            e(
+                "hold Space",
+                "Dictate into the title or prompt (voice.enabled)",
+            ),
+            e("C-r", "Start / stop dictation without holding Space"),
         ],
     },
     HelpSection {

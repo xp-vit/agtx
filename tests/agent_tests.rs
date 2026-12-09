@@ -244,7 +244,11 @@ fn test_build_orchestrator_command_claude_is_idempotent() {
 #[test]
 fn test_build_orchestrator_command_opencode_registers_project_root() {
     let agents = known_agents();
-    let opencode = agents.iter().find(|a| a.name == "opencode").unwrap().clone();
+    let opencode = agents
+        .iter()
+        .find(|a| a.name == "opencode")
+        .unwrap()
+        .clone();
     let ops = CodingAgent::new(opencode);
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().to_string_lossy().to_string();
@@ -258,10 +262,9 @@ fn test_build_orchestrator_command_opencode_registers_project_root() {
     );
 
     // The project-root config carries the agtx server in OpenCode's shape.
-    let cfg: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path().join("opencode.json")).unwrap(),
-    )
-    .unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("opencode.json")).unwrap())
+            .unwrap();
     assert_eq!(cfg["mcp"]["agtx"]["type"], "local");
     assert_eq!(cfg["mcp"]["agtx"]["command"][0], "/usr/bin/agtx");
     assert_eq!(cfg["mcp"]["agtx"]["command"][1], "mcp-serve");
@@ -269,7 +272,10 @@ fn test_build_orchestrator_command_opencode_registers_project_root() {
 
     // Fresh file → cleanup removes it.
     assert!(
-        cmd.ends_with(&format!("rm -f '{}'", dir.path().join("opencode.json").display())),
+        cmd.ends_with(&format!(
+            "rm -f '{}'",
+            dir.path().join("opencode.json").display()
+        )),
         "cleanup must remove the file it created:\n{cmd}"
     );
 }
@@ -277,7 +283,11 @@ fn test_build_orchestrator_command_opencode_registers_project_root() {
 #[test]
 fn test_build_orchestrator_command_opencode_preserves_existing_config() {
     let agents = known_agents();
-    let opencode = agents.iter().find(|a| a.name == "opencode").unwrap().clone();
+    let opencode = agents
+        .iter()
+        .find(|a| a.name == "opencode")
+        .unwrap()
+        .clone();
     let ops = CodingAgent::new(opencode);
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().to_string_lossy().to_string();
@@ -328,7 +338,10 @@ fn test_build_orchestrator_command_codex_appends_toml_table() {
     let cmd = ops.build_orchestrator_command("/usr/bin/agtx", &project);
 
     let content = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(content.contains("[sandbox]"), "user table must survive:\n{content}");
+    assert!(
+        content.contains("[sandbox]"),
+        "user table must survive:\n{content}"
+    );
     assert!(content.contains("[mcp_servers.agtx]"), "{content}");
     assert!(
         content.contains(r#"command = "/usr/bin/agtx""#),

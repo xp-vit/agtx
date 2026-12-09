@@ -9,6 +9,7 @@ pub mod skills;
 pub mod tmux;
 pub mod tui;
 pub mod update;
+pub mod voice;
 pub mod workspace;
 
 /// Helpers shared by the unit tests of several modules.

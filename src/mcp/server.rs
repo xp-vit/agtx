@@ -969,7 +969,10 @@ impl AgtxMcpServer {
         let key = path.to_string_lossy().to_string();
         {
             let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
-            if watched.get(&key).is_some_and(|at| at.elapsed() < NOTE_INTERVAL) {
+            if watched
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < NOTE_INTERVAL)
+            {
                 return;
             }
             watched.insert(key.clone(), Instant::now());
@@ -1169,8 +1172,7 @@ impl AgtxMcpServer {
                 .map(|w| w.repos.into_iter().map(|r| r.rel).collect())
                 .unwrap_or_default(),
         };
-        serde_json::to_string_pretty(&cfg)
-            .unwrap_or_else(|e| format!("Error serializing: {}", e))
+        serde_json::to_string_pretty(&cfg).unwrap_or_else(|e| format!("Error serializing: {}", e))
     }
 
     #[tool(
@@ -1307,7 +1309,8 @@ impl AgtxMcpServer {
                     });
                     let blocked_reason = hook.as_ref().and_then(|h| h.message.clone());
                     let runtime = db.get_task_runtime(&params.task_id).ok().flatten();
-                    let (phase_status, phase_age_secs) = Self::runtime_fields(runtime.as_ref(), t.status);
+                    let (phase_status, phase_age_secs) =
+                        Self::runtime_fields(runtime.as_ref(), t.status);
                     let tui_connected = self.tui_connected(params.project_id.as_deref());
                     let mark = TaskMark {
                         status: t.status,

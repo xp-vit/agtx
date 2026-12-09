@@ -82,6 +82,7 @@ src/
 ├── web/              # `agtx serve` — the board over HTTP (feature = "serve")
 │   └── mod.rs, routes.rs, writes.rs, ws.rs, state.rs, auth.rs, assets.rs, qr.rs, tunnel.rs
 ├── update/{mod.rs, version.rs, check.rs, github.rs, release.rs, install.rs}
+├── voice/            # Wizard dictation: hold.rs (pure hold detector), recorder.rs, transcribe.rs
 ├── workspace.rs      # Workspaces: one board over a folder of repos (discovery, RepoSettings)
 ├── join.rs           # Joining a standalone project's board into a workspace (+ joined_redirect)
 └── config/mod.rs     # GlobalConfig, ProjectConfig, MergedConfig, WorkflowPlugin, TrustStore
@@ -316,6 +317,15 @@ agent_hooks = true           # Write agent lifecycle-hook configs into worktrees
 auto_trust = false           # Answer agents' trust / bypass-permission prompts by reading the pane
 update_check = true          # Daily GitHub release check + header notice
 
+[voice]                      # VoiceConfig — global only, never in ProjectConfig
+enabled = false              # Hold Space / C-r in the wizard's title and prompt
+backend = "command"          # "command" (local program) | "http" (OpenAI-compatible)
+recorder = ""                # empty = first of pw-record, parecord, arecord, ffmpeg
+command = "whisper {wav} --model small.en --output_format txt --output_dir {dir} --verbose False"
+url = ""                     # http: /v1/audio/transcriptions endpoint
+model = ""                   # http: `model` form field
+api_key_env = ""             # http: NAME of the env var holding the bearer token
+
 [agents]                     # Per-phase agent overrides (PhaseAgentsConfig)
 research = "claude"
 planning = "claude"
@@ -488,6 +498,8 @@ Flow: **Title → Epic → Repo → Agent → Plugin → Prompt**. Repo appears 
 | `S-Tab` / `C-b` | Step back one step |
 | `C-s` | Save from any step |
 | `\` + Enter (or `C-j`, `Alt+Enter`) | Newline in the prompt |
+| hold `Space` | Dictate into the title / prompt (`voice.enabled`) |
+| `C-r` | Start / stop dictation without holding Space |
 
 `WizardState` (`src/tui/wizard.rs`) is the whole flow as one value (step, both text fields, both list picks, edited task id) — holding every field makes back-navigation work.
 
@@ -497,6 +509,15 @@ Flow: **Title → Epic → Repo → Agent → Plugin → Prompt**. Repo appears 
 - **`Enter` saves; a newline needs an escape**: `\`+Enter (documented), `Ctrl+J` (crossterm parses `0x0A` as `Ctrl+J` in raw mode), `Alt+Enter`. **`Shift+Enter` is deliberately not bound and agtx does not request the Kitty protocol** (a terminal sends bare CR for both unless negotiated; `supports_keyboard_enhancement()` blocks up to 2s). `Ctrl+J` overlaps the pickers' down-arrow and collides with `vim-tmux-navigator`.
 - **A chord is not text** — `TextInput::handle_edit_key` and all three dropdowns guard `Char(c)` on `!ctrl && !alt`. Under the Kitty protocol `Shift+Tab` arrives as `Tab`+`SHIFT`, not `BackTab` (both accepted).
 - `AppState.wizard: Option<WizardState>` **is** the input mode; `wizard_step()` is the one accessor. A refusal is never silent — `title_problem()` is the single source for `Enter` on the title step and `C-s` (empty / too long / duplicate); a failure walks back to the title step and renders the reason in the wizard body. The renderer is a real `Layout` (`draw_wizard`). The prompt step's `#`/`@`, `/`, `!` dropdowns are each their own handler (`handle_file_search_key`/`handle_skill_search_key`/`handle_task_ref_search_key`), each takes its state out, all commit/cancel through `splice_search_region`.
+
+### Voice Dictation
+`src/voice/` + thin glue in `app.rs` (`handle_voice_key`, `start_voice`/`finish_voice`/`cancel_voice`, `poll_voice_release`, `pump_voice_result`, `insert_dictation`). Off by default (`voice.enabled`).
+
+- **A hold is detected from autorepeat** — agtx gets no key-release events (no Kitty protocol, tmux strips them). Every Space is typed at once; `HOLD_PRESSES` (3) within `HOLD_MAX_GAP` (120 ms) is a hold, which takes back the spaces its run typed (`STREAK_MAX_GAP` spans the OS initial repeat delay). Release = no Space for `RELEASE_GAP` (300 ms), polled on the housekeeping tick. `C-r` toggles without the heuristic.
+- **While recording every key but `Esc`/`C-r` is swallowed** — the transcript lands at the caret. `Esc` cancels the dictation, not the wizard; `cancel_wizard` cancels too. A cancelled or failed hold leaves the detector recording so the still-held key's repeats type nothing.
+- **Recorder is a child process** (no audio crate), stopped with SIGINT so it finalises the WAV header, then SIGKILL after `STOP_GRACE`. Scratch dir is `0700`; `Recording`/`Clip` delete it on drop. Stop + transcribe run on a thread; the result comes back over `mpsc` and is dropped if the wizard left that step.
+- **Backends**: `command` (template, `{wav}`/`{dir}` single-quoted, transcript from `<wav>.txt` else stdout) and `http` (`curl` multipart, token on stdin via `-H @-`, never argv). No Claude backend: Claude Code's dictation is private to its TUI and the API has no STT endpoint. Transcripts are normalised to one line (`[BLANK_AUDIO]` etc. dropped) and never logged.
+- **Global config only** — the commands are the user's; `ProjectConfig` has no `voice`, so no trust-boundary change. `VoiceEngine` is injectable (`AppState::voice_engine`) for tests.
 
 ### Task Edit (Description)
 | Key | Action |

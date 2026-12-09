@@ -556,6 +556,40 @@ auto_trust = false           # Answer agents' trust prompts on your behalf
 update_check = true          # Check GitHub daily for a new release (see Updating)
 ```
 
+### Voice Dictation
+
+Dictate a task's title or prompt in the new-task wizard. Hold **Space** to
+record and release it to transcribe. **`Ctrl+R`** starts and stops a recording
+without holding a key, and **`Esc`** cancels one. Turn it on in the config
+editor (`,` → Voice) or here:
+
+```toml
+[voice]
+enabled = true
+backend = "command"   # "command" runs a local program; "http" posts to an endpoint
+recorder = ""         # empty auto-detects pw-record, parecord, arecord, ffmpeg
+# {wav} is the recording, {dir} its directory. The transcript is {dir}/<name>.txt
+# when the program writes one, else its stdout.
+command = "whisper {wav} --model small.en --output_format txt --output_dir {dir} --verbose False"
+
+# backend = "http": any OpenAI-compatible /v1/audio/transcriptions endpoint —
+# OpenAI, Groq, or a local whisper.cpp `whisper-server`.
+url = ""              # e.g. "http://127.0.0.1:8080/v1/audio/transcriptions"
+model = ""            # e.g. "whisper-1"
+api_key_env = ""      # the NAME of the env var holding the token, e.g. "OPENAI_API_KEY"
+```
+
+The `command` backend loads its model for every recording. With the
+openai-whisper CLI that takes a few seconds. A long-running `whisper-server` on
+the `http` backend keeps the model loaded. Voice settings live only in the
+global config: a project's `.agtx/config.toml` cannot set a command for agtx to
+run.
+
+A terminal sends no key-release events, so agtx detects a held Space from its
+autorepeat. Three Space presses arriving quickly start a recording, and the
+spaces they typed are deleted. The recording stops 300 ms after the repeats
+stop. If key repeat is off on your system, use `Ctrl+R`.
+
 ### Worktree Base Branch
 
 agtx creates a new git worktree for each task. By default it auto-detects the base branch in this

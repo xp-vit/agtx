@@ -330,3 +330,13 @@ fn alt_b_and_alt_f_remain_the_exception() {
     assert!(input.handle_edit_key(alt(KeyCode::Char('f'))));
     assert_eq!(input.as_str(), "hello world");
 }
+
+#[test]
+fn insert_str_lands_at_the_caret_and_moves_past_it() {
+    let mut input = typed("héllo");
+    input.home();
+    input.right();
+    input.insert_str("ñ ");
+    assert_eq!(input.as_str(), "hñ éllo");
+    assert_eq!(&input.as_str()[input.cursor..], "éllo");
+}
