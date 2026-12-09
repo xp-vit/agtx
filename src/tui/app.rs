@@ -7706,14 +7706,23 @@ impl App {
         use crate::voice::hold::HoldEvent;
         use crossterm::event::KeyModifiers;
 
-        if !self.state.config.voice.enabled {
-            return false;
-        }
         let step = match self.state.wizard_step() {
             Some(step @ (WizardStep::Title | WizardStep::Prompt)) => step,
             _ => return false,
         };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if !self.state.config.voice.enabled {
+            // Off is otherwise silent: Space is a space and nothing hints at
+            // dictation. `C-r` has no other meaning in a text field, so it
+            // says where the switch is. Space stays untouched.
+            if key.code == KeyCode::Char('r') && ctrl {
+                self.wizard_mut().validation = Some(
+                    "Dictation is off — turn it on in the config editor (, → Voice).".to_string(),
+                );
+                return true;
+            }
+            return false;
+        }
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let recording = matches!(
             self.state.voice,
