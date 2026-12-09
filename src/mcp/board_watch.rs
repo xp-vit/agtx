@@ -37,6 +37,10 @@ pub struct TaskMark {
     pub turn_ts: Option<i64>,
     pub deps_satisfied: bool,
     pub escalation_note: Option<String>,
+    /// The task is an epic. Nothing a caller can do moves an epic — the user
+    /// researches and splits it, and it closes itself — so only its reaching
+    /// Done asks for attention.
+    pub epic: bool,
 }
 
 impl TaskMark {
@@ -50,6 +54,9 @@ impl TaskMark {
     pub fn needs_attention(&self) -> bool {
         if self.escalation_note.is_some() {
             return true;
+        }
+        if self.epic {
+            return self.status == TaskStatus::Done;
         }
         match self.status {
             TaskStatus::Done => true,

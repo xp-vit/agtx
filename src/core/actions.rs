@@ -54,12 +54,32 @@ pub fn accepts_task_input(status: TaskStatus) -> bool {
 /// created from a phone cannot be one the desktop refuses to edit.
 pub const MAX_TASK_TITLE_CHARS: usize = 120;
 
+/// The plugin every epic runs on, whatever the project's plugin is: an epic
+/// only researches and splits, and the bundled `agtx` plugin is the flow whose
+/// research and split skills agtx ships.
+pub const EPIC_PLUGIN: &str = "agtx";
+
+/// Why an epic refuses a phase transition. Shared by every surface so the
+/// phone, the orchestrator and the TUI explain it the same way.
+pub const EPIC_REFUSAL: &str =
+    "epics only research and split; Planning/Running/Review are not available for an epic";
+
 /// The actions `task` currently permits, named as the MCP `move_task` verbs.
 ///
 /// `deps_satisfied` comes from [`crate::db::Database::deps_satisfied`]: a task
 /// whose referenced tasks are not yet in Review or Done cannot leave Backlog.
 pub fn allowed_actions(task: &Task, deps_satisfied: bool, caller: CallerKind) -> Vec<String> {
     let mut actions: Vec<String> = Vec::new();
+
+    // An epic researches and splits; its children carry the work. A person may
+    // start its research from Backlog; nothing else moves it — it closes itself
+    // once every child is Done.
+    if task.is_epic() {
+        if task.status == TaskStatus::Backlog && caller == CallerKind::Human {
+            actions.push("research".to_string());
+        }
+        return actions;
+    }
 
     match task.status {
         TaskStatus::Backlog => {
@@ -151,6 +171,10 @@ pub fn validate_action(
     let allowed = allowed_actions(task, deps_satisfied, caller);
     if allowed.iter().any(|a| a == action) {
         return Ok(());
+    }
+
+    if task.is_epic() {
+        return Err(ActionRefusal::NotPermitted(format!("{action}: {EPIC_REFUSAL}")));
     }
 
     // Separate "not yet" from "not ever": a dependency clears on its own, and

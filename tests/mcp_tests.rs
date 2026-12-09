@@ -547,7 +547,11 @@ fn test_send_to_task_requires_active_phase() {
     }
     // Review is included so a reviewer can be handed a small fix in place,
     // rather than the task being resumed to Running just to deliver a message.
-    for status in [TaskStatus::Planning, TaskStatus::Running, TaskStatus::Review] {
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Running,
+        TaskStatus::Review,
+    ] {
         assert!(accepts_task_input(status), "{status:?} must accept input");
     }
 }
@@ -584,7 +588,13 @@ fn local_merge_is_only_valid_from_review() {
     use agtx::core::actions::{validate_action, CallerKind};
 
     let task = review_task();
-    assert!(validate_action(&task, true, CallerKind::Orchestrator, "move_to_done_and_merge").is_ok());
+    assert!(validate_action(
+        &task,
+        true,
+        CallerKind::Orchestrator,
+        "move_to_done_and_merge"
+    )
+    .is_ok());
 
     for status in [
         TaskStatus::Backlog,
@@ -621,7 +631,9 @@ fn a_dead_instance_claim_is_reclaimed_and_becomes_pending_again() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_to_planning");
     db.create_transition_request(&req).unwrap();
-    assert!(db.claim_transition_request(&req.id, "dead-instance").unwrap());
+    assert!(db
+        .claim_transition_request(&req.id, "dead-instance")
+        .unwrap());
     assert!(
         db.get_pending_transition_requests().unwrap().is_empty(),
         "a claimed row is invisible to the drain — that is what strands it"
@@ -664,13 +676,17 @@ fn a_recent_claim_is_left_alone() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_to_planning");
     db.create_transition_request(&req).unwrap();
-    db.claim_transition_request(&req.id, "other-instance").unwrap();
+    db.claim_transition_request(&req.id, "other-instance")
+        .unwrap();
 
     let n = db
         .reclaim_stale_transition_requests("me", chrono::Duration::minutes(5))
         .unwrap();
 
-    assert_eq!(n, 0, "claimed seconds ago — the other instance may be alive");
+    assert_eq!(
+        n, 0,
+        "claimed seconds ago — the other instance may be alive"
+    );
 }
 
 /// A processed row is finished, whoever claimed it.
@@ -680,7 +696,8 @@ fn a_processed_request_is_not_reclaimed() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_to_planning");
     db.create_transition_request(&req).unwrap();
-    db.claim_transition_request(&req.id, "dead-instance").unwrap();
+    db.claim_transition_request(&req.id, "dead-instance")
+        .unwrap();
     db.mark_transition_processed(&req.id, None).unwrap();
 
     let n = db
@@ -702,6 +719,7 @@ fn mark(status: TaskStatus, phase: Option<&str>) -> TaskMark {
         turn_ts: None,
         deps_satisfied: true,
         escalation_note: None,
+        epic: false,
     }
 }
 
@@ -882,4 +900,50 @@ fn what_a_listing_showed_does_not_wake_the_next_wait() {
     let mut view = seen(&b);
 
     assert!(!view.poll(&b, true), "list_tasks already showed a as ready");
+}
+
+// === Epics ===
+
+fn an_epic(status: TaskStatus) -> Task {
+    let mut t = Task::new("Payments", "claude", "p1");
+    t.kind = agtx::db::TaskKind::Epic;
+    t.status = status;
+    t
+}
+
+/// An epic researches and splits; nothing moves it forward. A person may start
+/// its research from Backlog, and the orchestrator is offered nothing at all.
+#[test]
+fn an_epic_offers_only_research_and_only_to_a_person() {
+    use agtx::core::actions::{allowed_actions, validate_action, CallerKind};
+
+    let backlog = an_epic(TaskStatus::Backlog);
+    assert_eq!(allowed_actions(&backlog, true, CallerKind::Human), vec!["research"]);
+    assert!(allowed_actions(&backlog, true, CallerKind::Orchestrator).is_empty());
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Running,
+        TaskStatus::Review,
+        TaskStatus::Done,
+    ] {
+        let t = an_epic(status);
+        assert!(allowed_actions(&t, true, CallerKind::Human).is_empty());
+        assert!(allowed_actions(&t, true, CallerKind::Orchestrator).is_empty());
+    }
+
+    let refused = validate_action(&backlog, true, CallerKind::Human, "move_to_planning")
+        .unwrap_err();
+    assert!(refused.message().contains("epic"), "{}", refused.message());
+}
+
+/// A Backlog epic must not look like a startable task to a supervising wait.
+#[test]
+fn an_epic_wakes_a_wait_only_when_it_closes() {
+    let mut m = mark(TaskStatus::Backlog, None);
+    m.epic = true;
+    assert!(!m.needs_attention());
+    m.phase_status = Some("ready".to_string());
+    assert!(!m.needs_attention());
+    m.status = TaskStatus::Done;
+    assert!(m.needs_attention());
 }

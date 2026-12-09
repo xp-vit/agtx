@@ -334,7 +334,10 @@ impl ServerState {
                 let global = Database::open_global()
                     .map_err(|e| ApiError::Internal(format!("global database: {e}")))?;
                 match global.get_project_by_id(project_id) {
-                    Ok(Some(p)) => Ok(PathBuf::from(p.path)),
+                    // A joined project's id still resolves — to its workspace.
+                    Ok(Some(p)) => Ok(crate::join::joined_redirect(&global, std::path::Path::new(&p.path))
+                        .map(|(workspace, _)| workspace)
+                        .unwrap_or_else(|| PathBuf::from(p.path))),
                     Ok(None) => Err(ApiError::NotFound(format!("project {project_id}"))),
                     Err(e) => Err(ApiError::Internal(format!("project lookup: {e}"))),
                 }

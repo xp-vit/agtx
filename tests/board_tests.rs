@@ -223,3 +223,172 @@ fn test_selected_task_mut() {
 
     assert_eq!(board.tasks[0].title, "Modified Task");
 }
+
+// === Epic lanes ===
+
+fn epic(title: &str) -> Task {
+    let mut t = Task::new(title, "claude", "p");
+    t.kind = agtx::db::TaskKind::Epic;
+    t
+}
+
+fn child(title: &str, epic: &Task, status: TaskStatus) -> Task {
+    let mut t = create_test_task(title, status);
+    t.parent_id = Some(epic.id.clone());
+    t
+}
+
+fn board_with(tasks: Vec<Task>) -> BoardState {
+    let mut board = BoardState::new();
+    board.set_tasks(tasks);
+    board
+}
+
+#[test]
+fn a_board_with_no_epics_is_one_default_lane() {
+    let board = board_with(vec![
+        create_test_task("a", TaskStatus::Backlog),
+        create_test_task("b", TaskStatus::Backlog),
+    ]);
+    assert!(!board.has_epic_lanes());
+    assert_eq!(board.lanes().len(), 1);
+    assert_eq!(board.tasks_in_column(0).len(), 2);
+}
+
+#[test]
+fn an_epic_with_children_heads_a_lane_and_is_not_a_card() {
+    let e = epic("E");
+    let c = child("c", &e, TaskStatus::Backlog);
+    let loose = create_test_task("loose", TaskStatus::Backlog);
+    let board = board_with(vec![e.clone(), c.clone(), loose.clone()]);
+
+    let lanes: Vec<Option<String>> = board.lanes().into_iter().map(|l| l.epic_id).collect();
+    assert_eq!(lanes, vec![Some(e.id.clone()), None], "default lane last");
+    assert_eq!(board.slot_of(&e), agtx::tui::board::LaneSlot::Header);
+    let epic_cell: Vec<&str> = board
+        .tasks_in_cell(Some(&e.id), 0)
+        .iter()
+        .map(|t| t.title.as_str())
+        .collect();
+    assert_eq!(epic_cell, vec!["c"]);
+    let default_cell: Vec<&str> = board
+        .tasks_in_cell(None, 0)
+        .iter()
+        .map(|t| t.title.as_str())
+        .collect();
+    assert_eq!(default_cell, vec!["loose"]);
+}
+
+#[test]
+fn an_unsplit_epic_stays_a_card_in_the_default_lane() {
+    let e = epic("E");
+    let board = board_with(vec![e.clone()]);
+    assert!(!board.has_epic_lanes());
+    assert_eq!(board.tasks_in_column(0).len(), 1);
+    assert_eq!(board.selected_task().map(|t| t.id.clone()), Some(e.id));
+}
+
+#[test]
+fn a_closed_epic_hides_its_children() {
+    let mut e = epic("E");
+    e.status = TaskStatus::Done;
+    let c = child("c", &e, TaskStatus::Done);
+    let board = board_with(vec![e.clone(), c.clone()]);
+    assert!(!board.has_epic_lanes());
+    assert_eq!(board.slot_of(&c), agtx::tui::board::LaneSlot::Hidden);
+    let done: Vec<&str> = board
+        .visible_in_column(4)
+        .iter()
+        .map(|t| t.title.as_str())
+        .collect();
+    assert_eq!(done, vec!["E"], "the closed epic is a card; its children are not");
+}
+
+#[test]
+fn navigation_walks_through_lane_headers() {
+    let e = epic("E");
+    let c1 = child("c1", &e, TaskStatus::Backlog);
+    let c2 = child("c2", &e, TaskStatus::Backlog);
+    let loose = create_test_task("loose", TaskStatus::Backlog);
+    let mut board = board_with(vec![e.clone(), c1, c2, loose]);
+    board.select_task_by_id(&e.id);
+    assert!(board.header_focused);
+    assert_eq!(board.selected_task().unwrap().title, "E");
+
+    board.move_down();
+    assert_eq!(board.selected_task().unwrap().title, "c1");
+    board.move_down();
+    assert_eq!(board.selected_task().unwrap().title, "c2");
+    board.move_down();
+    assert_eq!(board.selected_lane, None);
+    assert_eq!(board.selected_task().unwrap().title, "loose");
+    board.move_down();
+    assert_eq!(board.selected_task().unwrap().title, "loose", "bottom stays put");
+
+    board.move_up();
+    assert_eq!(board.selected_task().unwrap().title, "c2");
+    board.move_up();
+    board.move_up();
+    assert!(board.header_focused);
+    board.move_up();
+    assert!(board.header_focused, "top stays put");
+}
+
+#[test]
+fn a_collapsed_lane_is_only_its_header() {
+    let e = epic("E");
+    let c = child("c", &e, TaskStatus::Backlog);
+    let loose = create_test_task("loose", TaskStatus::Backlog);
+    let mut board = board_with(vec![e.clone(), c, loose]);
+    board.select_task_by_id(&e.id);
+    board.toggle_collapse();
+    assert!(board.collapsed.contains(&e.id));
+
+    board.move_down();
+    assert_eq!(board.selected_task().unwrap().title, "loose", "skips the hidden cards");
+    board.move_up();
+    assert!(board.header_focused);
+
+    board.toggle_collapse();
+    assert!(!board.collapsed.contains(&e.id));
+}
+
+#[test]
+fn horizontal_moves_keep_the_lane() {
+    let e = epic("E");
+    let a = child("a", &e, TaskStatus::Backlog);
+    let b = child("b", &e, TaskStatus::Running);
+    let loose = create_test_task("loose", TaskStatus::Running);
+    let mut board = board_with(vec![e.clone(), a.clone(), b, loose]);
+    board.select_task_by_id(&a.id);
+    board.move_right();
+    board.move_right();
+    assert_eq!(board.selected_lane.as_deref(), Some(e.id.as_str()));
+    assert_eq!(board.selected_task().unwrap().title, "b");
+}
+
+#[test]
+fn the_lane_survives_a_reload_and_falls_back_when_it_closes() {
+    let e = epic("E");
+    let a = child("a", &e, TaskStatus::Backlog);
+    let mut board = board_with(vec![e.clone(), a.clone()]);
+    board.select_task_by_id(&a.id);
+
+    board.set_tasks(vec![e.clone(), a.clone()]);
+    assert_eq!(board.selected_lane.as_deref(), Some(e.id.as_str()));
+
+    let mut closed = e.clone();
+    closed.status = TaskStatus::Done;
+    board.set_tasks(vec![closed]);
+    assert_eq!(board.selected_lane, None);
+    assert!(!board.header_focused);
+}
+
+#[test]
+fn focus_active_task_finds_a_card_inside_an_epic_lane() {
+    let e = epic("E");
+    let running = child("r", &e, TaskStatus::Running);
+    let mut board = board_with(vec![e.clone(), running.clone()]);
+    board.focus_active_task();
+    assert_eq!(board.selected_task().unwrap().id, running.id);
+}

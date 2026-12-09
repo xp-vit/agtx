@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 use super::models::{
-    MobileDevice, Notification, NotificationKind, PhaseStatus, Project, Task, TaskRuntime,
-    TaskStatus, TransitionRequest,
+    MobileDevice, Notification, NotificationKind, PhaseStatus, Project, Task, TaskKind,
+    TaskRuntime, TaskStatus, TransitionRequest,
 };
 
 /// Database wrapper for SQLite operations
@@ -51,9 +51,7 @@ impl Database {
         // Migration: if the new-hash DB doesn't exist, check for an old-hash DB and rename it
         if !db_path.exists() {
             let old_hash = Self::hash_path_legacy(&path_str);
-            let old_db_path = config_dir
-                .join("projects")
-                .join(format!("{}.db", old_hash));
+            let old_db_path = config_dir.join("projects").join(format!("{}.db", old_hash));
             if old_db_path.exists() {
                 let _ = std::fs::rename(&old_db_path, &db_path);
             }
@@ -212,6 +210,20 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE tasks ADD COLUMN base_agent TEXT", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'",
+            [],
+        );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN parent_id TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN repo_path TEXT", []);
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)",
+            [],
+        );
         // A task that has never had a session has never been switched, so its
         // `agent` is still the pick it was created with. Any other row's `agent`
         // may be a per-phase override's, and is left to the configured default.
@@ -356,74 +368,69 @@ impl Database {
             .conn
             .execute("ALTER TABLE mobile_devices ADD COLUMN session_id TEXT", []);
 
+        // Migration: a standalone project joined into a workspace records the
+        // workspace's path. Its own board is never opened again — every entry
+        // point redirects (`crate::join::joined_redirect`). NULL = not joined.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE projects ADD COLUMN joined_into TEXT", []);
+
         Ok(())
     }
 
     // === Task Operations ===
 
     pub fn create_task(&self, task: &Task) -> Result<()> {
-        self.conn.execute(
-            r#"
-            INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-            "#,
-            params![
-                task.id,
-                task.title,
-                task.description,
-                task.status.as_str(),
-                task.agent,
-                task.project_id,
-                task.session_name,
-                task.worktree_path,
-                task.branch_name,
-                task.pr_number,
-                task.pr_url,
-                task.plugin,
-                task.cycle,
-                task.referenced_tasks,
-                task.escalation_note,
-                task.base_branch,
-                task.created_at.to_rfc3339(),
-                task.updated_at.to_rfc3339(),
-                task.phase_entered_at.map(|t| t.to_rfc3339()),
-                task.base_agent,
-            ],
-        )?;
+        insert_task(&self.conn, task)?;
         Ok(())
     }
 
     pub fn create_tasks_batch(&mut self, tasks: &[Task]) -> Result<()> {
         let tx = self.conn.transaction()?;
         for task in tasks {
-            tx.execute(
-                r#"
-                INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-                "#,
-                params![
-                    task.id,
-                    task.title,
-                    task.description,
-                    task.status.as_str(),
-                    task.agent,
-                    task.project_id,
-                    task.session_name,
-                    task.worktree_path,
-                    task.branch_name,
-                    task.pr_number,
-                    task.pr_url,
-                    task.plugin,
-                    task.cycle,
-                    task.referenced_tasks,
-                    task.escalation_note,
-                    task.base_branch,
-                    task.created_at.to_rfc3339(),
-                    task.updated_at.to_rfc3339(),
-                    task.phase_entered_at.map(|t| t.to_rfc3339()),
-                    task.base_agent,
-                ],
-            )?;
+            insert_task(&tx, task)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert tasks carried over from another board, every field as it is —
+    /// ids, timestamps, sessions, worktrees, epic links and dependencies.
+    ///
+    /// All or nothing: one transaction, and any id already on this board aborts
+    /// it before a row is written, naming the ids. A join must never leave half
+    /// a board behind, nor merge two tasks that happen to share an id.
+    pub fn import_tasks(&mut self, tasks: &[Task]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let mut taken = Vec::new();
+        for task in tasks {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM tasks WHERE id = ?1",
+                    params![task.id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                taken.push(task.id.clone());
+            }
+        }
+        if !taken.is_empty() {
+            anyhow::bail!("tasks already on this board: {}", taken.join(", "));
+        }
+        for task in tasks {
+            insert_task(&tx, task)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete tasks by id in one transaction — the undo of `import_tasks`.
+    pub fn delete_tasks(&mut self, ids: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
         Ok(())
@@ -457,7 +464,10 @@ impl Database {
                 base_branch = ?15,
                 updated_at = ?16,
                 phase_entered_at = CASE WHEN status != ?4 THEN ?17 ELSE phase_entered_at END,
-                base_agent = ?18
+                base_agent = ?18,
+                kind = ?19,
+                parent_id = ?20,
+                repo_path = ?21
             WHERE id = ?1
             "#,
             params![
@@ -479,6 +489,9 @@ impl Database {
                 task.updated_at.to_rfc3339(),
                 chrono::Utc::now().to_rfc3339(),
                 task.base_agent,
+                task.kind.as_str(),
+                task.parent_id,
+                task.repo_path,
             ],
         )?;
         Ok(())
@@ -516,6 +529,14 @@ impl Database {
                 .flatten()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&chrono::Utc)),
+            kind: row
+                .get::<_, Option<String>>("kind")
+                .ok()
+                .flatten()
+                .map(|k| TaskKind::from_str(&k))
+                .unwrap_or_default(),
+            parent_id: row.get("parent_id").ok().flatten(),
+            repo_path: row.get("repo_path").ok().flatten(),
             created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("created_at")?)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
                 .unwrap_or_else(|_| chrono::Utc::now()),
@@ -537,9 +558,13 @@ impl Database {
     /// `agtx hook --worktree` identity form (opencode), which knows the worktree
     /// but not the task.
     pub fn get_task_by_worktree(&self, worktree_path: &str) -> Result<Option<Task>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM tasks WHERE worktree_path = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM tasks WHERE worktree_path = ?1")?;
 
-        let task = stmt.query_row(params![worktree_path], Self::task_from_row).ok();
+        let task = stmt
+            .query_row(params![worktree_path], Self::task_from_row)
+            .ok();
 
         Ok(task)
     }
@@ -570,7 +595,32 @@ impl Database {
         Ok(tasks)
     }
 
+    /// An epic's children, oldest first.
+    pub fn get_children(&self, epic_id: &str) -> Result<Vec<Task>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM tasks WHERE parent_id = ?1 ORDER BY created_at")?;
+
+        let tasks = stmt
+            .query_map(params![epic_id], Self::task_from_row)?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(tasks)
+    }
+
+    /// Detaches every child from `epic_id`, so deleting the epic keeps them as
+    /// plain tasks rather than leaving them pointing at a missing parent.
+    pub fn detach_children(&self, epic_id: &str) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET parent_id = NULL WHERE parent_id = ?1",
+            params![epic_id],
+        )?;
+        Ok(n)
+    }
+
     /// Check whether all referenced_tasks (dependencies) are in Review or Done.
+    /// Reads `referenced_tasks` only: a task's parent epic is not a dependency.
     /// Returns true if the task has no dependencies or all deps are satisfied.
     pub fn deps_satisfied(&self, task: &Task) -> bool {
         let refs_str = match &task.referenced_tasks {
@@ -610,26 +660,26 @@ impl Database {
     }
 
     pub fn get_project_by_id(&self, id: &str) -> Result<Option<Project>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM projects WHERE id = ?1")?;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM projects WHERE id = ?1",
+                params![id],
+                Self::project_from_row,
+            )
+            .optional()?)
+    }
 
-        let project = stmt
-            .query_row(params![id], |row| {
-                Ok(Project {
-                    id: row.get("id")?,
-                    name: row.get("name")?,
-                    path: row.get("path")?,
-                    github_url: row.get("github_url")?,
-                    default_agent: row.get("default_agent")?,
-                    last_opened: chrono::DateTime::parse_from_rfc3339(
-                        &row.get::<_, String>("last_opened")?,
-                    )
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
-                })
-            })
-            .ok();
-
-        Ok(project)
+    /// The indexed project at `path` (canonical, as `upsert_project` stores it).
+    pub fn get_project_by_path(&self, path: &str) -> Result<Option<Project>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM projects WHERE path = ?1",
+                params![path],
+                Self::project_from_row,
+            )
+            .optional()?)
     }
 
     pub fn get_all_projects(&self) -> Result<Vec<Project>> {
@@ -638,24 +688,40 @@ impl Database {
             .prepare("SELECT * FROM projects ORDER BY last_opened DESC")?;
 
         let projects = stmt
-            .query_map([], |row| {
-                Ok(Project {
-                    id: row.get("id")?,
-                    name: row.get("name")?,
-                    path: row.get("path")?,
-                    github_url: row.get("github_url")?,
-                    default_agent: row.get("default_agent")?,
-                    last_opened: chrono::DateTime::parse_from_rfc3339(
-                        &row.get::<_, String>("last_opened")?,
-                    )
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
-                })
-            })?
+            .query_map([], Self::project_from_row)?
             .filter_map(|r| r.ok())
             .collect();
 
         Ok(projects)
+    }
+
+    /// Record that the project at `path` was joined into the workspace at
+    /// `workspace_path`. Errors when no project is indexed at `path`.
+    pub fn mark_project_joined(&self, path: &str, workspace_path: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE projects SET joined_into = ?2 WHERE path = ?1",
+            params![path, workspace_path],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("no project indexed at {}", path);
+        }
+        Ok(())
+    }
+
+    fn project_from_row(row: &rusqlite::Row) -> rusqlite::Result<Project> {
+        Ok(Project {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            path: row.get("path")?,
+            github_url: row.get("github_url")?,
+            default_agent: row.get("default_agent")?,
+            last_opened: chrono::DateTime::parse_from_rfc3339(
+                &row.get::<_, String>("last_opened")?,
+            )
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now()),
+            joined_into: row.get("joined_into")?,
+        })
     }
 
     // === Transition Request Operations (MCP command queue) ===
@@ -1161,4 +1227,40 @@ impl Database {
                 .unwrap_or_else(chrono::Utc::now),
         })
     }
+}
+
+/// The one INSERT for a task row, every column. Shared by single, batch and
+/// imported inserts so the column list lives in one place.
+fn insert_task(conn: &Connection, task: &Task) -> rusqlite::Result<usize> {
+    conn.execute(
+        r#"
+        INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+        "#,
+        params![
+            task.id,
+            task.title,
+            task.description,
+            task.status.as_str(),
+            task.agent,
+            task.project_id,
+            task.session_name,
+            task.worktree_path,
+            task.branch_name,
+            task.pr_number,
+            task.pr_url,
+            task.plugin,
+            task.cycle,
+            task.referenced_tasks,
+            task.escalation_note,
+            task.base_branch,
+            task.created_at.to_rfc3339(),
+            task.updated_at.to_rfc3339(),
+            task.phase_entered_at.map(|t| t.to_rfc3339()),
+            task.base_agent,
+            task.kind.as_str(),
+            task.parent_id,
+            task.repo_path,
+        ],
+    )
 }

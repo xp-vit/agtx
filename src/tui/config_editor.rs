@@ -7,7 +7,7 @@
 //! which is four places to forget when a setting is added. The enum also makes
 //! the compiler check that both directions cover every field.
 
-use crate::config::{GlobalConfig, ProjectConfig};
+use crate::config::{GlobalConfig, ProjectConfig, VOICE_BACKEND_COMMAND, VOICE_BACKEND_HTTP};
 
 use super::text_input::TextInput;
 
@@ -41,6 +41,14 @@ pub enum FieldId {
     ColorColumnHeader,
     ColorPopupBorder,
     ColorPopupHeader,
+    // Voice (global)
+    VoiceEnabled,
+    VoiceBackend,
+    VoiceRecorder,
+    VoiceCommand,
+    VoiceUrl,
+    VoiceModel,
+    VoiceApiKeyEnv,
     // Project overrides
     ProjectDefaultAgent,
     ProjectWorkflowPlugin,
@@ -298,6 +306,56 @@ impl ConfigEditor {
                     ),
                     color_field(FieldId::ColorPopupBorder, "Popup border", "Popup borders."),
                     color_field(FieldId::ColorPopupHeader, "Popup header", "Popup headers."),
+                ],
+            },
+            Section {
+                title: "Voice",
+                fields: vec![
+                    Field {
+                        id: FieldId::VoiceEnabled,
+                        label: "Dictation",
+                        help: "Hold Space (or C-r) in a task's title or prompt to dictate.",
+                        kind: FieldKind::Toggle,
+                    },
+                    Field {
+                        id: FieldId::VoiceBackend,
+                        label: "Backend",
+                        help: "command runs a local program; http posts to an endpoint.",
+                        kind: FieldKind::Choice(vec![
+                            Choice::new(VOICE_BACKEND_COMMAND, "command (local, e.g. whisper)"),
+                            Choice::new(VOICE_BACKEND_HTTP, "http (OpenAI-compatible)"),
+                        ]),
+                    },
+                    Field {
+                        id: FieldId::VoiceRecorder,
+                        label: "Recorder",
+                        help: "Empty auto-detects pw-record, parecord, arecord, ffmpeg.",
+                        kind: FieldKind::Text,
+                    },
+                    Field {
+                        id: FieldId::VoiceCommand,
+                        label: "Command",
+                        help: "command backend. {wav} is the recording, {dir} its directory.",
+                        kind: FieldKind::Text,
+                    },
+                    Field {
+                        id: FieldId::VoiceUrl,
+                        label: "URL",
+                        help: "http backend, e.g. http://127.0.0.1:8080/v1/audio/transcriptions",
+                        kind: FieldKind::Text,
+                    },
+                    Field {
+                        id: FieldId::VoiceModel,
+                        label: "Model",
+                        help: "http backend: the model form field, e.g. whisper-1.",
+                        kind: FieldKind::Text,
+                    },
+                    Field {
+                        id: FieldId::VoiceApiKeyEnv,
+                        label: "API key env var",
+                        help: "http backend: the NAME of the variable holding the token.",
+                        kind: FieldKind::Text,
+                    },
                 ],
             },
         ];
@@ -642,6 +700,14 @@ fn read(id: FieldId, global: &GlobalConfig, project: Option<&ProjectConfig>) -> 
         ColorPopupBorder => text(&global.theme.color_popup_border),
         ColorPopupHeader => text(&global.theme.color_popup_header),
 
+        VoiceEnabled => FieldValue::Bool(global.voice.enabled),
+        VoiceBackend => text(&global.voice.backend),
+        VoiceRecorder => text(&global.voice.recorder),
+        VoiceCommand => text(&global.voice.command),
+        VoiceUrl => text(&global.voice.url),
+        VoiceModel => text(&global.voice.model),
+        VoiceApiKeyEnv => text(&global.voice.api_key_env),
+
         ProjectDefaultAgent => opt(p.and_then(|c| c.default_agent.as_ref())),
         ProjectWorkflowPlugin => opt(p.and_then(|c| c.workflow_plugin.as_ref())),
         ProjectBaseBranch => opt(p.and_then(|c| c.base_branch.as_ref())),
@@ -697,6 +763,14 @@ fn write(
         ColorColumnHeader => global.theme.color_column_header = string,
         ColorPopupBorder => global.theme.color_popup_border = string,
         ColorPopupHeader => global.theme.color_popup_header = string,
+
+        VoiceEnabled => global.voice.enabled = flag,
+        VoiceBackend => global.voice.backend = string,
+        VoiceRecorder => global.voice.recorder = string,
+        VoiceCommand => global.voice.command = string,
+        VoiceUrl => global.voice.url = string,
+        VoiceModel => global.voice.model = string,
+        VoiceApiKeyEnv => global.voice.api_key_env = string,
 
         ProjectDefaultAgent
         | ProjectWorkflowPlugin

@@ -1,7 +1,7 @@
 use agtx::{
     agent,
     config::{self, GlobalConfig},
-    git, tui, AppMode, FeatureFlags,
+    tui, AppMode, FeatureFlags,
 };
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -69,10 +69,23 @@ async fn main() -> Result<()> {
             let project_path = match project_path {
                 Some(p) => {
                     let p = p.canonicalize()?;
-                    if !git::is_git_repo(&p) {
-                        anyhow::bail!("mcp-serve requires a git project directory");
+                    if !agtx::workspace::is_board_root(&p) {
+                        anyhow::bail!("mcp-serve requires a git project or workspace directory");
                     }
-                    Some(p)
+                    // A repository joined into a workspace has no board of its
+                    // own any more: serve the workspace's, so an agent whose MCP
+                    // config still names the repository reads the live board.
+                    match agtx::join::joined_redirect_from_index(&p) {
+                        Some((workspace, _)) => {
+                            tracing::info!(
+                                repo = %p.display(),
+                                workspace = %workspace.display(),
+                                "mcp-serve: repository joined into a workspace — serving the workspace"
+                            );
+                            Some(workspace)
+                        }
+                        None => Some(p),
+                    }
                 }
                 None => None, // global mode
             };
@@ -86,13 +99,16 @@ async fn main() -> Result<()> {
             println!("Trusted project config at {}", project_path.display());
             return Ok(());
         }
+        Some("join") => return run_join(&positional_args[1..]),
         Some("-g") => AppMode::Dashboard,
         Some(".") => AppMode::Project(std::env::current_dir()?),
         Some(path) => AppMode::Project(PathBuf::from(path)),
         None => {
-            // Default: if in git repo, use project mode; otherwise dashboard
+            // Default: in a workspace or a git repo, project mode; otherwise
+            // dashboard. The workspace check goes first — a workspace inside a
+            // repository must open as the workspace, not the repository.
             let current_dir = std::env::current_dir()?;
-            if git::is_git_repo(&current_dir) {
+            if agtx::workspace::is_board_root(&current_dir) {
                 AppMode::Project(current_dir)
             } else {
                 AppMode::Dashboard
@@ -225,6 +241,61 @@ WHAT WORKS WITHOUT A TUI
   From the TUI, `W` starts this server and shows the QR, so the two are running
   together by construction.
 ";
+
+/// `agtx join <workspace> [repo]`: move a standalone project's board into the
+/// workspace that lists it. The repository defaults to the current directory.
+fn run_join(args: &[&str]) -> Result<()> {
+    let Some(workspace) = args.first() else {
+        anyhow::bail!("usage: agtx join <workspace> [repo]");
+    };
+    let workspace = PathBuf::from(workspace)
+        .canonicalize()
+        .with_context(|| format!("resolving {workspace}"))?;
+    let repo = match args.get(1) {
+        Some(r) => PathBuf::from(r),
+        None => std::env::current_dir()?,
+    };
+    let repo = repo
+        .canonicalize()
+        .with_context(|| format!("resolving {}", repo.display()))?;
+
+    // Checked before any board DB is opened: opening one creates it.
+    if !agtx::workspace::is_workspace(&workspace) {
+        anyhow::bail!(
+            "{} is not a workspace (its .agtx/config.toml must say workspace = true)",
+            workspace.display()
+        );
+    }
+    let global = agtx::db::Database::open_global()?;
+    if global.get_project_by_path(&repo.to_string_lossy())?.is_none() {
+        anyhow::bail!(
+            "{} has no agtx board of its own — nothing to join",
+            repo.display()
+        );
+    }
+    let source = agtx::db::Database::open_project(&repo)?;
+    let mut target = agtx::db::Database::open_project(&workspace)?;
+    let report = agtx::join::join_repo(
+        &workspace,
+        &repo,
+        &global,
+        &source,
+        &mut target,
+        &agtx::tmux::RealTmuxOps,
+    )?;
+    println!(
+        "Joined {} into {} as `{}`: {} task(s) moved.",
+        repo.display(),
+        workspace.display(),
+        report.rel,
+        report.moved
+    );
+    for warning in &report.warnings {
+        println!("warning: {warning}");
+    }
+    println!("Open the board with `agtx {}`.", workspace.display());
+    Ok(())
+}
 
 #[cfg(feature = "serve")]
 async fn run_serve(args: &[String]) -> Result<()> {

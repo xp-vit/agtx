@@ -231,7 +231,14 @@ fn visible_projects(state: &ServerState, global: &Database) -> ApiResult<Vec<cra
             .into_iter()
             .filter(|p| std::path::Path::new(&p.path) == path)
             .collect(),
-        ServeMode::Global => all,
+        // A project joined into a workspace is reached through the workspace.
+        ServeMode::Global => all
+            .into_iter()
+            .filter(|p| {
+                p.joined_into.is_none()
+                    || crate::join::joined_redirect(global, std::path::Path::new(&p.path)).is_none()
+            })
+            .collect(),
     })
 }
 
@@ -241,6 +248,16 @@ fn visible_projects(state: &ServerState, global: &Database) -> ApiResult<Vec<cra
 struct TaskCard {
     id: String,
     title: String,
+    /// `task` or `epic`.
+    kind: String,
+    /// The epic this task belongs to.
+    parent_id: Option<String>,
+    /// The workspace repository the task runs in (relative path).
+    repo: Option<String>,
+    /// An epic's derived state (backlog, researching, tracking, done).
+    epic_state: Option<String>,
+    /// An epic's children: Done of total.
+    progress: Option<crate::db::EpicProgress>,
     status: String,
     agent: String,
     plugin: Option<String>,
@@ -275,7 +292,26 @@ fn card(
     // A verdict computed for a status the task has since left describes the
     // previous phase; see `TaskRuntime::status`. Withheld, it reads as unknown.
     let runtime = runtime.filter(|r| r.status.map_or(true, |s| s == t.status));
+    let (epic_state, progress) = if t.is_epic() {
+        let children = db.get_children(&t.id).unwrap_or_default();
+        let refs: Vec<&Task> = children.iter().collect();
+        (
+            Some(
+                crate::db::epic_state(&t, &refs, t.session_name.is_some())
+                    .as_str()
+                    .to_string(),
+            ),
+            Some(crate::db::EpicProgress::of(&refs)),
+        )
+    } else {
+        (None, None)
+    };
     TaskCard {
+        kind: t.kind.as_str().to_string(),
+        parent_id: t.parent_id.clone(),
+        repo: t.repo_path.clone(),
+        epic_state,
+        progress,
         conflicted: conflict.as_ref().map(|c| c.conflicted),
         conflicting_files: conflict.map(|c| c.files).unwrap_or_default(),
         allowed_actions: allowed_actions(&t, deps_ok, CallerKind::Human),
@@ -362,6 +398,16 @@ fn spawn_conflict_refresh(state: Arc<ServerState>, pid: &str, tasks: &[Task]) {
     });
 }
 
+/// The repository a task's branch lives in: on a workspace board, the task's
+/// own repository rather than the board root (which is not one).
+fn repo_root(project: &std::path::Path, task: &Task) -> std::path::PathBuf {
+    let in_workspace = crate::workspace::is_workspace(project);
+    crate::workspace::task_repo_root(
+        project,
+        task.repo_path.as_deref().filter(|_| in_workspace),
+    )
+}
+
 /// The base branch to compare against, verified to exist.
 ///
 /// The recorded base has to be *checked*, not trusted: `git diff` and
@@ -392,7 +438,7 @@ fn conflict_for(project: &std::path::Path, task: &Task) -> Option<ConflictState>
         return None;
     }
     let branch = task.branch_name.clone()?;
-    let base = resolve_base(project, &worktree, task.base_branch.as_deref())?;
+    let base = resolve_base(&repo_root(project, task), &worktree, task.base_branch.as_deref())?;
 
     match crate::git::check_merge_conflicts(&worktree, &base, &branch) {
         Ok((conflicted, files)) => Some(ConflictState { conflicted, files }),
@@ -520,7 +566,7 @@ async fn task_diff(
         )));
     }
 
-    let base = resolve_base(&project, &worktree, t.base_branch.as_deref()).ok_or_else(|| {
+    let base = resolve_base(&repo_root(&project, &t), &worktree, t.base_branch.as_deref()).ok_or_else(|| {
         ApiError::NotFound(format!(
             "no base branch to diff against: task {tid} records {:?}, and neither it nor a \
                  detected default resolves in {}",

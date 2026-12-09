@@ -54,6 +54,75 @@ pub struct GlobalConfig {
     /// per-invocation equivalent, for CI and containers.
     #[serde(default = "default_update_check")]
     pub update_check: bool,
+
+    /// Dictation into the task wizard's title and prompt. Global only: the
+    /// commands it runs are the user's own, and a project config — which a
+    /// cloned repository supplies — must never be able to name one.
+    #[serde(default)]
+    pub voice: VoiceConfig,
+}
+
+/// How dictation records and transcribes. See `crate::voice`.
+///
+/// Every string here is plain rather than `Option`: empty means "unset", so
+/// each key is always re-emitted on save and none needs to be a managed key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    /// Off by default, so Space in the wizard keeps typing a space with no
+    /// timing attached until the user asks for dictation.
+    #[serde(default)]
+    pub enabled: bool,
+    /// `command` runs `command` below; `http` posts to `url`.
+    #[serde(default = "default_voice_backend")]
+    pub backend: String,
+    /// The recorder: `pw-record`, `parecord`, `arecord`, `ffmpeg`, or a
+    /// command template containing `{wav}`. Empty picks the first installed.
+    #[serde(default)]
+    pub recorder: String,
+    /// The `command` backend's template. `{wav}` is the recording, `{dir}` the
+    /// directory it is in; the transcript is `{dir}/<name>.txt` when the
+    /// program writes one, else its stdout.
+    #[serde(default = "default_voice_command")]
+    pub command: String,
+    /// The `http` backend's OpenAI-compatible transcription endpoint, e.g.
+    /// `http://127.0.0.1:8080/v1/audio/transcriptions`.
+    #[serde(default)]
+    pub url: String,
+    /// Sent as the `model` form field by the `http` backend.
+    #[serde(default)]
+    pub model: String,
+    /// The *name* of the environment variable holding the `http` backend's
+    /// bearer token. The token itself never goes in a config file.
+    #[serde(default)]
+    pub api_key_env: String,
+}
+
+pub const VOICE_BACKEND_COMMAND: &str = "command";
+pub const VOICE_BACKEND_HTTP: &str = "http";
+
+fn default_voice_backend() -> String {
+    VOICE_BACKEND_COMMAND.to_string()
+}
+
+/// The openai-whisper CLI on the GPU. `--verbose False` keeps the timestamped
+/// lines off stdout; the transcript is read from the `.txt` it writes.
+pub fn default_voice_command() -> String {
+    "whisper {wav} --model small.en --output_format txt --output_dir {dir} --verbose False"
+        .to_string()
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: default_voice_backend(),
+            recorder: String::new(),
+            command: default_voice_command(),
+            url: String::new(),
+            model: String::new(),
+            api_key_env: String::new(),
+        }
+    }
 }
 
 fn default_update_check() -> bool {
@@ -75,6 +144,7 @@ impl Default for GlobalConfig {
             agent_hooks: default_agent_hooks(),
             auto_trust: false,
             update_check: default_update_check(),
+            voice: VoiceConfig::default(),
         }
     }
 }
@@ -282,6 +352,15 @@ pub struct ProjectConfig {
     /// Skip git worktree creation — agent works directly in the project root.
     /// Useful when the repo is already an isolated environment (e.g. Docker container).
     pub skip_worktree: Option<bool>,
+
+    /// This directory is a **workspace**: one board over several git
+    /// repositories beneath it, rather than a repository itself. See
+    /// `crate::workspace`.
+    pub workspace: Option<bool>,
+
+    /// A workspace's repositories, as paths relative to it. Unset means every
+    /// direct child directory that is a git repository.
+    pub repos: Option<Vec<String>>,
 }
 
 /// Serialise `value` over the TOML already at `path`, keeping everything agtx
@@ -496,6 +575,8 @@ const PROJECT_MANAGED: ManagedKeys = ManagedKeys {
         "workflow_plugin",
         "branch_prefix",
         "skip_worktree",
+        "workspace",
+        "repos",
     ],
     nested: &[("agents", &["research", "planning", "running", "review"])],
 };
@@ -637,6 +718,8 @@ pub struct MergedConfig {
     /// Global-only: a project does not get to decide whether the user is told
     /// about agtx releases.
     pub update_check: bool,
+    /// Global-only, for the reason given on `GlobalConfig::voice`.
+    pub voice: VoiceConfig,
 }
 
 impl MergedConfig {
@@ -675,6 +758,7 @@ impl MergedConfig {
             agent_hooks: global.agent_hooks,
             auto_trust: global.auto_trust,
             update_check: global.update_check,
+            voice: global.voice.clone(),
             branch_prefix: project
                 .branch_prefix
                 .clone()
@@ -1057,6 +1141,8 @@ mod managed_keys_tests {
             workflow_plugin: Some("gsd".into()),
             branch_prefix: Some("task".into()),
             skip_worktree: Some(false),
+            workspace: Some(true),
+            repos: Some(vec!["svc-a".into()]),
         };
         let mut doc = toml_edit::ser::to_document(&config).unwrap();
         // The writer expands inline tables before merging, so the guard has to

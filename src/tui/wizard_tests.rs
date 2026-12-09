@@ -437,3 +437,104 @@ fn a_single_option_is_not_a_choice() {
     list.options.push(PickOption::new("b", "b", "", false));
     assert!(list.is_a_choice());
 }
+
+fn epic_options(wizard: &mut WizardState) {
+    wizard.epic.options = vec![
+        PickOption::new("", "No epic", "", true),
+        PickOption::new(THIS_IS_AN_EPIC, "This task is an epic", "", false),
+        PickOption::new("e1", "◆ E1", "", false),
+    ];
+    wizard.set_optional_step(WizardStep::Epic, true);
+}
+
+#[test]
+fn the_epic_step_follows_the_title() {
+    let mut wizard = WizardState::creating();
+    epic_options(&mut wizard);
+    wizard.set_optional_step(WizardStep::Agent, true);
+    wizard.set_optional_step(WizardStep::Plugin, true);
+    assert_eq!(
+        wizard.steps(),
+        vec![
+            WizardStep::Title,
+            WizardStep::Epic,
+            WizardStep::Agent,
+            WizardStep::Plugin,
+            WizardStep::Prompt
+        ]
+    );
+    assert!(WizardStep::Epic.is_list());
+}
+
+#[test]
+fn making_an_epic_drops_the_plugin_step() {
+    let mut wizard = WizardState::creating();
+    epic_options(&mut wizard);
+    wizard.set_optional_step(WizardStep::Plugin, true);
+    wizard.epic.selected = 1;
+    assert!(wizard.makes_epic());
+    assert_eq!(wizard.parent_epic_id(), None);
+    assert!(!wizard.steps().contains(&WizardStep::Plugin));
+}
+
+#[test]
+fn picking_an_epic_files_the_task_under_it() {
+    let mut wizard = WizardState::creating();
+    epic_options(&mut wizard);
+    assert_eq!(wizard.parent_epic_id(), None, "No epic is the default");
+    wizard.epic.selected = 2;
+    assert!(!wizard.makes_epic());
+    assert_eq!(wizard.parent_epic_id(), Some("e1"));
+}
+
+#[test]
+fn the_repo_step_follows_the_epic_step_and_precedes_the_agent() {
+    let mut wizard = WizardState::creating();
+    for step in [
+        WizardStep::Epic,
+        WizardStep::Repo,
+        WizardStep::Agent,
+        WizardStep::Plugin,
+    ] {
+        wizard.set_optional_step(step, true);
+    }
+    assert_eq!(
+        wizard.steps(),
+        &[
+            WizardStep::Title,
+            WizardStep::Epic,
+            WizardStep::Repo,
+            WizardStep::Agent,
+            WizardStep::Plugin,
+            WizardStep::Prompt,
+        ]
+    );
+    assert!(WizardStep::Repo.is_list());
+    assert!(wizard.offers_repo());
+}
+
+#[test]
+fn the_repo_pick_is_none_for_the_no_repo_option_and_outside_a_workspace() {
+    let mut wizard = WizardState::creating();
+    assert_eq!(wizard.repo_rel(), None, "no workspace, no options");
+
+    wizard.repo.options = vec![
+        PickOption::new("services/api", "api", "services/api", false),
+        PickOption::new(NO_REPO, "Workspace (no repo)", "", false),
+    ];
+    assert_eq!(wizard.repo_rel(), Some("services/api"));
+    assert_eq!(wizard.repo_label(), "api");
+    wizard.repo.selected = 1;
+    assert_eq!(wizard.repo_rel(), None);
+}
+
+#[test]
+fn the_repo_step_is_a_list_the_handlers_can_reach() {
+    let mut wizard = WizardState::creating();
+    wizard.set_optional_step(WizardStep::Repo, true);
+    wizard.repo.options = vec![opt("a"), opt("b")];
+    assert!(wizard.advance());
+    assert_eq!(wizard.step(), WizardStep::Repo);
+    wizard.current_list_mut().unwrap().select_next();
+    assert_eq!(wizard.repo_rel(), Some("b"));
+}

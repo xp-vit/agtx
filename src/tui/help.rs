@@ -45,12 +45,21 @@ pub const HELP: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        title: "Epics",
+        entries: &[
+            e("R", "Research an epic, in place"),
+            e("s", "Split an epic into child tasks"),
+            e("z", "Collapse or expand an epic's lane"),
+        ],
+    },
+    HelpSection {
         title: "Project",
         entries: &[
             e(",", "Configuration"),
             e("P", "Select the workflow plugin"),
             e("e", "Toggle the project sidebar"),
             e("E", "Focus the active task from the project sidebar"),
+            e("J", "Join a repo's own board into its workspace (sidebar repo row)"),
             e("u", "Install the update, when one was found"),
             e("O", "Toggle the orchestrator (--experimental)"),
         ],
@@ -78,6 +87,11 @@ pub const HELP: &[HelpSection] = &[
             e("#  @", "Insert a file path"),
             e("/", "Insert a skill command"),
             e("!", "Reference another task, creating a dependency"),
+            e(
+                "hold Space",
+                "Dictate into the title or prompt (voice.enabled)",
+            ),
+            e("C-r", "Start / stop dictation without holding Space"),
         ],
     },
     HelpSection {
