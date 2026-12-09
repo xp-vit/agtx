@@ -57,6 +57,7 @@ src/
 │   ├── input.rs      # InputMode enum
 │   ├── serve_control.rs # The `W` overlay: run `agtx serve` as a child, manage devices
 │   ├── shell_popup.rs # Shell popup state, rendering, content trimming
+│   ├── task_resources.rs # Task lifecycle: worktree/window setup (SetupParams), cleanup, PR git work
 │   ├── text_input.rs # Shared line editor: buffer + byte caret, motion, deletion
 │   ├── wizard.rs     # Task create/edit wizard state
 │   └── *_tests.rs    # Unit tests included via #[path]
