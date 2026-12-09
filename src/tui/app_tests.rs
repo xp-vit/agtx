@@ -19414,6 +19414,178 @@ fn removing_the_first_repo_lands_on_the_workspace_header() {
     assert_eq!(app.state.repo_filter, None);
 }
 
+/// `F` with the sidebar focused starts a sync for the selected row's scope —
+/// the footer offers `[F] sync` there, so it must not be swallowed. The repos
+/// have no remote, so the threads end in `Skipped` without touching a network.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn f_with_the_sidebar_focused_syncs_the_selected_rows_repos() {
+    let _data = redirect_data_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    let mut tmux = MockTmuxOperations::new();
+    tmux.expect_has_session().returning(|_| true);
+    tmux.expect_window_exists().returning(|_| Ok(false));
+    let mut app = App::new_for_test(
+        Some(root.clone()),
+        Arc::new(tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    app.state
+        .global_db
+        .upsert_project(&crate::db::Project::new("ws", root.to_string_lossy()))
+        .unwrap();
+    app.refresh_projects().unwrap();
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+
+    // The workspace row: every repo.
+    app.state.selected_project = app
+        .state
+        .projects
+        .iter()
+        .position(|p| p.kind == ProjectKind::Workspace)
+        .unwrap();
+    app.handle_normal_key(KeyCode::Char('F')).unwrap();
+    let popup = app.state.sync_popup.as_ref().expect("F opens the overlay");
+    assert!(popup.visible);
+    let names: Vec<&str> = popup.rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["api", "web"]);
+    assert!(app.state.sidebar_focused, "the sidebar keeps focus");
+
+    // A repo row: that repo only. Moving the cursor narrows the board.
+    app.state.sync_popup = None;
+    app.handle_normal_key(KeyCode::Char('j')).unwrap();
+    assert_eq!(
+        app.state.projects[app.state.selected_project].kind,
+        ProjectKind::Repo("api".to_string())
+    );
+    app.handle_normal_key(KeyCode::Char('F')).unwrap();
+    let popup = app.state.sync_popup.as_ref().expect("F opens the overlay");
+    let names: Vec<&str> = popup.rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["api"]);
+}
+
+/// Draw the `F` overlay alone on a `w`×`h` terminal.
+#[cfg(feature = "test-mocks")]
+fn render_sync_popup(popup: &crate::tui::sync::SyncPopup, w: u16, h: u16) -> String {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("terminal");
+    let theme = crate::config::ThemeConfig::default();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            App::draw_sync_popup(popup, frame, area, &theme);
+        })
+        .expect("draw");
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(w as usize)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A workspace can hold more repos than a terminal has lines: the overlay
+/// keeps its title, progress line and keys on screen and scrolls the rows.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_sync_overlay_scrolls_a_workspace_taller_than_the_terminal() {
+    use crate::git::SyncOutcome;
+    use crate::tui::sync::{SyncPopup, SyncRow, SyncRowState};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rows = (0..67)
+        .map(|i| SyncRow {
+            name: format!("repo-{i:02}"),
+            base: "main".to_string(),
+            state: SyncRowState::Running,
+        })
+        .collect();
+    let mut popup = SyncPopup::with_receiver(rows, rx);
+    tx.send((0, SyncOutcome::FastForwarded(2))).unwrap();
+    tx.send((
+        1,
+        SyncOutcome::FetchedOnly("x".repeat(300)),
+    ))
+    .unwrap();
+    popup.pump();
+
+    let screen = render_sync_popup(&popup, 80, 24);
+    assert!(screen.contains(" Sync repos "), "{screen}");
+    assert!(screen.contains("2/67 done"), "{screen}");
+    assert!(screen.contains("repo-00"), "{screen}");
+    assert!(screen.contains("\u{2193}"), "{screen}");
+    assert!(screen.contains("j/k scroll"), "{screen}");
+    assert!(screen.contains("Esc hide"), "{screen}");
+    assert!(!screen.contains("repo-66"), "{screen}");
+    // The long reason is cut, not wrapped onto the next row's line.
+    assert!(screen.contains("repo-02"), "{screen}");
+
+    let max = popup.max_scroll.get();
+    assert!(max > 0);
+    popup.scroll = max;
+    let screen = render_sync_popup(&popup, 80, 24);
+    assert!(screen.contains("repo-66"), "{screen}");
+    assert!(!screen.contains("repo-00"), "{screen}");
+    assert!(screen.contains("\u{2191}"), "{screen}");
+    assert!(screen.contains("Esc hide"), "{screen}");
+}
+
+/// The overlay's scroll keys move within the last frame's bounds; close keys
+/// still close.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn sync_overlay_keys_scroll_within_bounds() {
+    use crate::tui::sync::{SyncPopup, SyncRow, SyncRowState};
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    let mut app = App::new_for_test(
+        None,
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let rows = (0..30)
+        .map(|i| SyncRow {
+            name: format!("r{i}"),
+            base: "main".to_string(),
+            state: SyncRowState::Running,
+        })
+        .collect();
+    let popup = SyncPopup::with_receiver(rows, rx);
+    popup.max_scroll.set(10);
+    app.state.sync_popup = Some(popup);
+    let scroll = |app: &App| app.state.sync_popup.as_ref().unwrap().scroll;
+    let key = |c| KeyEvent::from(c);
+
+    app.handle_sync_popup_key(key(KeyCode::Char('k'))).unwrap();
+    assert_eq!(scroll(&app), 0);
+    app.handle_sync_popup_key(key(KeyCode::Char('j'))).unwrap();
+    assert_eq!(scroll(&app), 1);
+    app.handle_sync_popup_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert_eq!(scroll(&app), 10);
+    app.handle_sync_popup_key(key(KeyCode::Char('j'))).unwrap();
+    assert_eq!(scroll(&app), 10);
+    app.handle_sync_popup_key(key(KeyCode::Char('g'))).unwrap();
+    assert_eq!(scroll(&app), 0);
+    app.handle_sync_popup_key(key(KeyCode::Char('G'))).unwrap();
+    assert_eq!(scroll(&app), 10);
+
+    // Still running: Esc hides rather than drops.
+    app.handle_sync_popup_key(key(KeyCode::Esc)).unwrap();
+    assert!(app.state.sync_popup.as_ref().is_some_and(|p| !p.visible));
+}
+
 // --- Repository history (`L`) ---
 
 #[test]

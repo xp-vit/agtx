@@ -6028,6 +6028,10 @@ impl App {
                         self.open_repo_add(&project);
                     }
                 }
+                // The footer offers `[F] sync` on every sidebar row. The board
+                // already follows the cursor, so the scope is the selected
+                // row's: a workspace row syncs every repo, a repo row its own.
+                KeyCode::Char('F') => self.start_repo_sync(),
                 KeyCode::Char('L') => {
                     if let Some(project) =
                         self.state.projects.get(self.state.selected_project).cloned()
@@ -8813,6 +8817,31 @@ impl App {
     /// Keys for the `F` overlay. Closing a running sync hides it; the run
     /// carries on and reports when done.
     fn handle_sync_popup_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        if let Some(popup) = self.state.sync_popup.as_mut() {
+            // Clamp to what the last frame could show, as the `?` overlay does.
+            let last = popup.max_scroll.get();
+            let clamp = |row: i64| -> usize { row.clamp(0, last as i64) as usize };
+            let at = popup.scroll.min(last) as i64;
+            let to = if let Some(action) = scroll_action_for(key) {
+                Some(match action {
+                    PopupScroll::Up(n) => clamp(at - n as i64),
+                    PopupScroll::Down(n) => clamp(at + n as i64),
+                    PopupScroll::Bottom => last,
+                })
+            } else {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => Some(clamp(at + 1)),
+                    KeyCode::Char('k') | KeyCode::Up => Some(clamp(at - 1)),
+                    KeyCode::Char('g') | KeyCode::Home => Some(0),
+                    KeyCode::Char('G') | KeyCode::End => Some(last),
+                    _ => None,
+                }
+            };
+            if let Some(to) = to {
+                popup.scroll = to;
+                return Ok(());
+            }
+        }
         if let KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('F') | KeyCode::Enter = key.code
         {
             match self.state.sync_popup.as_mut() {
@@ -8824,14 +8853,16 @@ impl App {
         Ok(())
     }
 
-    /// The `F` overlay: one row per repository — name, base, what happened.
+    /// The `F` overlay: a progress line, then one row per repository — name,
+    /// base, what happened — scrolled when there are more than fit, then the
+    /// keys. The progress line and the keys are always on screen.
     fn draw_sync_popup(
         popup: &crate::tui::sync::SyncPopup,
         frame: &mut Frame,
         area: Rect,
         theme: &crate::config::ThemeConfig,
     ) {
-        use crate::tui::sync::{row_label, LabelTone};
+        use crate::tui::sync::{row_label, row_window, LabelTone};
         use ratatui::widgets::Clear;
 
         let text = hex_to_color(&theme.color_text);
@@ -8845,10 +8876,47 @@ impl App {
             .map(|r| r.name.chars().count() + r.base.chars().count() + 3)
             .max()
             .unwrap_or(0);
+        let rows: Vec<(String, String, LabelTone)> = popup
+            .rows
+            .iter()
+            .map(|row| {
+                let (label, tone) = row_label(&row.state);
+                (format!("{} ({})", row.name, row.base), label, tone)
+            })
+            .collect();
+        let progress = popup.progress();
 
-        let mut lines: Vec<Line> = Vec::new();
-        for row in &popup.rows {
-            let (label, tone) = row_label(&row.state);
+        // Sized for every row, not only the visible ones, so the box does not
+        // change width while scrolling.
+        let widest = rows
+            .iter()
+            .map(|(_, label, _)| name_width + 2 + label.chars().count())
+            .chain([progress.chars().count(), 40])
+            .max()
+            .unwrap_or(0) as u16;
+        let width = (widest + 4).clamp(40, area.width.saturating_sub(4).max(1));
+        // Progress line, rows, a spacer and the keys, inside the border.
+        const CHROME: u16 = 3;
+        let height =
+            (rows.len() as u16 + CHROME + 2).min(area.height.saturating_sub(2).max(1));
+        let popup_area = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        let inner_width = popup_area.width.saturating_sub(4) as usize;
+        let visible = popup_area.height.saturating_sub(2 + CHROME) as usize;
+        let (first, end, max_scroll) = row_window(rows.len(), visible, popup.scroll);
+        popup.max_scroll.set(max_scroll);
+
+        let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+            truncate_str(&progress, inner_width),
+            Style::default().fg(text),
+        ))];
+        // One row is one line: a long reason is cut, never wrapped, or the
+        // window above would hold fewer rows than it counted.
+        for (head, label, tone) in &rows[first..end] {
             let colour = match tone {
                 LabelTone::Pending => dim,
                 LabelTone::Updated => selected,
@@ -8856,47 +8924,52 @@ impl App {
                 LabelTone::Attention => accent,
                 LabelTone::Error => Color::Red,
             };
-            let head = format!("{} ({})", row.name, row.base);
-            let pad = name_width.saturating_sub(head.chars().count());
+            let head = truncate_str(head, inner_width);
+            let used = head.chars().count();
+            let pad = name_width.saturating_sub(used) + 2;
+            let room = inner_width.saturating_sub(used + pad);
             lines.push(Line::from(vec![
                 Span::styled(head, Style::default().fg(text)),
-                Span::raw(" ".repeat(pad + 2)),
-                Span::styled(label, Style::default().fg(colour)),
+                Span::raw(" ".repeat(pad.min(inner_width.saturating_sub(used)))),
+                Span::styled(truncate_str(label, room), Style::default().fg(colour)),
             ]));
         }
-        lines.push(Line::from(""));
+        let mut more = Vec::new();
+        if first > 0 {
+            more.push(format!("\u{2191} {first} more"));
+        }
+        if end < rows.len() {
+            more.push(format!("\u{2193} {} more", rows.len() - end));
+        }
         lines.push(Line::from(Span::styled(
-            if popup.finished() {
-                "Esc close"
-            } else {
-                "Esc hide (keeps running)"
-            },
+            more.join("  "),
+            Style::default().fg(dim),
+        )));
+        let close = if popup.finished() {
+            "Esc close"
+        } else {
+            "Esc hide (keeps running)"
+        };
+        let keys = if max_scroll > 0 {
+            format!("j/k scroll \u{b7} {close}")
+        } else {
+            close.to_string()
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_str(&keys, inner_width),
             Style::default().fg(dim),
         )));
 
-        let widest = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
-        let width = (widest + 4).clamp(40, area.width.saturating_sub(4).max(1));
-        let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2).max(1));
-        let popup_area = Rect {
-            x: area.x + area.width.saturating_sub(width) / 2,
-            y: area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        };
         frame.render_widget(Clear, popup_area);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(hex_to_color(&theme.color_popup_border)))
+            .padding(Padding::horizontal(1))
             .title(Span::styled(
                 " Sync repos ",
                 Style::default().fg(hex_to_color(&theme.color_popup_header)),
             ));
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(block)
-                .wrap(ratatui::widgets::Wrap { trim: false }),
-            popup_area,
-        );
+        frame.render_widget(Paragraph::new(lines).block(block), popup_area);
     }
 
     /// The `W` overlay: a QR to scan, and the devices already paired.
