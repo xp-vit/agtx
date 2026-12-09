@@ -57,7 +57,7 @@ pub const HELP: &[HelpSection] = &[
         entries: &[
             e(",", "Configuration"),
             e("P", "Select the workflow plugin"),
-            e("F", "Fetch the board's repos; fast-forward each base branch, when safe"),
+            e("F", "Fetch the board's repos; fast-forward each base branch, when safe (board or sidebar)"),
             e("e", "Toggle the project sidebar"),
             e("E", "Focus the active task from the project sidebar"),
             e("J", "Join a repo's own board into its workspace (sidebar repo row)"),
@@ -127,6 +127,15 @@ pub const HELP: &[HelpSection] = &[
             e("x", "Revoke the selected device"),
             e("r", "Reload the device list"),
             e("Esc q W", "Close — serving continues"),
+        ],
+    },
+    HelpSection {
+        title: "Sync repos (F)",
+        entries: &[
+            e("j k  ↓↑", "Scroll one repo"),
+            e("C-d C-u", "Scroll a page"),
+            e("g / G", "Top / bottom"),
+            e("Esc q F", "Close — a running sync keeps going"),
         ],
     },
     HelpSection {

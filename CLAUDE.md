@@ -260,6 +260,7 @@ startup → background thread → curl api.github.com/…/releases/latest
 - **Upstream**: `branch.<base>.remote` + `<base>@{u}` (remote name from config, not split from the ref — names may contain `/`), else `origin/<base>`, else `Skipped("no remote")`.
 - **Non-interactive**: `GIT_TERMINAL_PROMPT=0`, `ssh -o BatchMode=yes` (unless `GIT_SSH_COMMAND` is set), null stdin — a fetch wanting a password fails instead of hanging a thread.
 - **Task worktrees are never touched** (`/agtx:merge-conflicts` owns them). No automatic sync, no MCP tool. Closing the overlay mid-run hides it; the run finishes and posts a summary to the header; `F` shows it again (never two runs at once).
+- **`F` works with the sidebar focused too** — the board follows the sidebar cursor, so a workspace row syncs every repo, a repo row only that one. **The overlay scrolls** (a workspace may list more repos than the terminal has lines): a progress line (`SyncPopup::progress`) and the keys stay on screen, rows are one line each (cut, never wrapped), `row_window` clamps `scroll` and the renderer records `max_scroll` (a `Cell`, as `help_max_scroll`).
 
 ### Serving the Board to a Phone
 `agtx serve` (feature = `serve`) is the MCP server re-exposed over HTTP with a PWA — talks to SQLite/tmux/git, never to `App`. `W` runs it as a child and shows the pairing QR.
