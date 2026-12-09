@@ -18391,6 +18391,51 @@ fn ctrl_r_dictates_into_the_prompt_without_holding_space() {
     assert_eq!(wiz(&app).buffer, "then add tests");
 }
 
+/// Off is otherwise silent, so `C-r` in a text field says where the switch is
+/// instead of doing nothing.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn with_dictation_off_ctrl_r_names_the_config_switch() {
+    let (mut app, probe) = voice_app(Ok("unused"), false);
+    app.state.config.voice.enabled = false;
+    type_str(&mut app, "fix");
+    app.handle_key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('r'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+    let validation = app.state.wizard.as_ref().unwrap().validation.clone();
+    assert!(
+        validation.as_deref().is_some_and(|v| v.contains(", → Voice")),
+        "{validation:?}"
+    );
+    assert_eq!(title_text(&app), "fix");
+    assert!(app.state.voice.is_none());
+    assert_eq!(probe.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// The hint belongs to the two dictation fields; a list step ignores `C-r`.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn with_dictation_off_ctrl_r_on_a_list_step_shows_nothing() {
+    let (mut app, probe) = voice_app(Ok("unused"), false);
+    app.state.config.voice.enabled = false;
+    let mut wizard = crate::tui::wizard::WizardState::creating();
+    wizard.set_optional_step(WizardStep::Agent, true);
+    wizard.title.set_text("test task");
+    wizard.advance();
+    assert_eq!(wizard.step(), WizardStep::Agent);
+    app.state.wizard = Some(wizard);
+    app.handle_key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('r'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+    assert!(app.state.wizard.as_ref().unwrap().validation.is_none());
+    assert!(app.state.voice.is_none());
+    assert_eq!(probe.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[test]
 #[cfg(feature = "test-mocks")]
 fn esc_cancels_the_dictation_but_not_the_wizard() {

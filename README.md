@@ -561,8 +561,11 @@ update_check = true          # Check GitHub daily for a new release (see Updatin
 
 Dictate a task's title or prompt in the new-task wizard. Hold **Space** to
 record and release it to transcribe. **`Ctrl+R`** starts and stops a recording
-without holding a key, and **`Esc`** cancels one. Turn it on in the config
-editor (`,` → Voice) or here:
+without holding a key, and **`Esc`** cancels one. Dictation works only in the
+new-task / edit wizard (its Title and Prompt fields), not inside a running
+agent's pane. It is off by default: with it off, Space types a space and
+`Ctrl+R` shows where to turn it on. Turn it on in the config editor
+(`,` → Voice) or here:
 
 ```toml
 [voice]
