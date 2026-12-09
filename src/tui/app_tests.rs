@@ -18769,3 +18769,216 @@ fn j_then_y_on_a_repo_row_joins_its_board_into_the_workspace() {
     assert_eq!(moved.repo_path.as_deref(), Some("web"));
     assert!(crate::join::joined_redirect(&app.state.global_db, &repo).is_some());
 }
+
+// ── editing a workspace's repository list ────────────────────────────────────
+
+/// A workspace app on `ws_on_disk`, indexed, sidebar focused on `rel`'s row
+/// (or the workspace header for `None`).
+#[cfg(feature = "test-mocks")]
+fn ws_sidebar_app(root: &Path, rel: Option<&str>) -> App {
+    let mut tmux = MockTmuxOperations::new();
+    tmux.expect_has_session().returning(|_| true);
+    let mut app = App::new_for_test(
+        Some(root.to_path_buf()),
+        Arc::new(tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    app.state
+        .global_db
+        .upsert_project(&crate::db::Project::new("ws", root.to_string_lossy()))
+        .unwrap();
+    app.refresh_projects().unwrap();
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    let kind = match rel {
+        Some(r) => ProjectKind::Repo(r.to_string()),
+        None => ProjectKind::Workspace,
+    };
+    app.state.selected_project = app
+        .state
+        .projects
+        .iter()
+        .position(|p| p.kind == kind)
+        .expect("row listed");
+    app.state.repo_filter = rel.map(str::to_string);
+    app
+}
+
+#[cfg(feature = "test-mocks")]
+fn key(code: KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::from(code)
+}
+
+/// `x` then `y` on a repo row of an auto-discovery workspace writes the rest
+/// of the discovered list, drops the row, and widens the board.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_then_y_takes_a_repo_off_the_workspace_board() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join(".agtx/config.toml"),
+        "# my workspace\nworkspace = true\nmystery = 1\n",
+    )
+    .unwrap();
+    let mut store = crate::config::TrustStore::load().unwrap_or_default();
+    store.trust_project(&root).unwrap();
+    store.save().unwrap();
+
+    let mut app = ws_sidebar_app(&root, Some("api"));
+    let mut done = Task::new("Finished", "claude", "ws");
+    done.repo_path = Some("api".to_string());
+    done.status = TaskStatus::Done;
+    app.state.db.as_ref().unwrap().create_task(&done).unwrap();
+
+    app.handle_normal_key(KeyCode::Char('x')).unwrap();
+    let popup = app.state.repo_remove_popup.clone().expect("asks first");
+    assert_eq!(popup.done_count, 1);
+    assert!(popup.materialises);
+    app.handle_repo_remove_key(key(KeyCode::Char('j'))).unwrap();
+    assert!(
+        app.state.repo_remove_popup.is_some(),
+        "other keys leave it up"
+    );
+
+    app.handle_repo_remove_key(key(KeyCode::Char('y'))).unwrap();
+    assert!(app.state.repo_remove_popup.is_none());
+    let msg = &app.state.warning_message.as_ref().unwrap().0;
+    assert!(msg.starts_with("Removed `api`"), "{msg}");
+
+    let written = std::fs::read_to_string(root.join(".agtx/config.toml")).unwrap();
+    assert!(
+        written.contains("# my workspace") && written.contains("mystery"),
+        "{written}"
+    );
+    assert_eq!(
+        ProjectConfig::load(&root).unwrap().repos,
+        Some(vec!["web".to_string()])
+    );
+    assert!(!app
+        .state
+        .projects
+        .iter()
+        .any(|p| p.kind == ProjectKind::Repo("api".to_string())));
+    assert_eq!(app.state.repo_filter, None);
+    assert_eq!(
+        app.state.projects[app.state.selected_project].kind,
+        ProjectKind::Workspace
+    );
+    assert!(
+        crate::config::TrustStore::load().unwrap().is_trusted(&root),
+        "the workspace stays trusted"
+    );
+}
+
+/// An open task in the repository refuses the removal before asking.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_is_refused_while_the_repo_has_open_tasks() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    let mut app = ws_sidebar_app(&root, Some("web"));
+    let mut open = Task::new("Backlog work", "claude", "ws");
+    open.repo_path = Some("web".to_string());
+    app.state.db.as_ref().unwrap().create_task(&open).unwrap();
+
+    app.handle_normal_key(KeyCode::Char('x')).unwrap();
+    assert!(app.state.repo_remove_popup.is_none());
+    let msg = &app.state.warning_message.as_ref().unwrap().0;
+    assert!(msg.contains("1 open task(s) in `web`"), "{msg}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".agtx/config.toml")).unwrap(),
+        "workspace = true\n"
+    );
+}
+
+/// A repository joined into this workspace stays: unlisting it would bring
+/// back its own, stale board.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_is_refused_for_a_joined_repo() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    let mut app = ws_sidebar_app(&root, Some("api"));
+    let repo = root.join("api");
+    app.state
+        .global_db
+        .upsert_project(&crate::db::Project::new("api", repo.to_string_lossy()))
+        .unwrap();
+    app.state
+        .global_db
+        .mark_project_joined(&repo.to_string_lossy(), &root.to_string_lossy())
+        .unwrap();
+
+    app.handle_normal_key(KeyCode::Char('x')).unwrap();
+    assert!(app.state.repo_remove_popup.is_none());
+    let msg = &app.state.warning_message.as_ref().unwrap().0;
+    assert!(msg.contains("joined"), "{msg}");
+}
+
+/// `n` cancels; `x` on the workspace header is not a removal.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_then_n_changes_nothing() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    let mut app = ws_sidebar_app(&root, Some("api"));
+    app.handle_normal_key(KeyCode::Char('x')).unwrap();
+    app.handle_repo_remove_key(key(KeyCode::Char('n'))).unwrap();
+    assert!(app.state.repo_remove_popup.is_none());
+    assert_eq!(ProjectConfig::load(&root).unwrap().repos, None);
+
+    let mut app = ws_sidebar_app(&root, None);
+    app.handle_normal_key(KeyCode::Char('x')).unwrap();
+    assert!(app.state.repo_remove_popup.is_none());
+    assert!(app.state.warning_message.is_some());
+}
+
+/// `a` offers the children an explicit list leaves out and appends the pick;
+/// on an auto-discovery workspace it says there is nothing to add.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_adds_an_undeclared_child_repo() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+
+    let mut app = ws_sidebar_app(&root, None);
+    app.handle_normal_key(KeyCode::Char('a')).unwrap();
+    assert!(app.state.repo_add_popup.is_none());
+    let msg = &app.state.warning_message.as_ref().unwrap().0;
+    assert!(msg.contains("already on the board"), "{msg}");
+
+    std::fs::write(
+        root.join(".agtx/config.toml"),
+        "workspace = true\nrepos = [\"api\"]\n",
+    )
+    .unwrap();
+    let mut app = ws_sidebar_app(&root, Some("api"));
+    app.handle_normal_key(KeyCode::Char('a')).unwrap();
+    let popup = app.state.repo_add_popup.clone().expect("picker opens");
+    assert_eq!(popup.candidates, ["web"]);
+    app.handle_repo_add_key(key(KeyCode::Enter)).unwrap();
+    assert!(app.state.repo_add_popup.is_none());
+    assert_eq!(
+        ProjectConfig::load(&root).unwrap().repos,
+        Some(vec!["api".to_string(), "web".to_string()])
+    );
+    assert!(app
+        .state
+        .projects
+        .iter()
+        .any(|p| p.kind == ProjectKind::Repo("web".to_string())));
+}

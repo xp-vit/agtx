@@ -856,3 +856,36 @@ fn workspace_keys_survive_a_save_with_their_comments() {
     assert!(!text.contains("repos"), "{text}");
     assert!(text.contains("workspace = true"), "{text}");
 }
+
+/// Editing `repos` from the sidebar rewrites only its value: the comment above
+/// it and an unknown key stay, and an emptied list stays an explicit `[]` —
+/// "none", which is not the same as unset ("discover").
+#[test]
+fn an_edited_repo_list_keeps_its_comment_and_empty_stays_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".agtx")).unwrap();
+    std::fs::write(
+        dir.path().join(".agtx/config.toml"),
+        "workspace = true\n# only these\nrepos = [\"api\", \"web\"]\nmystery = 1\n",
+    )
+    .unwrap();
+
+    let mut config = ProjectConfig::load(dir.path()).unwrap();
+    config.repos = Some(vec!["web".to_string()]);
+    config.save(dir.path()).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(".agtx/config.toml")).unwrap();
+    assert!(
+        text.contains("# only these") && text.contains("mystery = 1"),
+        "{text}"
+    );
+    assert_eq!(
+        ProjectConfig::load(dir.path()).unwrap().repos,
+        Some(vec!["web".to_string()])
+    );
+
+    config.repos = Some(vec![]);
+    config.save(dir.path()).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(".agtx/config.toml")).unwrap();
+    assert!(text.contains("repos = []"), "{text}");
+    assert_eq!(ProjectConfig::load(dir.path()).unwrap().repos, Some(vec![]));
+}
