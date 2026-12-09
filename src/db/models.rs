@@ -151,6 +151,68 @@ pub fn ready_to_close(children: &[&Task]) -> bool {
     !children.is_empty() && children.iter().all(|c| c.status == TaskStatus::Done)
 }
 
+/// The ids archiving `id` takes off the board, or why it cannot be archived.
+///
+/// `tasks` is the whole board (not a repo-filtered view), so an epic's
+/// children and a child's epic are found wherever they live.
+///
+/// - Only a Done task that is not archived yet.
+/// - A Done child of an epic that is not Done is refused: the epic's lane
+///   counts it, and it is archived together with its epic once that closes.
+/// - An epic takes its children with it — a Done epic's lane is hidden, so
+///   children left behind would surface in the default lane.
+pub fn archive_selection(tasks: &[Task], id: &str) -> Result<Vec<String>, String> {
+    let task = tasks
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| "Task not found".to_string())?;
+    if task.status != TaskStatus::Done {
+        return Err("Only a Done task can be archived".to_string());
+    }
+    if task.is_archived() {
+        return Err("Task is already archived".to_string());
+    }
+    if let Some(parent) = task
+        .parent_id
+        .as_deref()
+        .and_then(|pid| tasks.iter().find(|t| t.id == pid))
+    {
+        if parent.status != TaskStatus::Done {
+            return Err(format!(
+                "Part of open epic \"{}\": archived with the epic once it is Done",
+                parent.title
+            ));
+        }
+    }
+    let mut ids = vec![task.id.clone()];
+    if task.is_epic() {
+        ids.extend(
+            tasks
+                .iter()
+                .filter(|t| t.parent_id.as_deref() == Some(id) && !t.is_archived())
+                .map(|t| t.id.clone()),
+        );
+    }
+    Ok(ids)
+}
+
+/// The ids archiving every candidate takes off the board: the union of
+/// `archive_selection` over `candidates`, skipping the ones it refuses.
+/// Each id appears once, in the order first reached.
+pub fn archive_all<'a>(tasks: &[Task], candidates: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in candidates {
+        if let Ok(taken) = archive_selection(tasks, id) {
+            for t in taken {
+                if !ids.contains(&t) {
+                    ids.push(t);
+                }
+            }
+        }
+    }
+    ids
+}
+
 /// A task on the kanban board
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -198,6 +260,13 @@ pub struct Task {
     /// and for a workspace epic that spans repositories. See `crate::workspace`.
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// When the task was archived: hidden from the board, the MCP board reads
+    /// and the phone, while the row stays for references, dependencies and
+    /// history. Only a Done task is archived. Written by
+    /// `Database::archive_tasks` alone — `update_task` never touches it, so a
+    /// stale in-memory `Task` written back cannot unarchive a row.
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -233,6 +302,7 @@ impl Task {
             kind: TaskKind::Task,
             parent_id: None,
             repo_path: None,
+            archived_at: None,
             created_at: now,
             updated_at: now,
         }
@@ -240,6 +310,11 @@ impl Task {
 
     pub fn is_epic(&self) -> bool {
         self.kind == TaskKind::Epic
+    }
+
+    /// Archived: hidden from every board view, kept in the database.
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
     }
 
     /// Returns the task description if present, otherwise the title.

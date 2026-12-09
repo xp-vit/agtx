@@ -402,6 +402,7 @@ fn test_create_pr_with_content_success() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -506,6 +507,7 @@ fn test_create_pr_with_content_no_changes() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -569,6 +571,7 @@ fn test_create_pr_with_content_push_failure() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -638,6 +641,7 @@ fn test_push_changes_to_existing_pr_success() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -698,6 +702,7 @@ fn test_push_changes_to_existing_pr_no_changes() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -741,6 +746,7 @@ fn test_push_changes_to_existing_pr_no_url() {
         kind: crate::db::TaskKind::Task,
         parent_id: None,
         repo_path: None,
+        archived_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -6014,6 +6020,197 @@ fn test_delete_task_cancel() {
     press_key(&mut app, KeyCode::Esc);
     assert!(app.state.delete_confirm_popup.is_none());
     assert_eq!(app.state.board.tasks.len(), 1);
+}
+
+// --- Archive Done tasks ---
+
+/// Create a task straight into `status`.
+#[cfg(feature = "test-mocks")]
+fn seed_task(app: &App, title: &str, status: TaskStatus) -> Task {
+    let db = app.state.db.as_ref().unwrap();
+    let mut t = Task::new(title, "claude", "test-project");
+    db.create_task(&t).unwrap();
+    t.status = status;
+    db.update_task(&t).unwrap();
+    t
+}
+
+#[cfg(feature = "test-mocks")]
+fn select_done_column(app: &mut App) {
+    app.state.board.selected_column = 4;
+    app.state.board.selected_row = 0;
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_on_a_done_task_archives_it_after_confirmation() {
+    let mut app = make_test_app();
+    let done = seed_task(&app, "Shipped", TaskStatus::Done);
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+
+    press_key(&mut app, KeyCode::Char('x'));
+    assert!(app.state.delete_confirm_popup.is_none());
+    assert!(app.state.archive_confirm_popup.is_some());
+    assert!(app.draw().is_ok());
+
+    press_key(&mut app, KeyCode::Char('y'));
+    assert!(app.state.archive_confirm_popup.is_none());
+    assert!(app.state.board.tasks.is_empty());
+    let row = app.state.db.as_ref().unwrap().get_task(&done.id).unwrap().unwrap();
+    assert!(row.is_archived(), "the row is kept, flagged archived");
+    assert!(app.draw().is_ok(), "an empty Done column still draws");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn archive_confirmation_cancels_with_esc() {
+    let mut app = make_test_app();
+    seed_task(&app, "Shipped", TaskStatus::Done);
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+
+    press_key(&mut app, KeyCode::Char('x'));
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.archive_confirm_popup.is_none());
+    assert_eq!(app.state.board.tasks.len(), 1);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn x_outside_done_still_deletes() {
+    let mut app = make_test_app();
+    seed_task(&app, "Working", TaskStatus::Running);
+    app.refresh_tasks().unwrap();
+    app.state.board.selected_column = 2;
+    app.state.board.selected_row = 0;
+
+    press_key(&mut app, KeyCode::Char('x'));
+    assert!(app.state.delete_confirm_popup.is_some());
+    assert!(app.state.archive_confirm_popup.is_none());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn capital_x_outside_done_does_nothing() {
+    let mut app = make_test_app();
+    seed_task(&app, "Shipped", TaskStatus::Done);
+    app.refresh_tasks().unwrap();
+
+    press_key(&mut app, KeyCode::Char('X'));
+    assert!(app.state.archive_confirm_popup.is_none());
+    assert_eq!(app.state.board.tasks.len(), 1);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn capital_x_in_done_archives_every_eligible_task() {
+    let mut app = make_test_app();
+    seed_task(&app, "One", TaskStatus::Done);
+    seed_task(&app, "Two", TaskStatus::Done);
+    let running = seed_task(&app, "Busy", TaskStatus::Running);
+    // A Done child of an open epic stays: its lane counts it.
+    let mut epic = seed_task(&app, "Epic", TaskStatus::Backlog);
+    epic.kind = crate::db::TaskKind::Epic;
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    let mut child = seed_task(&app, "Child", TaskStatus::Done);
+    child.parent_id = Some(epic.id.clone());
+    app.state.db.as_ref().unwrap().update_task(&child).unwrap();
+    // A second, unfinished child keeps the epic open.
+    let mut open_child = seed_task(&app, "Open child", TaskStatus::Running);
+    open_child.parent_id = Some(epic.id.clone());
+    app.state.db.as_ref().unwrap().update_task(&open_child).unwrap();
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+
+    press_key(&mut app, KeyCode::Char('X'));
+    let popup = app.state.archive_confirm_popup.clone().expect("archive popup");
+    assert_eq!(popup.ids.len(), 2, "{:?}", popup.ids);
+    press_key(&mut app, KeyCode::Char('y'));
+
+    let ids: Vec<&str> = app.state.board.tasks.iter().map(|t| t.id.as_str()).collect();
+    assert!(ids.contains(&running.id.as_str()));
+    assert!(ids.contains(&child.id.as_str()));
+    assert!(ids.contains(&epic.id.as_str()));
+    assert_eq!(ids.len(), 4);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn capital_x_with_nothing_archivable_warns() {
+    let mut app = make_test_app();
+    app.refresh_tasks().unwrap();
+    select_done_column(&mut app);
+    press_key(&mut app, KeyCode::Char('X'));
+    assert!(app.state.archive_confirm_popup.is_none());
+    let (msg, _) = app.state.warning_message.clone().expect("warning");
+    assert_eq!(msg, "Nothing to archive");
+}
+
+// --- Task search scoring ---
+
+#[test]
+fn search_matches_title_description_and_id_prefix() {
+    let mut t = Task::new("Fix login bug", "claude", "p");
+    t.id = "abcd1234-0000".to_string();
+    t.description = Some("Users get a 500 on the OAuth callback".to_string());
+
+    let (_, via) = task_match_score(&t, "login").unwrap();
+    assert_eq!(via, TaskMatchVia::Title);
+    let (_, via) = task_match_score(&t, "oauth callback").unwrap();
+    assert_eq!(via, TaskMatchVia::Description);
+    let (_, via) = task_match_score(&t, "abcd12").unwrap();
+    assert_eq!(via, TaskMatchVia::Id);
+    assert!(task_match_score(&t, "zzzz").is_none());
+}
+
+#[test]
+fn search_ignores_an_id_prefix_shorter_than_four() {
+    let mut t = Task::new("Unrelated", "claude", "p");
+    t.id = "abcd1234".to_string();
+    assert!(task_match_score(&t, "abc").is_none());
+}
+
+#[test]
+fn search_description_is_substring_not_fuzzy() {
+    let mut t = Task::new("Unrelated", "claude", "p");
+    t.description = Some("a long description with many letters".to_string());
+    // Every letter appears in order, but not as one run.
+    assert!(task_match_score(&t, "zqx").is_none());
+    assert!(task_match_score(&t, "dsc").is_none());
+}
+
+#[test]
+fn search_ranks_id_over_title_over_description() {
+    let mut by_desc = Task::new("Other", "claude", "p");
+    by_desc.description = Some("needs login rework".to_string());
+    let by_title = Task::new("login page", "claude", "p");
+    let mut by_id = Task::new("Third", "claude", "p");
+    by_id.id = "logi-1234".to_string();
+
+    let d = task_match_score(&by_desc, "logi").unwrap().0;
+    let t = task_match_score(&by_title, "logi").unwrap().0;
+    let i = task_match_score(&by_id, "logi").unwrap().0;
+    assert!(i > t && t > d, "id {i}, title {t}, description {d}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn search_popup_finds_a_task_by_description() {
+    let mut app = make_test_app();
+    let db = app.state.db.as_ref().unwrap();
+    let mut t = Task::new("Card", "claude", "test-project");
+    t.description = Some("rotate the signing keys".to_string());
+    db.create_task(&t).unwrap();
+    app.refresh_tasks().unwrap();
+
+    press_key(&mut app, KeyCode::Char('/'));
+    type_str(&mut app, "signing");
+    let search = app.state.task_search.as_ref().unwrap();
+    assert_eq!(search.matches.len(), 1);
+    assert_eq!(search.matches[0].id, t.id);
+    assert_eq!(search.matches[0].via, TaskMatchVia::Description);
+    assert!(app.draw().is_ok());
 }
 
 // --- Quit ---

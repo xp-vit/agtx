@@ -237,6 +237,7 @@ mod tests {
             kind: crate::db::TaskKind::Task,
             parent_id: None,
             repo_path: None,
+            archived_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

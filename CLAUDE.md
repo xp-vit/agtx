@@ -122,6 +122,7 @@ Backlog → Planning → Running → Review → Done
 - **Planning**: Creates git worktree at `{worktree_dir}/{slug}` (default `.agtx/worktrees/{slug}`), copies files, runs init script, deploys skills, starts agent.
 - **Running**: Agent implementing. **Review**: optionally create PR; tmux window stays open; can resume. **Done**: cleanup worktree + tmux window (branch kept locally), runs `cleanup_script` first.
 - Backlog can skip to Running (`M`); Running can go back to Planning (`r`).
+- **Archiving Done tasks** — `x` on a Done card archives instead of deleting; `X` in the Done column archives every Done card shown (one confirmation). A DB flag only (`Task::archived_at`, written only by `Database::archive_tasks`, never by `update_task`): the row stays for references, dependencies and history; nothing on disk is touched (worktree and window are already gone). Rules in `db::archive_selection`/`archive_all`: only Done; a Done child of an open epic is refused (its lane counts it; it goes with the epic); archiving a Done epic takes its children. No restore UI yet (`Database::unarchive_task`).
 
 **Removing a worktree** — `RealGitOps::remove_worktree` (`git/operations.rs`); all cleanup paths (Review→Done, force-move, delete `x`) go through it on a background thread. Refuses a main working tree (no-op `Ok`); `is_main_working_tree` checks the toplevel (`--show-toplevel`), not just the git dir. A failed removal prunes (`git worktree prune`) and returns `Err`. `delete_task_resources` removes the worktree independently of a branch; `delete_branch` (`git branch -D`) stays paired with having had a worktree.
 
@@ -434,7 +435,8 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `j/k` or arrows | Move between tasks |
 | `o` | Create new task |
 | `Enter` | Open task popup (tmux view) / Edit task (backlog) |
-| `x` | Delete task (with confirmation) |
+| `x` | Delete task (with confirmation); on a Done card, archive it |
+| `X` | Done column: archive every Done task (with confirmation) |
 | `Ctrl+f` | Open the task popup fullscreen; press again to return |
 | `d` | Show git diff for task |
 | `D` | Open dependency-graph overlay |
@@ -445,7 +447,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `z` | Collapse / expand the selected epic's lane |
 | `r` | Resume: Review → Running, or Running → Planning |
 | `p` | Cyclic plugins only: Review → Planning (next phase) |
-| `/` | Search tasks (jumps to and opens task) |
+| `/` | Search tasks by title, description (substring) or id prefix (≥4 chars); jumps to and opens task |
 | `P` | Select workflow plugin |
 | `,` | Open the config editor |
 | `?` | Show every binding (help overlay) |
@@ -558,6 +560,8 @@ Flow: **Title → Epic → Repo → Agent → Plugin → Prompt**. Repo appears 
 
 ### Database
 SQLite via `rusqlite` (`bundled`). Migrations via `ALTER TABLE ... ADD COLUMN` (ignores errors if column exists). DateTime as RFC3339 strings.
+
+**Two task readers** — `get_board_tasks` (archived rows skipped) feeds anything that shows or reports the board: `refresh_tasks`, the dependency graph, MCP `list_tasks`/`wait_for_board_change`, the phone; `get_tasks_by_status` skips archived too. `get_all_tasks` is every row, for whole-database work (join import, repo task counts, `complete_finished_epics`). `get_task` by id sees archived rows (MCP `get_task` adds `archived: true`).
 
 ### The Event Loop
 `App::run` **blocks** on one `mpsc` channel two threads feed, and draws only when something changed.
