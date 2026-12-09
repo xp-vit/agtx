@@ -1,9 +1,11 @@
 {
   "mcpServers": {
     "agtx": {
-      "type": "stdio",
-      "command": "agtx",
-      "args": ["mcp-serve"]
+      "args": [
+        "mcp-serve",
+        "/home/xp-vit/git/patotski/agtx"
+      ],
+      "command": "/home/xp-vit/.local/bin/agtx"
     }
   }
 }
