@@ -91,3 +91,27 @@ fn summary_counts_each_kind() {
     popup.pump();
     assert_eq!(popup.summary(), "Sync: 2 updated, 1 failed — F for details");
 }
+
+#[test]
+fn progress_counts_finished_rows_and_names_what_they_found() {
+    let (tx, rx) = mpsc::channel();
+    let mut popup = SyncPopup::with_receiver(rows(&["a", "b", "c", "d"]), rx);
+    assert_eq!(popup.progress(), "0/4 done");
+    tx.send((0, SyncOutcome::FastForwarded(1))).unwrap();
+    tx.send((2, SyncOutcome::Failed("x".into()))).unwrap();
+    popup.pump();
+    assert_eq!(popup.progress(), "2/4 done \u{b7} 1 updated \u{b7} 1 failed");
+}
+
+#[test]
+fn the_row_window_never_scrolls_past_the_last_screenful() {
+    // Everything fits: no scrolling at all.
+    assert_eq!(row_window(5, 10, 3), (0, 5, 0));
+    // 67 rows in 18 lines.
+    assert_eq!(row_window(67, 18, 0), (0, 18, 49));
+    assert_eq!(row_window(67, 18, 10), (10, 28, 49));
+    assert_eq!(row_window(67, 18, 1000), (49, 67, 49));
+    // A window of zero lines still shows one row rather than none.
+    assert_eq!(row_window(3, 0, 0), (0, 1, 2));
+    assert_eq!(row_window(0, 10, 0), (0, 0, 0));
+}

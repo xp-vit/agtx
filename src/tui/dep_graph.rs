@@ -322,6 +322,7 @@ mod tests {
             repo_path: None,
             priority: crate::db::TaskPriority::None,
             position: 0,
+            archived_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

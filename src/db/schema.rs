@@ -225,6 +225,9 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE tasks ADD COLUMN repo_path TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN archived_at TEXT", []);
         let _ = self.conn.execute(
             "ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
             [],
@@ -623,6 +626,12 @@ impl Database {
             repo_path: row.get("repo_path").ok().flatten(),
             priority: TaskPriority::from_i64(row.get::<_, Option<i64>>("priority").ok().flatten().unwrap_or(0)),
             position: row.get::<_, Option<i64>>("position").ok().flatten().unwrap_or(created_at.timestamp_millis()),
+            archived_at: row
+                .get::<_, Option<String>>("archived_at")
+                .ok()
+                .flatten()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc)),
             created_at,
             updated_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("updated_at")?)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
@@ -653,10 +662,11 @@ impl Database {
         Ok(task)
     }
 
+    /// Board tasks in one status — archived rows are skipped.
     pub fn get_tasks_by_status(&self, status: TaskStatus) -> Result<Vec<Task>> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT * FROM tasks WHERE status = ?1 {TASK_ORDER}"))?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT * FROM tasks WHERE status = ?1 AND archived_at IS NULL {TASK_ORDER}"
+        ))?;
 
         let tasks = stmt
             .query_map(params![status.as_str()], Self::task_from_row)?
@@ -666,6 +676,9 @@ impl Database {
         Ok(tasks)
     }
 
+    /// Every task row, archived ones included. For whole-database work — a
+    /// join's import, counting a repo's tasks, an epic's children. Anything
+    /// that renders or reports the board reads `get_board_tasks` instead.
     pub fn get_all_tasks(&self) -> Result<Vec<Task>> {
         let mut stmt = self
             .conn
@@ -677,6 +690,48 @@ impl Database {
             .collect();
 
         Ok(tasks)
+    }
+
+    /// The tasks a board shows: every row not archived, in board order. The
+    /// reader for the TUI board, the dependency graph, the MCP board reads and
+    /// the phone.
+    pub fn get_board_tasks(&self) -> Result<Vec<Task>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT * FROM tasks WHERE archived_at IS NULL {TASK_ORDER}"))?;
+
+        let tasks = stmt
+            .query_map([], Self::task_from_row)?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(tasks)
+    }
+
+    /// Archive Done tasks by id, in one transaction. A row that is not Done or
+    /// is already archived is left alone, so the count returned is the number
+    /// of rows that changed, not the number asked for.
+    pub fn archive_tasks(&mut self, ids: &[String]) -> Result<usize> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        for id in ids {
+            changed += tx.execute(
+                "UPDATE tasks SET archived_at = ?2 WHERE id = ?1 AND status = 'done' AND archived_at IS NULL",
+                params![id, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Put an archived task back on the board.
+    pub fn unarchive_task(&self, task_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET archived_at = NULL WHERE id = ?1",
+            params![task_id],
+        )?;
+        Ok(())
     }
 
     /// An epic's children, in board order.
@@ -1315,8 +1370,8 @@ impl Database {
 fn insert_task(conn: &Connection, task: &Task) -> rusqlite::Result<usize> {
     conn.execute(
         r#"
-        INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path, priority, position)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+        INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path, priority, position, archived_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
         "#,
         params![
             task.id,
@@ -1344,6 +1399,7 @@ fn insert_task(conn: &Connection, task: &Task) -> rusqlite::Result<usize> {
             task.repo_path,
             task.priority.as_i64(),
             task.position,
+            task.archived_at.map(|t| t.to_rfc3339()),
         ],
     )
 }

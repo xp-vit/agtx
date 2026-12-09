@@ -56,6 +56,7 @@ src/
 │   ├── board.rs      # BoardState - kanban column/row navigation
 │   ├── config_editor.rs # In-TUI config form: declared fields, two matches
 │   ├── dep_graph.rs  # Pure dependency-graph model (topological levels, unblocked nodes)
+│   ├── file_browser.rs # The `b` overlay's model: file tree, fuzzy filter, read-only viewer (pure)
 │   ├── help.rs       # The `?` overlay's binding table (declared)
 │   ├── input.rs      # InputMode enum
 │   ├── serve_control.rs # The `W` overlay: run `agtx serve` as a child, manage devices
@@ -122,6 +123,7 @@ Backlog → Planning → Running → Review → Done
 - **Planning**: Creates git worktree at `{worktree_dir}/{slug}` (default `.agtx/worktrees/{slug}`), copies files, runs init script, deploys skills, starts agent.
 - **Running**: Agent implementing. **Review**: optionally create PR; tmux window stays open; can resume. **Done**: cleanup worktree + tmux window (branch kept locally), runs `cleanup_script` first.
 - Backlog can skip to Running (`M`); Running can go back to Planning (`r`).
+- **Archiving Done tasks** — `x` on a Done card archives instead of deleting; `X` in the Done column archives every Done card shown (one confirmation). A DB flag only (`Task::archived_at`, written only by `Database::archive_tasks`, never by `update_task`): the row stays for references, dependencies and history; nothing on disk is touched (worktree and window are already gone). Rules in `db::archive_selection`/`archive_all`: only Done; a Done child of an open epic is refused (its lane counts it; it goes with the epic); archiving a Done epic takes its children. No restore UI yet (`Database::unarchive_task`).
 
 **Removing a worktree** — `RealGitOps::remove_worktree` (`git/operations.rs`); all cleanup paths (Review→Done, force-move, delete `x`) go through it on a background thread. Refuses a main working tree (no-op `Ok`); `is_main_working_tree` checks the toplevel (`--show-toplevel`), not just the git dir. A failed removal prunes (`git worktree prune`) and returns `Err`. `delete_task_resources` removes the worktree independently of a branch; `delete_branch` (`git branch -D`) stays paired with having had a worktree.
 
@@ -260,6 +262,7 @@ startup → background thread → curl api.github.com/…/releases/latest
 - **Upstream**: `branch.<base>.remote` + `<base>@{u}` (remote name from config, not split from the ref — names may contain `/`), else `origin/<base>`, else `Skipped("no remote")`.
 - **Non-interactive**: `GIT_TERMINAL_PROMPT=0`, `ssh -o BatchMode=yes` (unless `GIT_SSH_COMMAND` is set), null stdin — a fetch wanting a password fails instead of hanging a thread.
 - **Task worktrees are never touched** (`/agtx:merge-conflicts` owns them). No automatic sync, no MCP tool. Closing the overlay mid-run hides it; the run finishes and posts a summary to the header; `F` shows it again (never two runs at once).
+- **`F` works with the sidebar focused too** — the board follows the sidebar cursor, so a workspace row syncs every repo, a repo row only that one. **The overlay scrolls** (a workspace may list more repos than the terminal has lines): a progress line (`SyncPopup::progress`) and the keys stay on screen, rows are one line each (cut, never wrapped), `row_window` clamps `scroll` and the renderer records `max_scroll` (a `Cell`, as `help_max_scroll`).
 
 ### Serving the Board to a Phone
 `agtx serve` (feature = `serve`) is the MCP server re-exposed over HTTP with a PWA — talks to SQLite/tmux/git, never to `App`. `W` runs it as a child and shows the pairing QR.
@@ -436,10 +439,12 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `+`/`=` / `-` | Raise / lower the selected task's priority (`P0` urgent … `P3` low) |
 | `o` | Create new task |
 | `Enter` | Open task popup (tmux view) / Edit task (backlog) |
-| `x` | Delete task (with confirmation) |
+| `x` | Delete task (with confirmation); on a Done card, archive it |
+| `X` | Done column: archive every Done task (with confirmation) |
 | `Ctrl+f` | Open the task popup fullscreen; press again to return |
 | `d` | Show git diff for task |
 | `D` | Open dependency-graph overlay |
+| `b` | Browse the repo's files, read-only (also from the sidebar) |
 | `m` | Move task forward (advance workflow) |
 | `M` | Move Backlog task straight to Running |
 | `R` | Start research for a Backlog task (in place) |
@@ -447,7 +452,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `z` | Collapse / expand the selected epic's lane |
 | `r` | Resume: Review → Running, or Running → Planning |
 | `p` | Cyclic plugins only: Review → Planning (next phase) |
-| `/` | Search tasks (jumps to and opens task) |
+| `/` | Search tasks by title, description (substring) or id prefix (≥4 chars); jumps to and opens task |
 | `P` | Select workflow plugin |
 | `,` | Open the config editor |
 | `?` | Show every binding (help overlay) |
@@ -459,6 +464,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `J` | Sidebar, on a workspace's repo row: join that repo's own board into the workspace (asks first) |
 | `x` | Sidebar, on a workspace's repo row: remove that repo from the workspace board (asks first; config only) |
 | `a` | Sidebar, on a workspace's rows: add an undeclared child repo to the workspace board |
+| `L` | Sidebar: show the row's repo history — last 20 commits on its current branch (a workspace row only if it is itself a git toplevel) |
 | `q` | Quit |
 
 ### Dashboard Mode (`agtx -g`, or launched outside a git repo)
@@ -468,6 +474,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `n` | Adopt the current directory as a project (must be a git repo) and open it |
 | `j/k` or arrows | Navigate the project list |
 | `Enter` | Open the selected project |
+| `L` | Show the selected project's recent commits (read-only popup) |
 | `Esc` | Close the project list |
 | `q` | Quit |
 
@@ -480,6 +487,24 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `c` | Clear marks |
 | `Enter` | Batch-move marked (or selected) unblocked tasks forward |
 | `Esc` or `q` | Close |
+
+### File Browser (`b`)
+Read-only tree of the repository's files with a viewer for one file. `src/tui/file_browser.rs` is the pure model (tree build, navigation, filter, `view_from_bytes`); `app.rs` holds the glue (`open_file_browser`, `handle_file_browser_key`, `draw_file_browser`).
+
+- **Which repository** — `file_browser_root`: a single-repo project → the board root; a workspace → the sidebar's repo row (`repo_filter`), else the workspace's first discovered repo, else a warning (the workspace root is not a git toplevel and is never listed). Works from the board and with the sidebar focused.
+- **Source** — `GitOperations::list_files` (`git ls-files --cached --others --exclude-standard`), so gitignored files are absent. An empty listing warns instead of opening.
+- **Viewer guards** — a file over `MAX_VIEW_BYTES` (2 MiB) is not read; a NUL in the first 8 KiB marks it binary; at most `MAX_VIEW_LINES` lines. Tabs expand to 4 columns, other control characters (`\r`, escapes) are dropped. Every refusal is a note in the viewer.
+- **Key ownership** — while the filter is being typed it owns printable keys and `Esc` (Ctrl/Alt chords are not text); the viewer reads `scroll_action_for` before its own keys.
+
+| Key | Action |
+|-----|--------|
+| `j/k` or arrows | Move through the tree |
+| `l` / `h` (or →/←) | Open / close a folder; `h` on a file goes to its folder |
+| `Enter` | Toggle a folder, or view a file |
+| `/` | Filter by fuzzy path match (`Esc` while typing cancels; `Esc` after `Enter` clears it, keeping the chosen row) |
+| `g/G`, `C-d/u`, `PageDown/Up` | Top / bottom, page |
+| `h` / `Esc` in the viewer | Back to the tree |
+| `q` | Close |
 
 ### Task Popup (tmux view)
 | Key | Action |
@@ -561,6 +586,8 @@ Flow: **Title → Epic → Repo → Agent → Plugin → Prompt**. Repo appears 
 ### Database
 SQLite via `rusqlite` (`bundled`). Migrations via `ALTER TABLE ... ADD COLUMN` (ignores errors if column exists). DateTime as RFC3339 strings.
 
+**Two task readers** — `get_board_tasks` (archived rows skipped) feeds anything that shows or reports the board: `refresh_tasks`, the dependency graph, MCP `list_tasks`/`wait_for_board_change`, the phone; `get_tasks_by_status` skips archived too. `get_all_tasks` is every row, for whole-database work (join import, repo task counts, `complete_finished_epics`). `get_task` by id sees archived rows (MCP `get_task` adds `archived: true`).
+
 ### The Event Loop
 `App::run` **blocks** on one `mpsc` channel two threads feed, and draws only when something changed.
 
@@ -612,7 +639,7 @@ An **epic** is a task row with `kind = epic` (`TaskKind`); a child points at it 
 - **The parent is not a dependency** — `deps_satisfied` reads `referenced_tasks` only (an epic never reaches Review).
 - **Auto-Done** — `complete_finished_epics` runs at the start of `refresh_tasks`: an epic whose children are non-empty and all Done is persisted Done first (no re-entry), then cleaned up on a thread (`cleanup_task_resources` archives `.agtx/`, removes the worktree) and its branch deleted (`git branch -D`; never pushed or merged). No PR or uncommitted-changes prompt — the epic branch holds research scaffolding only.
 - **Delete** — deleting an epic detaches its children (`Database::detach_children`); the confirmation says so.
-- **Lanes** — `BoardState` derives lanes from `tasks` on every read (`lanes()`): each epic that is not Done and has ≥1 child heads a lane (board order: priority, then position), the default lane is last. The epic itself is the lane header, not a card (`LaneSlot::Header`); a Done epic's children are hidden; an unsplit epic is a card with a `◆` badge. `selected_lane` is an epic id (stable across reloads; `set_tasks` falls back to the default lane), `header_focused` puts the cursor on the epic, `collapsed` folds a lane to its header. `tasks_in_column` means the *selected lane's* cell, so a board with no epic lanes behaves exactly as before and draws through the old path. `draw_lanes` draws column headers once, then each lane (header line + cards), scrolled to keep the cursor visible. The PWA groups each column's cards under a heading per epic (`epicLanes`/`groupedCards` in `web/app.js`); no split from the phone.
+- **Lanes** — `BoardState` derives lanes from `tasks` on every read (`lanes()`): each epic that is not Done and has ≥1 child heads a lane (board order: priority, then position), the default lane is last. The epic itself is the lane header, not a card (`LaneSlot::Header`), and the header carries its session's phase status (same `phase_label` as a card; `session open` until the first poll); a Done epic's children are hidden; an unsplit epic is a card with a `◆` badge. `selected_lane` is an epic id (stable across reloads; `set_tasks` falls back to the default lane), `header_focused` puts the cursor on the epic, `collapsed` folds a lane to its header. `tasks_in_column` means the *selected lane's* cell, so a board with no epic lanes behaves exactly as before and draws through the old path. `draw_lanes` draws column headers once, then each lane (header line + cards), scrolled to keep the cursor visible. The PWA groups each column's cards under a heading per epic (`epicLanes`/`groupedCards` in `web/app.js`, heading carries `phaseGlyph`); no split from the phone.
 
 ### Task Priority & Order
 `Task::priority` (`TaskPriority`: none/low/medium/high/urgent, stored 0-4, card badge `P3`…`P0`) sorts first; `Task::position` (manual, ascending; starts as creation millis, migration backfills from `created_at`) breaks ties. Every task query uses one `TASK_ORDER` (`priority DESC, position ASC, created_at ASC`) in `src/db/schema.rs`, so the board, epic lanes, MCP `list_tasks`, the phone and the `D` overlay's per-level node order (batch-move queue order) agree without sorting. `position` is written only by `insert_task` and `Database::swap_positions` (`J`/`K`, via `BoardState::neighbour_in_cell`, never across a priority level) — never by `update_task`, so a stale copy cannot undo a reorder. `priority` likewise: written only by `insert_task` and `Database::set_priority` (`+`/`-`, MCP `update_task`), never by `update_task`. MCP: `priority` on `create_task`/`create_tasks_batch`/`update_task` (a priority-only update is allowed in any status); `create_tasks_batch` offsets positions by index to keep batch order. The orchestrator still never starts Backlog tasks.

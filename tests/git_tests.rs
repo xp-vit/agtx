@@ -1120,6 +1120,43 @@ fn a_branch_with_commits_still_merges() {
     );
 }
 
+#[test]
+fn log_lists_the_current_branch_newest_first() {
+    let repo = setup_git_repo();
+    std::fs::write(repo.path().join("a.txt"), "a").unwrap();
+    Command::new("git")
+        .current_dir(repo.path())
+        .args(["add", "."])
+        .output()
+        .unwrap();
+    Command::new("git")
+        .current_dir(repo.path())
+        .args(["commit", "-m", "Second commit"])
+        .output()
+        .unwrap();
+
+    let log = RealGitOps.log(repo.path(), 20);
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0].ends_with("Second commit"), "{log}");
+    assert!(lines[0].contains("HEAD -> main"), "{log}");
+    assert!(lines[1].ends_with("Initial commit"), "{log}");
+
+    assert_eq!(RealGitOps.log(repo.path(), 1).lines().count(), 1);
+}
+
+#[test]
+fn log_explains_a_repository_with_no_commits() {
+    let dir = TempDir::new().unwrap();
+    Command::new("git")
+        .current_dir(dir.path())
+        .args(["init"])
+        .output()
+        .unwrap();
+    let log = RealGitOps.log(dir.path(), 20);
+    assert!(!log.trim().is_empty());
+}
+
 // =============================================================================
 // sync_repo — fetch and fast-forward the base branch
 // =============================================================================

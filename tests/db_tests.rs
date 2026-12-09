@@ -1389,3 +1389,194 @@ fn an_old_database_gains_priority_and_position() {
     let order: Vec<String> = db.get_all_tasks().unwrap().into_iter().map(|t| t.id).collect();
     assert_eq!(order, vec!["early", "late"]);
 }
+
+// === Archiving ===
+
+#[cfg(feature = "test-mocks")]
+fn done_task(db: &Database, title: &str) -> Task {
+    let mut t = Task::new(title, "claude", "p");
+    db.create_task(&t).unwrap();
+    t.status = TaskStatus::Done;
+    db.update_task(&t).unwrap();
+    db.get_task(&t.id).unwrap().unwrap()
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn archived_task_leaves_board_reads_but_keeps_its_row() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let done = done_task(&db, "shipped");
+    let other = done_task(&db, "also shipped");
+
+    assert_eq!(db.archive_tasks(std::slice::from_ref(&done.id)).unwrap(), 1);
+
+    let board: Vec<String> = db.get_board_tasks().unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(board, vec![other.id.clone()]);
+    let by_status: Vec<String> = db
+        .get_tasks_by_status(TaskStatus::Done)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(by_status, vec![other.id.clone()]);
+    assert_eq!(db.get_all_tasks().unwrap().len(), 2);
+    let row = db.get_task(&done.id).unwrap().unwrap();
+    assert!(row.is_archived());
+
+    db.unarchive_task(&done.id).unwrap();
+    assert_eq!(db.get_board_tasks().unwrap().len(), 2);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn archive_refuses_a_task_that_is_not_done() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let t = Task::new("running", "claude", "p");
+    db.create_task(&t).unwrap();
+    assert_eq!(db.archive_tasks(std::slice::from_ref(&t.id)).unwrap(), 0);
+    assert!(!db.get_task(&t.id).unwrap().unwrap().is_archived());
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn archive_counts_only_rows_it_changed() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let done = done_task(&db, "shipped");
+    let ids = vec![done.id.clone(), done.id.clone(), "missing".to_string()];
+    assert_eq!(db.archive_tasks(&ids).unwrap(), 1);
+    assert_eq!(db.archive_tasks(&ids).unwrap(), 0);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn update_task_with_a_stale_copy_does_not_unarchive() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let stale = done_task(&db, "shipped");
+    db.archive_tasks(std::slice::from_ref(&stale.id)).unwrap();
+    db.update_task(&stale).unwrap();
+    assert!(db.get_task(&stale.id).unwrap().unwrap().is_archived());
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn import_carries_archived_at() {
+    let mut src = Database::open_in_memory_project().unwrap();
+    let done = done_task(&src, "shipped");
+    src.archive_tasks(std::slice::from_ref(&done.id)).unwrap();
+    let rows = src.get_all_tasks().unwrap();
+
+    let mut dst = Database::open_in_memory_project().unwrap();
+    dst.import_tasks(&rows).unwrap();
+    assert!(dst.get_task(&done.id).unwrap().unwrap().is_archived());
+    assert!(dst.get_board_tasks().unwrap().is_empty());
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn archived_dependency_still_satisfies() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let dep = done_task(&db, "dep");
+    db.archive_tasks(std::slice::from_ref(&dep.id)).unwrap();
+    let mut t = Task::new("next", "claude", "p");
+    t.referenced_tasks = Some(dep.id.clone());
+    db.create_task(&t).unwrap();
+    assert!(db.deps_satisfied(&t));
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn migration_adds_archived_at_to_an_old_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+                status TEXT NOT NULL DEFAULT 'backlog', agent TEXT NOT NULL,
+                project_id TEXT NOT NULL, session_name TEXT, worktree_path TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks (id, title, status, agent, project_id, created_at, updated_at)
+             VALUES ('t1', 'old', 'done', 'claude', 'p',
+                     '2024-01-01T00:00:00+00:00', '2024-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+    let mut db = Database::open_project_at_path(&path).unwrap();
+    assert!(!db.get_task("t1").unwrap().unwrap().is_archived());
+    assert_eq!(db.archive_tasks(&["t1".to_string()]).unwrap(), 1);
+    assert!(db.get_board_tasks().unwrap().is_empty());
+}
+
+// === archive_selection / archive_all ===
+
+mod archive_rules {
+    use agtx::db::{archive_all, archive_selection, Task, TaskKind, TaskStatus};
+
+    fn task(id: &str, status: TaskStatus, parent: Option<&str>, epic: bool) -> Task {
+        let mut t = Task::new(id, "claude", "p");
+        t.id = id.to_string();
+        t.status = status;
+        t.parent_id = parent.map(str::to_string);
+        if epic {
+            t.kind = TaskKind::Epic;
+        }
+        t
+    }
+
+    #[test]
+    fn plain_done_task_is_archivable_alone() {
+        let tasks = vec![task("a", TaskStatus::Done, None, false)];
+        assert_eq!(archive_selection(&tasks, "a").unwrap(), vec!["a"]);
+    }
+
+    #[test]
+    fn task_not_done_is_refused() {
+        let tasks = vec![task("a", TaskStatus::Review, None, false)];
+        assert!(archive_selection(&tasks, "a").is_err());
+        assert!(archive_all(&tasks, ["a"]).is_empty());
+    }
+
+    #[test]
+    fn done_child_of_open_epic_is_refused_and_skipped() {
+        let tasks = vec![
+            task("e", TaskStatus::Backlog, None, true),
+            task("c", TaskStatus::Done, Some("e"), false),
+            task("x", TaskStatus::Done, None, false),
+        ];
+        let err = archive_selection(&tasks, "c").unwrap_err();
+        assert!(err.contains("open epic"), "{err}");
+        assert_eq!(archive_all(&tasks, ["c", "x"]), vec!["x"]);
+    }
+
+    #[test]
+    fn done_epic_takes_its_children() {
+        let tasks = vec![
+            task("e", TaskStatus::Done, None, true),
+            task("c1", TaskStatus::Done, Some("e"), false),
+            task("c2", TaskStatus::Done, Some("e"), false),
+        ];
+        assert_eq!(archive_selection(&tasks, "e").unwrap(), vec!["e", "c1", "c2"]);
+        // A child named again in bulk is not listed twice.
+        assert_eq!(archive_all(&tasks, ["e", "c1", "c2"]), vec!["e", "c1", "c2"]);
+    }
+
+    #[test]
+    fn done_epic_leaves_an_open_child_behind() {
+        let tasks = vec![
+            task("e", TaskStatus::Done, None, true),
+            task("c1", TaskStatus::Done, Some("e"), false),
+            task("c2", TaskStatus::Running, Some("e"), false),
+        ];
+        assert_eq!(archive_selection(&tasks, "e").unwrap(), vec!["e", "c1"]);
+    }
+
+    #[test]
+    fn done_child_of_done_epic_is_archivable() {
+        let tasks = vec![
+            task("e", TaskStatus::Done, None, true),
+            task("c", TaskStatus::Done, Some("e"), false),
+        ];
+        assert_eq!(archive_selection(&tasks, "c").unwrap(), vec!["c"]);
+    }
+}

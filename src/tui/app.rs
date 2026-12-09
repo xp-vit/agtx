@@ -31,6 +31,7 @@ use crate::AppMode;
 
 use super::board::BoardState;
 use super::config_editor::{ConfigEditor, EditorAction, FieldKind};
+use super::file_browser::{self, FileBrowser};
 use super::help;
 use super::shell_popup::{self, ShellPopup};
 use super::text_input::TextInput;
@@ -90,14 +91,64 @@ impl SidebarRow {
 fn sidebar_footer_text(row: SidebarRow) -> &'static str {
     match row {
         SidebarRow::Project => {
-            "[j/k] navigate  [Enter] board  [E] active task  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [E] active task  [L] log  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Workspace => {
-            "[j/k] navigate  [Enter] board  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Repo => {
-            "[j/k] navigate  [Enter] board  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
         }
+    }
+}
+
+/// How many commits `L` shows for a repository.
+const REPO_HISTORY_COMMITS: usize = 20;
+
+/// A piece of one `git log --oneline --decorate` line, for colouring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryPart {
+    Hash,
+    Refs,
+    Subject,
+}
+
+/// Split `abc1234 (HEAD -> main, tag: v1) subject` into hash, ref names and
+/// subject. The ref group is only recognised directly after the hash, so a
+/// subject that merely contains parentheses stays one piece. Concatenating the
+/// parts gives back the line.
+fn history_line_parts(line: &str) -> Vec<(HistoryPart, &str)> {
+    let Some(space) = line.find(' ') else {
+        return vec![(HistoryPart::Hash, line)];
+    };
+    let (hash, rest) = line.split_at(space);
+    let mut parts = vec![(HistoryPart::Hash, hash)];
+    if rest.starts_with(" (") {
+        if let Some(close) = rest.find(") ").map(|i| i + 1).or_else(|| {
+            rest.ends_with(')').then_some(rest.len())
+        }) {
+            let (refs, subject) = rest.split_at(close);
+            parts.push((HistoryPart::Refs, refs));
+            if !subject.is_empty() {
+                parts.push((HistoryPart::Subject, subject));
+            }
+            return parts;
+        }
+    }
+    parts.push((HistoryPart::Subject, rest));
+    parts
+}
+
+/// The repository whose history `L` shows for a project-list row: the
+/// project itself, a workspace repo beneath its workspace, or a workspace
+/// directory only when it is itself the top of a git repository (not merely
+/// inside one, which would show an unrelated parent's history).
+fn history_repo_dir(project: &ProjectInfo) -> Option<PathBuf> {
+    let root = PathBuf::from(&project.path);
+    match &project.kind {
+        ProjectKind::Project => Some(root),
+        ProjectKind::Repo(rel) => Some(root.join(rel)),
+        ProjectKind::Workspace => crate::git::is_git_toplevel(&root).then_some(root),
     }
 }
 
@@ -131,7 +182,7 @@ fn build_footer_text(
                         "[o] new  [Enter] open{fullscreen}  ·  [r] resume  [p] next phase  [m] done  ·  [?] help  [q] quit"
                     ),
                     3 => format!("[o] new  [Enter] open{fullscreen}  [d] diff  ·  [r] back  [m] move  ·  [?] help  [q] quit"),
-                    _ => "[o] new  [Enter] open  [x] delete  ·  [?] help  [q] quit".to_string(),
+                    _ => "[o] new  [Enter] open  [x] archive  [X] archive all  ·  [?] help  [q] quit".to_string(),
                 }
             };
             with_sync_hint(&text, workspace)
@@ -425,6 +476,8 @@ struct AppState {
     pr_confirm_popup: Option<PrConfirmPopup>,
     // Git diff popup
     diff_popup: Option<DiffPopup>,
+    // `b`: the repo's files, read-only
+    file_browser: Option<FileBrowser>,
     // Channel for receiving PR description generation results
     pr_generation_rx: Option<mpsc::Receiver<(String, String)>>,
     /// Starts dictation recordings (injectable for testing). See `crate::voice`.
@@ -445,6 +498,8 @@ struct AppState {
     skip_move_confirm: bool,
     // Confirmation popup for deleting a task
     delete_confirm_popup: Option<DeleteConfirmPopup>,
+    // Confirmation popup for archiving Done tasks
+    archive_confirm_popup: Option<ArchiveConfirmPopup>,
     // Confirmation popup for asking if user wants to create PR when moving to Review
     review_confirm_popup: Option<ReviewConfirmPopup>,
     // Trust-on-first-use confirmation popup
@@ -746,10 +801,20 @@ enum PrCreationStatus {
     Error,
 }
 
-/// State for git diff popup
+/// What a `DiffPopup` shows: it sets the title and how lines are coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextPopupKind {
+    /// A task's diff (`d`).
+    Diff,
+    /// A repository's recent commits (`L` on a project list).
+    History,
+}
+
+/// A read-only, scrollable text popup: a task's diff or a repo's history.
 #[derive(Debug, Clone)]
 struct DiffPopup {
-    task_title: String,
+    kind: TextPopupKind,
+    title: String,
     diff_content: String,
     scroll_offset: usize,
 }
@@ -758,8 +823,25 @@ struct DiffPopup {
 #[derive(Debug, Clone)]
 struct TaskSearchState {
     query: String,
-    matches: Vec<(String, String, TaskStatus)>, // (id, title, status)
+    matches: Vec<TaskMatch>,
     selected: usize,
+}
+
+/// Which part of a task a search query matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskMatchVia {
+    Title,
+    Description,
+    Id,
+}
+
+/// One task search result.
+#[derive(Debug, Clone)]
+struct TaskMatch {
+    id: String,
+    title: String,
+    status: TaskStatus,
+    via: TaskMatchVia,
 }
 
 /// State for PR creation confirmation popup
@@ -903,6 +985,15 @@ struct DeleteConfirmPopup {
     child_count: usize,
 }
 
+/// State for the archive confirmation: `x` on a Done card, or `X` in Done.
+#[derive(Debug, Clone)]
+struct ArchiveConfirmPopup {
+    /// Every row the archive takes, an epic's children included.
+    ids: Vec<String>,
+    /// What the popup names: the task's title, or "N Done tasks".
+    label: String,
+}
+
 /// Confirmation before joining a repository's own board into its workspace.
 /// Holds only what was checked when it opened; the join re-checks everything.
 #[derive(Debug, Clone)]
@@ -1018,6 +1109,18 @@ impl AppState {
     /// wizard asks about input mode.
     fn wizard_step(&self) -> Option<WizardStep> {
         self.wizard.as_ref().map(|w| w.step())
+    }
+}
+
+/// A phase status as the board words it: a task card's footer and an epic's
+/// lane header use the same label.
+fn phase_label(status: PhaseStatus) -> &'static str {
+    match status {
+        PhaseStatus::Ready => "✓ Ready",
+        PhaseStatus::Working => "● Working",
+        PhaseStatus::Blocked => "? Blocked",
+        PhaseStatus::Idle => "Ⅱ Idle",
+        PhaseStatus::Exited => "× Exited",
     }
 }
 
@@ -1200,6 +1303,7 @@ impl App {
                 task_search: None,
                 pr_confirm_popup: None,
                 diff_popup: None,
+                file_browser: None,
                 pr_generation_rx: None,
                 voice_engine: Arc::new(crate::voice::SystemVoice),
                 voice_hold: crate::voice::hold::HoldDetector::new(),
@@ -1211,6 +1315,7 @@ impl App {
                 move_confirm_popup: None,
                 skip_move_confirm: false,
                 delete_confirm_popup: None,
+                archive_confirm_popup: None,
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
@@ -1468,6 +1573,7 @@ impl App {
                 task_search: None,
                 pr_confirm_popup: None,
                 diff_popup: None,
+                file_browser: None,
                 pr_generation_rx: None,
                 voice_engine: Arc::new(crate::voice::SystemVoice),
                 voice_hold: crate::voice::hold::HoldDetector::new(),
@@ -1479,6 +1585,7 @@ impl App {
                 move_confirm_popup: None,
                 skip_move_confirm: false,
                 delete_confirm_popup: None,
+                archive_confirm_popup: None,
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
@@ -2193,7 +2300,11 @@ impl App {
             .and_then(|t| t.plugin.as_ref())
             .and_then(|name| WorkflowPlugin::load(name, state.project_path.as_deref()).ok())
             .is_some_and(|p| p.cyclic);
-        let epic_focused = state.board.selected_task().is_some_and(|t| t.is_epic());
+        // A Done epic only archives: it gets the Done column's footer.
+        let epic_focused = state
+            .board
+            .selected_task()
+            .is_some_and(|t| t.is_epic() && t.status != TaskStatus::Done);
         let board_footer =
             if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused {
                 with_sync_hint(EPIC_FOOTER, state.workspace.is_some())
@@ -2457,7 +2568,8 @@ impl App {
                 .matches
                 .iter()
                 .enumerate()
-                .map(|(i, (_, title, status))| {
+                .map(|(i, m)| {
+                    let (title, status) = (&m.title, &m.status);
                     let is_selected = i == search.selected;
                     let style = if is_selected {
                         Style::default().bg(selected_color).fg(Color::Black)
@@ -2473,7 +2585,23 @@ impl App {
                         TaskStatus::Done => "✅",
                     };
 
-                    ListItem::new(format!(" {} {} ", status_icon, title)).style(style)
+                    // A hit outside the title says where it came from, so a
+                    // result whose title looks unrelated is explained.
+                    let via = match m.via {
+                        TaskMatchVia::Title => "",
+                        TaskMatchVia::Description => "· in description ",
+                        TaskMatchVia::Id => "· id ",
+                    };
+                    let via_style = if is_selected {
+                        style
+                    } else {
+                        Style::default().fg(hex_to_color(&state.config.theme.color_dimmed))
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!(" {} {} ", status_icon, title), style),
+                        Span::styled(via, via_style),
+                    ]))
+                    .style(style)
                 })
                 .collect();
 
@@ -2790,6 +2918,32 @@ impl App {
             let text = format!(
                 "Are you sure you want to delete:\n\n\"{}\"\n\nThis will also remove the worktree and tmux session.{}\n\n[y] Yes, delete    [n/Esc] Cancel",
                 popup.task_title, children_note
+            );
+            let content = Paragraph::new(text)
+                .style(Style::default().fg(Color::White))
+                .alignment(ratatui::layout::Alignment::Center)
+                .wrap(Wrap { trim: false });
+            frame.render_widget(content, inner);
+        }
+
+        // Archive confirmation popup
+        if let Some(ref popup) = state.archive_confirm_popup {
+            let popup_area = centered_rect(50, 25, area);
+            frame.render_widget(Clear, popup_area);
+
+            let main_block = Block::default()
+                .title(" Archive? ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow));
+            frame.render_widget(main_block, popup_area);
+
+            let inner = popup_area.inner(ratatui::layout::Margin {
+                horizontal: 2,
+                vertical: 2,
+            });
+            let text = format!(
+                "Archive {}?\n\nArchived tasks leave the board; the rows are kept for references and history.\n\n[y] Yes, archive    [n/Esc] Cancel",
+                popup.label
             );
             let content = Paragraph::new(text)
                 .style(Style::default().fg(Color::White))
@@ -3187,70 +3341,13 @@ impl App {
             draw_config_editor(state, editor, frame, area);
         }
 
-        // Git diff popup
+        // Git diff / history popup
         if let Some(ref popup) = state.diff_popup {
-            let popup_area = centered_rect(80, 80, area);
-            frame.render_widget(Clear, popup_area);
+            Self::draw_diff_popup(state, popup, frame, area);
+        }
 
-            let popup_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1), // Title bar
-                    Constraint::Min(0),    // Diff content
-                    Constraint::Length(1), // Footer
-                ])
-                .split(popup_area);
-
-            // Title bar
-            let title = format!(" Diff: {} ", popup.task_title);
-            let title_bar = Paragraph::new(title).style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(hex_to_color(&state.config.theme.color_popup_header)),
-            );
-            frame.render_widget(title_bar, popup_chunks[0]);
-
-            // Diff content with syntax highlighting
-            let lines: Vec<Line> = popup
-                .diff_content
-                .lines()
-                .skip(popup.scroll_offset)
-                .take(popup_chunks[1].height.saturating_sub(2) as usize)
-                .map(|line| {
-                    let style = if line.starts_with('+') && !line.starts_with("+++") {
-                        Style::default().fg(Color::Green)
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        Style::default().fg(Color::Red)
-                    } else if line.starts_with("@@") {
-                        Style::default().fg(Color::Cyan)
-                    } else if line.starts_with("diff ") || line.starts_with("index ") {
-                        Style::default().fg(hex_to_color(&state.config.theme.color_selected))
-                    } else {
-                        Style::default().fg(Color::White)
-                    };
-                    Line::from(Span::styled(line, style))
-                })
-                .collect();
-
-            let diff_content =
-                Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(
-                    Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
-                ));
-            frame.render_widget(diff_content, popup_chunks[1]);
-
-            // Footer with scroll info
-            let total_lines = popup.diff_content.lines().count();
-            let footer_text = format!(
-                " [j/k] scroll  [d/u] page  [g/G] top/bottom  [q/Esc] close  ({}/{}) ",
-                popup.scroll_offset + 1,
-                total_lines
-            );
-            let footer = Paragraph::new(footer_text).style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(hex_to_color(&state.config.theme.color_dimmed)),
-            );
-            frame.render_widget(footer, popup_chunks[2]);
+        if let Some(ref browser) = state.file_browser {
+            draw_file_browser(state, browser, frame, area);
         }
 
         // Dependency-graph overlay
@@ -3681,19 +3778,27 @@ impl App {
                             .filter(|t| t.parent_id.as_deref() == Some(id))
                             .collect();
                         let progress = crate::db::EpicProgress::of(&children);
+                        // The epic is a header, not a card, so its research or
+                        // split session's phase status is drawn here; before the
+                        // first poll lands, only that a session exists is known.
                         let session = epic.is_some_and(|e| e.session_name.is_some());
+                        let suffix = match state.phase_status_cache.get(id) {
+                            Some((status, _)) => format!("  \u{00b7} {}", phase_label(*status)),
+                            None if session => "  \u{00b7} session open".to_string(),
+                            None => String::new(),
+                        };
                         format!(
                             " {} \u{25c6} {}  {}/{} done{}",
                             if open { "\u{25be}" } else { "\u{25b8}" },
                             epic.map_or("", |e| e.title.as_str()),
                             progress.done,
                             progress.total,
-                            if session { "  \u{00b7} session open" } else { "" },
+                            suffix,
                         )
                     }
                     None => " no epic".to_string(),
                 };
-                let used = label.chars().count() + 1;
+                let used = Span::raw(label.as_str()).width() + 1;
                 let rule = "\u{2500}".repeat((viewport.width as usize).saturating_sub(used));
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
@@ -4015,13 +4120,7 @@ impl App {
                 }
                 None => Style::default().fg(Color::White),
             };
-            let phase_label = phase_status.map(|(status, _)| match status {
-                PhaseStatus::Ready => "✓ Ready",
-                PhaseStatus::Working => "● Working",
-                PhaseStatus::Blocked => "? Blocked",
-                PhaseStatus::Idle => "Ⅱ Idle",
-                PhaseStatus::Exited => "× Exited",
-            });
+            let phase_label = phase_status.map(|(status, _)| phase_label(*status));
             let mut markers = Vec::new();
             // Relation to the selected card first, then the counts.
             match deps.highlight {
@@ -4203,6 +4302,90 @@ impl App {
         );
     }
 
+    /// Draw the diff / history popup. Called from both the board and the
+    /// dashboard, since `L` opens it from either project list.
+    fn draw_diff_popup(state: &AppState, popup: &DiffPopup, frame: &mut Frame, area: Rect) {
+        let popup_area = centered_rect(80, 80, area);
+        frame.render_widget(Clear, popup_area);
+
+        let popup_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // Title bar
+                Constraint::Min(0),    // Content
+                Constraint::Length(1), // Footer
+            ])
+            .split(popup_area);
+
+        let label = match popup.kind {
+            TextPopupKind::Diff => "Diff",
+            TextPopupKind::History => "History",
+        };
+        let title = format!(" {}: {} ", label, popup.title);
+        let title_bar = Paragraph::new(title).style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(hex_to_color(&state.config.theme.color_popup_header)),
+        );
+        frame.render_widget(title_bar, popup_chunks[0]);
+
+        let selected = hex_to_color(&state.config.theme.color_selected);
+        let lines: Vec<Line> = popup
+            .diff_content
+            .lines()
+            .skip(popup.scroll_offset)
+            .take(popup_chunks[1].height.saturating_sub(2) as usize)
+            .map(|line| match popup.kind {
+                TextPopupKind::Diff => {
+                    let style = if line.starts_with('+') && !line.starts_with("+++") {
+                        Style::default().fg(Color::Green)
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        Style::default().fg(Color::Red)
+                    } else if line.starts_with("@@") {
+                        Style::default().fg(Color::Cyan)
+                    } else if line.starts_with("diff ") || line.starts_with("index ") {
+                        Style::default().fg(selected)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    Line::from(Span::styled(line, style))
+                }
+                TextPopupKind::History => Line::from(
+                    history_line_parts(line)
+                        .into_iter()
+                        .map(|(part, text)| {
+                            let style = match part {
+                                HistoryPart::Hash => Style::default().fg(selected),
+                                HistoryPart::Refs => Style::default().fg(Color::Cyan),
+                                HistoryPart::Subject => Style::default().fg(Color::White),
+                            };
+                            Span::styled(text, style)
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            })
+            .collect();
+
+        let content =
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(
+                Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
+            ));
+        frame.render_widget(content, popup_chunks[1]);
+
+        let total_lines = popup.diff_content.lines().count();
+        let footer_text = format!(
+            " [j/k] scroll  [d/u] page  [g/G] top/bottom  [q/Esc] close  ({}/{}) ",
+            popup.scroll_offset + 1,
+            total_lines
+        );
+        let footer = Paragraph::new(footer_text).style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(hex_to_color(&state.config.theme.color_dimmed)),
+        );
+        frame.render_widget(footer, popup_chunks[2]);
+    }
+
     fn draw_dashboard(state: &AppState, frame: &mut Frame, area: Rect) {
         let dimmed_color = hex_to_color(&state.config.theme.color_dimmed);
         let selected_color = hex_to_color(&state.config.theme.color_selected);
@@ -4284,7 +4467,7 @@ impl App {
 
             let list = List::new(items).block(
                 Block::default()
-                    .title(" Projects [j/k] navigate [Enter] open [Esc] back ")
+                    .title(" Projects [j/k] navigate [Enter] open [L] log [Esc] back ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(selected_color)),
             );
@@ -4316,16 +4499,30 @@ impl App {
             frame.render_widget(options, chunks[1]);
         }
 
-        // Footer
-        let footer_text = if state.update_available.is_some() {
-            " [p] projects  [n] new project  [u] update  [q] quit "
+        // Footer: a warning takes the line while it lasts, as on the board.
+        let warning = state
+            .warning_message
+            .as_ref()
+            .filter(|(_, created)| created.elapsed() < std::time::Duration::from_secs(5));
+        let footer = if let Some((msg, _)) = warning {
+            Paragraph::new(format!(" {} ", msg))
+                .style(Style::default().fg(Color::Yellow))
+                .block(Block::default().borders(Borders::ALL))
         } else {
-            " [p] projects  [n] new project  [q] quit "
+            let footer_text = if state.update_available.is_some() {
+                " [p] projects  [n] new project  [u] update  [q] quit "
+            } else {
+                " [p] projects  [n] new project  [q] quit "
+            };
+            Paragraph::new(footer_text)
+                .style(Style::default().fg(dimmed_color))
+                .block(Block::default().borders(Borders::ALL))
         };
-        let footer = Paragraph::new(footer_text)
-            .style(Style::default().fg(dimmed_color))
-            .block(Block::default().borders(Borders::ALL));
         frame.render_widget(footer, chunks[2]);
+
+        if let Some(ref popup) = state.diff_popup {
+            Self::draw_diff_popup(state, popup, frame, area);
+        }
     }
 
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
@@ -4354,6 +4551,11 @@ impl App {
         // Handle Delete confirmation popup if open
         if self.state.delete_confirm_popup.is_some() {
             return self.handle_delete_confirm_key(key);
+        }
+
+        // Handle Archive confirmation popup if open
+        if self.state.archive_confirm_popup.is_some() {
+            return self.handle_archive_confirm_key(key);
         }
 
         // Handle Review confirmation popup if open
@@ -4386,6 +4588,10 @@ impl App {
         // Handle diff popup if open
         if self.state.diff_popup.is_some() {
             return self.handle_diff_popup_key(key);
+        }
+
+        if self.state.file_browser.is_some() {
+            return self.handle_file_browser_key(key);
         }
 
         // Handle dependency-graph overlay if open
@@ -4510,6 +4716,22 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     // Cancelled
                     self.state.delete_confirm_popup = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_archive_confirm_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        if let Some(popup) = self.state.archive_confirm_popup.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.state.archive_confirm_popup = None;
+                    self.perform_archive(&popup.ids)?;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.state.archive_confirm_popup = None;
                 }
                 _ => {}
             }
@@ -4843,6 +5065,29 @@ impl App {
             ));
         }
         None
+    }
+
+    /// `L` on a project list (sidebar or dashboard): show the row's recent
+    /// commits in the read-only text popup.
+    fn open_repo_history(&mut self, project: &ProjectInfo) {
+        let Some(dir) = history_repo_dir(project) else {
+            self.state.warning_message = Some((
+                "History works on a repository row".to_string(),
+                Instant::now(),
+            ));
+            return;
+        };
+        let content = self.state.git_ops.log(&dir, REPO_HISTORY_COMMITS);
+        let title = match &project.kind {
+            ProjectKind::Repo(rel) => rel.clone(),
+            _ => project.name.clone(),
+        };
+        self.state.diff_popup = Some(DiffPopup {
+            kind: TextPopupKind::History,
+            title,
+            diff_content: content,
+            scroll_offset: 0,
+        });
     }
 
     /// `x` on a sidebar repo row: offer to take that repository off the
@@ -5550,8 +5795,8 @@ impl App {
             KeyCode::Enter => {
                 // Jump to selected task and open it
                 if let Some(ref search) = self.state.task_search {
-                    if let Some((task_id, _, _)) = search.matches.get(search.selected).cloned() {
-                        self.state.board.select_task_by_id(&task_id);
+                    if let Some(m) = search.matches.get(search.selected).cloned() {
+                        self.state.board.select_task_by_id(&m.id);
                     }
                 }
                 self.state.task_search = None;
@@ -5605,7 +5850,7 @@ impl App {
                     .as_ref()
                     .map(|s| s.query.clone())
                     .unwrap_or_default();
-                let matches = self.get_all_task_matches(&query);
+                let matches = self.task_matches(&query);
                 if let Some(ref mut search) = self.state.task_search {
                     search.matches = matches;
                     search.selected = 0;
@@ -5622,7 +5867,7 @@ impl App {
                     .as_ref()
                     .map(|s| s.query.clone())
                     .unwrap_or_default();
-                let matches = self.get_all_task_matches(&query);
+                let matches = self.task_matches(&query);
                 if let Some(ref mut search) = self.state.task_search {
                     search.matches = matches;
                     search.selected = 0;
@@ -5639,37 +5884,38 @@ impl App {
         Ok(())
     }
 
-    fn get_all_task_matches(&self, query: &str) -> Vec<(String, String, TaskStatus)> {
-        let query_lower = query.to_lowercase();
-
-        let mut matches: Vec<(String, String, TaskStatus, i32)> = self
+    /// The board tasks `query` matches — by title, description or id — best
+    /// first, at most ten.
+    fn task_matches(&self, query: &str) -> Vec<TaskMatch> {
+        let mut scored: Vec<(i32, TaskMatch)> = self
             .state
             .board
             .tasks
             .iter()
             .filter_map(|task| {
-                let title_lower = task.title.to_lowercase();
-                let score = if query.is_empty() {
-                    1
-                } else {
-                    fuzzy_score(&title_lower, &query_lower)
-                };
-
-                if score > 0 {
-                    Some((task.id.clone(), task.title.clone(), task.status, score))
-                } else {
-                    None
-                }
+                task_match_score(task, query).map(|(score, via)| {
+                    (
+                        score,
+                        TaskMatch {
+                            id: task.id.clone(),
+                            title: task.title.clone(),
+                            status: task.status,
+                            via,
+                        },
+                    )
+                })
             })
             .collect();
 
-        // Sort by score (higher is better)
-        matches.sort_by_key(|a| std::cmp::Reverse(a.3));
+        // Stable: equal scores keep board order.
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored.into_iter().take(10).map(|(_, m)| m).collect()
+    }
 
-        matches
+    fn get_all_task_matches(&self, query: &str) -> Vec<(String, String, TaskStatus)> {
+        self.task_matches(query)
             .into_iter()
-            .take(10)
-            .map(|(id, title, status, _)| (id, title, status))
+            .map(|m| (m.id, m.title, m.status))
             .collect()
     }
 
@@ -5873,6 +6119,13 @@ impl App {
                         self.state.sidebar_visible = false;
                     }
                 }
+                KeyCode::Char('L') => {
+                    if let Some(project) =
+                        self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.open_repo_history(&project);
+                    }
+                }
                 KeyCode::Esc => {
                     self.state.show_project_list = false;
                 }
@@ -5992,6 +6245,19 @@ impl App {
                         self.open_repo_add(&project);
                     }
                 }
+                // The footer offers `[F] sync` on every sidebar row. The board
+                // already follows the cursor, so the scope is the selected
+                // row's: a workspace row syncs every repo, a repo row its own.
+                KeyCode::Char('F') => self.start_repo_sync(),
+                KeyCode::Char('L') => {
+                    if let Some(project) =
+                        self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.open_repo_history(&project);
+                    }
+                }
+                // The sidebar cursor already chose the repo (`repo_filter`).
+                KeyCode::Char('b') => self.open_file_browser(),
                 _ => {}
             }
             return Ok(());
@@ -6054,8 +6320,10 @@ impl App {
                 }
             }
             KeyCode::Char('x') => self.delete_selected_task()?,
+            KeyCode::Char('X') => self.archive_all_done()?,
             KeyCode::Char('d') => self.show_task_diff()?,
             KeyCode::Char('D') => self.show_dependency_graph()?,
+            KeyCode::Char('b') => self.open_file_browser(),
             KeyCode::Char('W') => {
                 // `W` and not `R`/`r`: those are start-research and resume.
                 self.state.mobile_popup = Some(crate::tui::serve_control::MobilePopup::new());
@@ -6108,7 +6376,7 @@ impl App {
                 // Open task search
                 self.state.task_search = Some(TaskSearchState {
                     query: String::new(),
-                    matches: self.get_all_task_matches(""),
+                    matches: self.task_matches(""),
                     selected: 0,
                 });
             }
@@ -7523,8 +7791,95 @@ impl App {
         self.state.file_search = None;
     }
 
+    /// The whole board, archived rows excluded and no repo filter applied —
+    /// what archiving reads to find an epic's children or a child's epic.
+    fn unfiltered_board_tasks(&self) -> Vec<Task> {
+        self.state
+            .db
+            .as_ref()
+            .and_then(|db| db.get_board_tasks().ok())
+            .unwrap_or_else(|| self.state.board.tasks.clone())
+    }
+
+    /// `x` on a Done card: archive it (an epic with its children), after a
+    /// confirmation. A Done child of an open epic is refused with the reason.
+    fn archive_selected_task(&mut self, task: &Task) {
+        let board = self.unfiltered_board_tasks();
+        match crate::db::archive_selection(&board, &task.id) {
+            Ok(ids) => {
+                let label = match ids.len() - 1 {
+                    0 => format!("\"{}\"", task.title),
+                    1 => format!("\"{}\" and its 1 child task", task.title),
+                    n => format!("\"{}\" and its {n} child tasks", task.title),
+                };
+                self.state.archive_confirm_popup = Some(ArchiveConfirmPopup { ids, label });
+            }
+            Err(reason) => {
+                self.state.warning_message = Some((reason, Instant::now()));
+            }
+        }
+    }
+
+    /// `X` in the Done column: archive every Done card shown (all lanes),
+    /// skipping Done children of open epics. Elsewhere it does nothing.
+    fn archive_all_done(&mut self) -> Result<()> {
+        let done_column = TaskStatus::columns()
+            .iter()
+            .position(|s| *s == TaskStatus::Done);
+        if Some(self.state.board.selected_column) != done_column {
+            return Ok(());
+        }
+        let board = self.unfiltered_board_tasks();
+        let candidates: Vec<String> = self
+            .state
+            .board
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .map(|t| t.id.clone())
+            .collect();
+        let ids = crate::db::archive_all(&board, candidates.iter().map(String::as_str));
+        if ids.is_empty() {
+            self.state.warning_message =
+                Some(("Nothing to archive".to_string(), Instant::now()));
+            return Ok(());
+        }
+        let label = match ids.len() {
+            1 => "1 Done task".to_string(),
+            n => format!("{n} Done tasks"),
+        };
+        self.state.archive_confirm_popup = Some(ArchiveConfirmPopup { ids, label });
+        Ok(())
+    }
+
+    /// Archive rows: a DB flag only. A Done task's worktree and window are
+    /// already gone, so nothing on disk is touched.
+    fn perform_archive(&mut self, ids: &[String]) -> Result<()> {
+        let Some(db) = self.state.db.as_mut() else {
+            return Ok(());
+        };
+        let archived = db.archive_tasks(ids)?;
+        for id in ids {
+            self.state.stuck_task_notified.remove(id);
+            self.state.stuck_task_idle_since.remove(id);
+            self.state.phase_status_cache.remove(id);
+            self.state.pane_content_hashes.remove(id);
+            self.state.merge_conflict_checked.remove(id);
+        }
+        let message = match archived {
+            1 => "Archived 1 task".to_string(),
+            n => format!("Archived {n} tasks"),
+        };
+        self.state.warning_message = Some((message, Instant::now()));
+        self.refresh_tasks()
+    }
+
     fn delete_selected_task(&mut self) -> Result<()> {
         if let Some(task) = self.state.board.selected_task().cloned() {
+            if task.status == TaskStatus::Done {
+                self.archive_selected_task(&task);
+                return Ok(());
+            }
             // Show confirmation popup
             let child_count = self
                 .state
@@ -7601,10 +7956,179 @@ impl App {
             };
 
             self.state.diff_popup = Some(DiffPopup {
-                task_title: task.title.clone(),
+                kind: TextPopupKind::Diff,
+                title: task.title.clone(),
                 diff_content,
                 scroll_offset: 0,
             });
+        }
+        Ok(())
+    }
+
+    /// The repository `b` browses: the sidebar's repo row on a workspace
+    /// board, else the workspace's first repo; the project itself otherwise.
+    /// A workspace root is not a git toplevel, so it is never listed.
+    fn file_browser_root(&self) -> std::result::Result<(PathBuf, String), String> {
+        let board_root = self.board_root();
+        let Some(ws) = self.state.workspace.as_ref() else {
+            let label = board_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| board_root.display().to_string());
+            return Ok((board_root, label));
+        };
+        let rel = match self.state.repo_filter.as_deref() {
+            Some(rel) => rel.to_string(),
+            None => match ws.repos.first() {
+                Some(repo) => repo.rel.clone(),
+                None => return Err("this workspace lists no repos to browse".to_string()),
+            },
+        };
+        Ok((
+            crate::workspace::task_repo_root(&board_root, Some(&rel)),
+            rel,
+        ))
+    }
+
+    /// `b`: open the file browser on the current repository.
+    fn open_file_browser(&mut self) {
+        let (root, label) = match self.file_browser_root() {
+            Ok(found) => found,
+            Err(msg) => {
+                self.state.warning_message = Some((msg, Instant::now()));
+                return;
+            }
+        };
+        let paths = self.state.git_ops.list_files(&root);
+        if paths.is_empty() {
+            self.state.warning_message =
+                Some((format!("no files to browse in {label}"), Instant::now()));
+            return;
+        }
+        self.state.file_browser = Some(FileBrowser::new(root, label, &paths, fuzzy_score));
+    }
+
+    /// Read the selected file into the viewer. A file too large, unreadable,
+    /// or binary opens with a note in place of its contents.
+    fn open_selected_file(&mut self) {
+        let Some(browser) = self.state.file_browser.as_mut() else {
+            return;
+        };
+        let Some(rel) = browser.selected_file() else {
+            return;
+        };
+        let full = browser.root.join(&rel);
+        let view = match std::fs::metadata(&full) {
+            Err(e) => file_browser::FileView::note_only(&rel, format!("cannot read: {e}")),
+            // A symlink to a FIFO or device would block the UI thread on read.
+            Ok(meta) if !meta.is_file() => {
+                file_browser::FileView::note_only(&rel, "not a regular file — not shown")
+            }
+            Ok(meta) if meta.len() > file_browser::MAX_VIEW_BYTES => {
+                file_browser::FileView::note_only(
+                    &rel,
+                    format!(
+                        "file is {} KiB — larger than {} KiB, not shown",
+                        meta.len() / 1024,
+                        file_browser::MAX_VIEW_BYTES / 1024
+                    ),
+                )
+            }
+            Ok(_) => match std::fs::read(&full) {
+                Ok(bytes) => file_browser::view_from_bytes(&rel, &bytes),
+                Err(e) => file_browser::FileView::note_only(&rel, format!("cannot read: {e}")),
+            },
+        };
+        browser.viewer = Some(view);
+    }
+
+    fn handle_file_browser_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        use crossterm::event::KeyModifiers;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let Some(browser) = self.state.file_browser.as_mut() else {
+            return Ok(());
+        };
+
+        // The viewer: one file's contents.
+        if let Some(view) = browser.viewer.as_mut() {
+            let height = browser.view_height.get();
+            if let Some(action) = scroll_action_for(key) {
+                match action {
+                    PopupScroll::Up(n) => view.scroll_by(-n, height),
+                    PopupScroll::Down(n) => view.scroll_by(n, height),
+                    PopupScroll::Bottom => view.bottom(height),
+                }
+                return Ok(());
+            }
+            match key.code {
+                KeyCode::Char('q') => self.state.file_browser = None,
+                KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => browser.viewer = None,
+                KeyCode::Char('j') | KeyCode::Down => view.scroll_by(1, height),
+                KeyCode::Char('k') | KeyCode::Up => view.scroll_by(-1, height),
+                KeyCode::Char('g') | KeyCode::Home => view.top(),
+                KeyCode::Char('G') | KeyCode::End => view.bottom(height),
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        // Typing into the filter: it owns printable keys and `Esc`.
+        if browser.filter.as_ref().is_some_and(|f| f.typing) {
+            match key.code {
+                KeyCode::Esc => browser.cancel_filter(),
+                KeyCode::Enter => {
+                    if browser.selected_file().is_some() {
+                        browser.stop_typing();
+                        self.open_selected_file();
+                    } else {
+                        browser.stop_typing();
+                    }
+                }
+                KeyCode::Backspace => browser.pop_char(),
+                KeyCode::Down => browser.move_down(),
+                KeyCode::Up => browser.move_up(),
+                KeyCode::Char('n') if ctrl => browser.move_down(),
+                KeyCode::Char('p') if ctrl => browser.move_up(),
+                KeyCode::Char(c) if !ctrl && !alt => browser.push_char(c),
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        // The tree.
+        if let Some(action) = scroll_action_for(key) {
+            match action {
+                PopupScroll::Up(n) => browser.move_by(-(n as isize)),
+                PopupScroll::Down(n) => browser.move_by(n as isize),
+                PopupScroll::Bottom => browser.last(),
+            }
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Char('q') => self.state.file_browser = None,
+            KeyCode::Esc => {
+                if browser.filter.is_some() {
+                    browser.clear_filter_keep_selection();
+                } else {
+                    self.state.file_browser = None;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => browser.move_down(),
+            KeyCode::Char('k') | KeyCode::Up => browser.move_up(),
+            KeyCode::Char('g') | KeyCode::Home => browser.first(),
+            KeyCode::Char('G') | KeyCode::End => browser.last(),
+            KeyCode::Char('l') | KeyCode::Right => browser.expand(),
+            KeyCode::Char('h') | KeyCode::Left => browser.collapse(),
+            KeyCode::Char('/') => browser.start_filter(),
+            KeyCode::Enter => {
+                if browser.selected_is_dir() {
+                    browser.toggle();
+                } else {
+                    self.open_selected_file();
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -8523,7 +9047,7 @@ impl App {
         let Some(db) = self.state.db.as_ref() else {
             return Ok(());
         };
-        let tasks = db.get_all_tasks().unwrap_or_default();
+        let tasks = db.get_board_tasks().unwrap_or_default();
         if tasks.is_empty() {
             self.state.warning_message = Some((
                 "No tasks to show in the dependency view".to_string(),
@@ -8649,6 +9173,31 @@ impl App {
     /// Keys for the `F` overlay. Closing a running sync hides it; the run
     /// carries on and reports when done.
     fn handle_sync_popup_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        if let Some(popup) = self.state.sync_popup.as_mut() {
+            // Clamp to what the last frame could show, as the `?` overlay does.
+            let last = popup.max_scroll.get();
+            let clamp = |row: i64| -> usize { row.clamp(0, last as i64) as usize };
+            let at = popup.scroll.min(last) as i64;
+            let to = if let Some(action) = scroll_action_for(key) {
+                Some(match action {
+                    PopupScroll::Up(n) => clamp(at - n as i64),
+                    PopupScroll::Down(n) => clamp(at + n as i64),
+                    PopupScroll::Bottom => last,
+                })
+            } else {
+                match key.code {
+                    KeyCode::Char('j') | KeyCode::Down => Some(clamp(at + 1)),
+                    KeyCode::Char('k') | KeyCode::Up => Some(clamp(at - 1)),
+                    KeyCode::Char('g') | KeyCode::Home => Some(0),
+                    KeyCode::Char('G') | KeyCode::End => Some(last),
+                    _ => None,
+                }
+            };
+            if let Some(to) = to {
+                popup.scroll = to;
+                return Ok(());
+            }
+        }
         if let KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('F') | KeyCode::Enter = key.code
         {
             match self.state.sync_popup.as_mut() {
@@ -8660,14 +9209,16 @@ impl App {
         Ok(())
     }
 
-    /// The `F` overlay: one row per repository — name, base, what happened.
+    /// The `F` overlay: a progress line, then one row per repository — name,
+    /// base, what happened — scrolled when there are more than fit, then the
+    /// keys. The progress line and the keys are always on screen.
     fn draw_sync_popup(
         popup: &crate::tui::sync::SyncPopup,
         frame: &mut Frame,
         area: Rect,
         theme: &crate::config::ThemeConfig,
     ) {
-        use crate::tui::sync::{row_label, LabelTone};
+        use crate::tui::sync::{row_label, row_window, LabelTone};
         use ratatui::widgets::Clear;
 
         let text = hex_to_color(&theme.color_text);
@@ -8681,10 +9232,47 @@ impl App {
             .map(|r| r.name.chars().count() + r.base.chars().count() + 3)
             .max()
             .unwrap_or(0);
+        let rows: Vec<(String, String, LabelTone)> = popup
+            .rows
+            .iter()
+            .map(|row| {
+                let (label, tone) = row_label(&row.state);
+                (format!("{} ({})", row.name, row.base), label, tone)
+            })
+            .collect();
+        let progress = popup.progress();
 
-        let mut lines: Vec<Line> = Vec::new();
-        for row in &popup.rows {
-            let (label, tone) = row_label(&row.state);
+        // Sized for every row, not only the visible ones, so the box does not
+        // change width while scrolling.
+        let widest = rows
+            .iter()
+            .map(|(_, label, _)| name_width + 2 + label.chars().count())
+            .chain([progress.chars().count(), 40])
+            .max()
+            .unwrap_or(0) as u16;
+        let width = (widest + 4).clamp(40, area.width.saturating_sub(4).max(1));
+        // Progress line, rows, a spacer and the keys, inside the border.
+        const CHROME: u16 = 3;
+        let height =
+            (rows.len() as u16 + CHROME + 2).min(area.height.saturating_sub(2).max(1));
+        let popup_area = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        let inner_width = popup_area.width.saturating_sub(4) as usize;
+        let visible = popup_area.height.saturating_sub(2 + CHROME) as usize;
+        let (first, end, max_scroll) = row_window(rows.len(), visible, popup.scroll);
+        popup.max_scroll.set(max_scroll);
+
+        let mut lines: Vec<Line> = vec![Line::from(Span::styled(
+            truncate_str(&progress, inner_width),
+            Style::default().fg(text),
+        ))];
+        // One row is one line: a long reason is cut, never wrapped, or the
+        // window above would hold fewer rows than it counted.
+        for (head, label, tone) in &rows[first..end] {
             let colour = match tone {
                 LabelTone::Pending => dim,
                 LabelTone::Updated => selected,
@@ -8692,47 +9280,52 @@ impl App {
                 LabelTone::Attention => accent,
                 LabelTone::Error => Color::Red,
             };
-            let head = format!("{} ({})", row.name, row.base);
-            let pad = name_width.saturating_sub(head.chars().count());
+            let head = truncate_str(head, inner_width);
+            let used = head.chars().count();
+            let pad = name_width.saturating_sub(used) + 2;
+            let room = inner_width.saturating_sub(used + pad);
             lines.push(Line::from(vec![
                 Span::styled(head, Style::default().fg(text)),
-                Span::raw(" ".repeat(pad + 2)),
-                Span::styled(label, Style::default().fg(colour)),
+                Span::raw(" ".repeat(pad.min(inner_width.saturating_sub(used)))),
+                Span::styled(truncate_str(label, room), Style::default().fg(colour)),
             ]));
         }
-        lines.push(Line::from(""));
+        let mut more = Vec::new();
+        if first > 0 {
+            more.push(format!("\u{2191} {first} more"));
+        }
+        if end < rows.len() {
+            more.push(format!("\u{2193} {} more", rows.len() - end));
+        }
         lines.push(Line::from(Span::styled(
-            if popup.finished() {
-                "Esc close"
-            } else {
-                "Esc hide (keeps running)"
-            },
+            more.join("  "),
+            Style::default().fg(dim),
+        )));
+        let close = if popup.finished() {
+            "Esc close"
+        } else {
+            "Esc hide (keeps running)"
+        };
+        let keys = if max_scroll > 0 {
+            format!("j/k scroll \u{b7} {close}")
+        } else {
+            close.to_string()
+        };
+        lines.push(Line::from(Span::styled(
+            truncate_str(&keys, inner_width),
             Style::default().fg(dim),
         )));
 
-        let widest = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
-        let width = (widest + 4).clamp(40, area.width.saturating_sub(4).max(1));
-        let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2).max(1));
-        let popup_area = Rect {
-            x: area.x + area.width.saturating_sub(width) / 2,
-            y: area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
-        };
         frame.render_widget(Clear, popup_area);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(hex_to_color(&theme.color_popup_border)))
+            .padding(Padding::horizontal(1))
             .title(Span::styled(
                 " Sync repos ",
                 Style::default().fg(hex_to_color(&theme.color_popup_header)),
             ));
-        frame.render_widget(
-            Paragraph::new(lines)
-                .block(block)
-                .wrap(ratatui::widgets::Wrap { trim: false }),
-            popup_area,
-        );
+        frame.render_widget(Paragraph::new(lines).block(block), popup_area);
     }
 
     /// The `W` overlay: a QR to scan, and the devices already paired.
@@ -10604,7 +11197,7 @@ impl App {
             tracing::warn!(error = %e, "Failed to close finished epics");
         }
         if let Some(db) = &self.state.db {
-            let mut tasks = db.get_all_tasks()?;
+            let mut tasks = db.get_board_tasks()?;
             // From the whole board, before narrowing: a dependency in another
             // repository still holds a task up.
             self.state.dep_counts = crate::tui::dep_graph::dep_counts(&tasks);
@@ -13383,6 +13976,42 @@ fn fuzzy_find_files(
         .take(max_results)
         .map(|(path, _)| path)
         .collect()
+}
+
+/// The shortest query that is matched as an id prefix. Shorter, almost any
+/// query would match some id's first characters.
+const MIN_ID_PREFIX: usize = 4;
+
+/// How well `query` matches `task`, and which part matched; `None` when
+/// nothing does. Higher is better, ranked in tiers:
+///
+/// 1. an id prefix (at least `MIN_ID_PREFIX` characters) — an id pasted from
+///    MCP output or a log names one task exactly;
+/// 2. the title, by `fuzzy_score`;
+/// 3. a substring of the description. Not fuzzy: a subsequence across a long
+///    description matches almost any query.
+///
+/// An empty query matches every task equally.
+fn task_match_score(task: &Task, query: &str) -> Option<(i32, TaskMatchVia)> {
+    const ID_TIER: i32 = 2_000_000;
+    const TITLE_TIER: i32 = 1_000_000;
+    const DESCRIPTION_SCORE: i32 = 1;
+
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Some((1, TaskMatchVia::Title));
+    }
+    if query.chars().count() >= MIN_ID_PREFIX && task.id.to_lowercase().starts_with(&query) {
+        return Some((ID_TIER, TaskMatchVia::Id));
+    }
+    let title = fuzzy_score(&task.title.to_lowercase(), &query);
+    if title > 0 {
+        return Some((TITLE_TIER + title, TaskMatchVia::Title));
+    }
+    task.description
+        .as_deref()
+        .filter(|d| d.to_lowercase().contains(&query))
+        .map(|_| (DESCRIPTION_SCORE, TaskMatchVia::Description))
 }
 
 /// Calculate fuzzy match score (higher is better, 0 means no match)
@@ -16528,6 +17157,173 @@ fn config_editor_area(editor: &super::config_editor::ConfigEditor, area: Rect) -
 /// height — in one column the whole reference is a tall thin strip that has to
 /// be scrolled even in a large window. Falls back to one column on a narrow
 /// terminal, where two would not fit side by side at all.
+/// The `b` overlay: the tree (with the filter line when one is open), or the
+/// open file with line numbers. Writes the heights it had room for back into
+/// the browser so paging and clamping match what is on screen.
+fn draw_file_browser(state: &AppState, browser: &FileBrowser, frame: &mut Frame, area: Rect) {
+    let theme = &state.config.theme;
+    let border = hex_to_color(&theme.color_popup_border);
+    let selected_color = hex_to_color(&theme.color_selected);
+    let text_color = hex_to_color(&theme.color_text);
+    let accent = hex_to_color(&theme.color_accent);
+    let dimmed = hex_to_color(&theme.color_dimmed);
+
+    let popup_area = centered_rect(80, 85, area);
+    frame.render_widget(Clear, popup_area);
+
+    let title = match &browser.viewer {
+        Some(view) => format!(" {} › {} ", browser.label, view.path),
+        None => format!(" Files: {} ", browser.label),
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(hex_to_color(&theme.color_popup_header)),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
+    let (body, footer_area) = (chunks[0], chunks[1]);
+    let footer_style = Style::default().fg(dimmed);
+
+    if let Some(view) = &browser.viewer {
+        let note_rows = u16::from(view.note.is_some());
+        let text_area = Rect {
+            y: body.y + note_rows,
+            height: body.height.saturating_sub(note_rows),
+            ..body
+        };
+        if let Some(note) = &view.note {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!("({note})"),
+                    Style::default().fg(selected_color),
+                )),
+                Rect { height: 1, ..body },
+            );
+        }
+        let height = text_area.height as usize;
+        browser.view_height.set(height);
+        let scroll = view.scroll.min(view.max_scroll(height));
+        let gutter = view.lines.len().max(1).to_string().len();
+        let lines: Vec<Line> = view
+            .lines
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(height)
+            .map(|(i, line)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:>gutter$} ", i + 1),
+                        Style::default().fg(dimmed),
+                    ),
+                    Span::styled(line.as_str(), Style::default().fg(text_color)),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), text_area);
+
+        let position = if view.lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  {}-{}/{}",
+                scroll + 1,
+                (scroll + height).min(view.lines.len()),
+                view.lines.len()
+            )
+        };
+        let footer = format!(
+            " [j/k] scroll  [C-d/u] page  [g/G] top/bottom  [h/Esc] back  [q] close{position}"
+        );
+        frame.render_widget(Paragraph::new(footer).style(footer_style), footer_area);
+        return;
+    }
+
+    let filter_rows = u16::from(browser.filter.is_some());
+    let list_area = Rect {
+        y: body.y + filter_rows,
+        height: body.height.saturating_sub(filter_rows),
+        ..body
+    };
+    if let Some(filter) = &browser.filter {
+        let caret = if filter.typing { "▏" } else { "" };
+        let line = Line::from(vec![
+            Span::styled("/", Style::default().fg(accent)),
+            Span::styled(
+                format!("{}{caret}", filter.query),
+                Style::default().fg(text_color),
+            ),
+            Span::styled(
+                format!("   {} of {} files", browser.match_count(), browser.file_count()),
+                Style::default().fg(dimmed),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), Rect { height: 1, ..body });
+    }
+
+    let height = list_area.height as usize;
+    browser.list_height.set(height);
+    let rows = browser.rows();
+    // Scroll only as far as needed to keep the cursor on screen.
+    let mut offset = browser.list_offset.get();
+    if browser.selected < offset {
+        offset = browser.selected;
+    } else if height > 0 && browser.selected >= offset + height {
+        offset = browser.selected + 1 - height;
+    }
+    offset = offset.min(rows.len().saturating_sub(height));
+    browser.list_offset.set(offset);
+
+    let lines: Vec<Line> = if rows.is_empty() {
+        vec![Line::from(Span::styled(
+            "  no file matches",
+            Style::default().fg(dimmed),
+        ))]
+    } else {
+        rows.iter()
+            .enumerate()
+            .skip(offset)
+            .take(height)
+            .map(|(i, row)| {
+                let marker = match (row.is_dir, row.expanded) {
+                    (true, true) => "▾ ",
+                    (true, false) => "▸ ",
+                    (false, _) => "  ",
+                };
+                let name = if row.is_dir {
+                    format!("{}/", browser.name(row.node))
+                } else {
+                    browser.name(row.node).to_string()
+                };
+                let mut style = Style::default().fg(if row.is_dir { accent } else { text_color });
+                if i == browser.selected {
+                    style = style.fg(Color::Black).bg(selected_color);
+                }
+                Line::from(vec![
+                    Span::raw("  ".repeat(row.depth)),
+                    Span::styled(format!("{marker}{name}"), style),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), list_area);
+
+    let footer = if browser.filter.as_ref().is_some_and(|f| f.typing) {
+        " type to filter  [↑/↓] move  [Enter] view  [Esc] cancel"
+    } else {
+        " [j/k] move  [l/h] open/close  [Enter] view  [/] filter  [q] close"
+    };
+    frame.render_widget(Paragraph::new(footer).style(footer_style), footer_area);
+}
+
 fn draw_help(state: &AppState, scroll: usize, frame: &mut Frame, area: Rect) {
     const PADDING: u16 = 2;
     const GUTTER: u16 = 3;

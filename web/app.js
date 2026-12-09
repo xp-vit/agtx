@@ -610,7 +610,9 @@ function groupedCards(pid, shown, lanes) {
     const mine = shown.filter((t) => t.parent_id === epic.id);
     if (!mine.length) continue;
     const p = epic.progress || { done: 0, total: 0 };
-    out.push(el("div", { class: "lane", text: `◆ ${epic.title} · ${p.done}/${p.total}` }));
+    // The epic is a heading, not a card, so its own session's phase glyph
+    // rides on the heading.
+    out.push(el("div", { class: "lane" }, `◆ ${epic.title} · ${p.done}/${p.total} `, phaseGlyph(epic)));
     out.push(...mine.map((t) => swipeable(pid, t)));
   }
   const rest = shown.filter((t) => !(t.parent_id && laneIds.has(t.parent_id)));
