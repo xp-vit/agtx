@@ -9214,7 +9214,13 @@ impl App {
                 );
                 let tmux_ops = Arc::clone(&self.state.tmux_ops);
                 let agent_name = task.agent.clone();
+                let worktree = task.worktree_path.clone();
                 std::thread::spawn(move || {
+                    // The skill merges inside the worktree; a hidden agtx file
+                    // would make that merge abort.
+                    if let Some(wt) = worktree {
+                        task_resources::restore_hidden_agtx_files(Path::new(&wt));
+                    }
                     send_skill_and_prompt(
                         &tmux_ops,
                         &session,
@@ -10555,6 +10561,9 @@ impl App {
                             std::thread::spawn(move || {
                                 match git_ops.fetch_and_check_conflicts(Path::new(&wt)) {
                                     Ok(true) => {
+                                        // The skill merges inside the worktree; a
+                                        // hidden agtx file would make it abort.
+                                        task_resources::restore_hidden_agtx_files(Path::new(&wt));
                                         let skill_cmd = skills::transform_plugin_command(
                                             "/agtx:merge-conflicts",
                                             &agent_name,
@@ -14648,10 +14657,6 @@ fn write_skills_to_worktree(
             write_hook_config(spec, worktree_path, &agtx_bin, agent_hooks);
         }
     }
-    // After every writer: a tracked file agtx just rewrote must not read as the
-    // agent's work, nor be committed by the phase skills' `git add -A`.
-    task_resources::hide_agtx_edits_to_tracked_files(Path::new(worktree_path));
-
     // Write to agent-native discovery paths (e.g. .claude/commands/agtx/)
     // Deploy for all configured agents so skills are available across phase transitions
     for agent_name in agent_names {
@@ -14673,6 +14678,11 @@ fn write_skills_to_worktree(
             }
         }
     }
+
+    // Last, after every write above (skill files included): a tracked file agtx
+    // just rewrote must not read as the agent's work, nor be committed by the
+    // phase skills' `git add -A`.
+    task_resources::hide_agtx_edits_to_tracked_files(Path::new(worktree_path));
 }
 
 /// Write one agent's lifecycle-hook config into its worktree.
@@ -15008,6 +15018,64 @@ fn write_mcp_entry_json(
     write_json(path, &serde_json::Value::Object(root));
 }
 
+/// Write (or merge) the agtx `[mcp_servers.agtx]` table into a TOML config file
+/// in the worktree, keeping everything else in it — comments included.
+///
+/// An existing `agtx` table is replaced, so a redeploy after binary drift
+/// rewrites a stale path rather than keeping it. A file that does not parse as
+/// TOML is left alone if the table text is already in it, and otherwise gets
+/// the table appended: the agent reports the bad file either way, and appending
+/// keeps the user's bytes.
+fn write_mcp_entry_toml(
+    path: &Path,
+    kind: agent::McpConfigKind,
+    agtx_bin: &str,
+    project_path_str: &str,
+) {
+    let Some(table) = agent::mcp::entry_toml(kind, agtx_bin, project_path_str) else {
+        return;
+    };
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    if existing.trim().is_empty() {
+        let _ = std::fs::write(path, table);
+        return;
+    }
+    let merged = match (
+        existing.parse::<toml_edit::DocumentMut>(),
+        table.parse::<toml_edit::DocumentMut>(),
+    ) {
+        (Ok(mut doc), Ok(entry)) => {
+            let Some(ours) = entry
+                .get("mcp_servers")
+                .and_then(|v| v.get("agtx"))
+                .cloned()
+            else {
+                return;
+            };
+            if !doc.contains_key("mcp_servers") {
+                let mut servers = toml_edit::Table::new();
+                servers.set_implicit(true);
+                doc.insert("mcp_servers", toml_edit::Item::Table(servers));
+            }
+            let Some(servers) = doc
+                .get_mut("mcp_servers")
+                .and_then(|v| v.as_table_like_mut())
+            else {
+                // `[[mcp_servers]]` or a scalar: no table to put ours under.
+                tracing::warn!(path = %path.display(), "mcp_servers is not a table; agtx entry not written");
+                return;
+            };
+            servers.insert("agtx", ours);
+            doc.to_string()
+        }
+        _ if existing.contains("[mcp_servers.agtx]") => return,
+        _ => format!("{}\n\n{}", existing.trim_end(), table),
+    };
+    if merged != existing {
+        let _ = std::fs::write(path, merged);
+    }
+}
+
 /// Write the project-scoped MCP server config for one agent into its worktree.
 ///
 /// Selected by [`McpConfigKind`](agent::McpConfigKind) rather than agent name.
@@ -15030,25 +15098,15 @@ fn write_mcp_config(
     };
     match kind {
         agent::McpConfigKind::ClaudeJson => {
-            // Merge, don't overwrite: a project may track its own `.mcp.json`
-            // with servers besides agtx. Only the `agtx` entry is agtx's; the
-            // tracked file's local edit is hidden from git by
-            // `hide_agtx_edits_to_tracked_files`.
-            let path = Path::new(worktree_path).join(".mcp.json");
-            let mut root = read_json_object(&path);
-            let mut servers = root
-                .get("mcpServers")
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            servers.insert(
-                "agtx".to_string(),
-                serde_json::json!({ "command": agtx_bin, "args": ["mcp-serve", &project_path_str] }),
+            // Merged, not overwritten: a project may track its own `.mcp.json`
+            // (other servers, sibling keys), and every worktree is a checkout of
+            // it. An existing `agtx` entry is replaced — two would duplicate tools.
+            write_mcp_entry_json(
+                &Path::new(worktree_path).join(".mcp.json"),
+                agent::McpConfigKind::ClaudeJson,
+                agtx_bin,
+                project_path_str,
             );
-            root.insert(
-                "mcpServers".to_string(),
-                serde_json::Value::Object(servers),
-            );
-            write_json(&path, &serde_json::Value::Object(root));
             // Merge into any existing settings rather than replacing them:
             // `.claude` is in AGENT_CONFIG_DIRS, so a project that ships its own
             // settings.local.json has it copied into every worktree, and a plain
@@ -15092,12 +15150,15 @@ fn write_mcp_config(
         agent::McpConfigKind::CodexToml => {
             // Shared shape with the orchestrator's root registration — which
             // also carries the double-quote escaping this arm was missing.
-            let toml =
-                agent::mcp::entry_toml(agent::McpConfigKind::CodexToml, agtx_bin, project_path_str)
-                    .unwrap_or_default();
+            // Merged like grok's: a project may track `.codex/config.toml`.
             let dir = Path::new(worktree_path).join(".codex");
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("config.toml"), toml);
+            write_mcp_entry_toml(
+                &dir.join("config.toml"),
+                agent::McpConfigKind::CodexToml,
+                agtx_bin,
+                project_path_str,
+            );
 
             // No `[projects."<worktree>"] trust_level = "trusted"` entry is
             // written into the user's global ~/.codex/config.toml. Measured
@@ -15140,26 +15201,16 @@ fn write_mcp_config(
         agent::McpConfigKind::GrokTomlMerge => {
             // Grok reads project-scoped MCP servers from .grok/config.toml (TOML, not JSON),
             // walking from the worktree up to the git root.
-            let cfg = agent::mcp::entry_toml(
+            // A repo may already ship a .grok/config.toml — merge the agtx table
+            // instead of clobbering the project's own settings.
+            let dir = Path::new(worktree_path).join(".grok");
+            let _ = std::fs::create_dir_all(&dir);
+            write_mcp_entry_toml(
+                &dir.join("config.toml"),
                 agent::McpConfigKind::GrokTomlMerge,
                 agtx_bin,
                 project_path_str,
-            )
-            .unwrap_or_default();
-            let dir = Path::new(worktree_path).join(".grok");
-            let _ = std::fs::create_dir_all(&dir);
-            // A repo may already ship a .grok/config.toml — append the agtx table
-            // instead of clobbering the project's own settings.
-            let path = dir.join("config.toml");
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
-            if !existing.contains("[mcp_servers.agtx]") {
-                let merged = if existing.trim().is_empty() {
-                    cfg
-                } else {
-                    format!("{}\n\n{}", existing.trim_end(), cfg)
-                };
-                let _ = std::fs::write(&path, merged);
-            }
+            );
         }
         agent::McpConfigKind::AntigravityJsonMerge => {
             // Antigravity reads workspace MCP servers from .agents/mcp_config.json

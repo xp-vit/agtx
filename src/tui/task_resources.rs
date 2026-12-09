@@ -258,6 +258,7 @@ pub(super) const AGTX_WRITTEN_PATHS: &[&str] = &[
     ".agents/skills/agtx-*/",
     "opencode.json",
     ".opencode/command/agtx-*.md",
+    ".opencode/plugins/agtx-status.ts",
     ".github/agents/agtx/",
     ".pi/mcp.json",
     ".pi/skills/agtx-*/",
@@ -353,6 +354,56 @@ pub(super) fn hide_agtx_edits_to_tracked_files(worktree: &Path) {
             "Could not hide agtx's edits to tracked files from git"
         );
     }
+}
+
+/// Undo `hide_agtx_edits_to_tracked_files` before a merge run *inside* the
+/// worktree: `git merge` aborts when upstream changed a skip-worktree file.
+/// Clears the bit, checks the files out from HEAD (dropping agtx's edit), and
+/// removes the deploy marker so the next startup redeploys — and re-hides.
+/// Returns the paths it restored. Best effort; failures are logged.
+pub(super) fn restore_hidden_agtx_files(worktree: &Path) -> Vec<String> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(worktree)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+    };
+    let pathspecs: Vec<&str> = AGTX_WRITTEN_PATHS
+        .iter()
+        .filter(|p| !p.starts_with(".agtx/"))
+        .map(|p| p.trim_end_matches('/'))
+        .collect();
+    let mut args = vec!["ls-files", "-v", "-z", "--"];
+    args.extend(&pathspecs);
+    let Some(out) = git(&args) else {
+        return Vec::new();
+    };
+    // `ls-files -v` tags a skip-worktree entry `S` (lower-case when also
+    // assume-unchanged).
+    let hidden: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|line| {
+            let (tag, path) = line.split_once(' ')?;
+            matches!(tag, "S" | "s").then(|| path.to_string())
+        })
+        .collect();
+    if hidden.is_empty() {
+        return hidden;
+    }
+    let mut args = vec!["update-index", "--no-skip-worktree", "--"];
+    args.extend(hidden.iter().map(String::as_str));
+    if git(&args).is_none() {
+        tracing::warn!(worktree = %worktree.display(), files = ?hidden, "Could not clear skip-worktree on agtx files");
+        return Vec::new();
+    }
+    let mut args = vec!["checkout", "--"];
+    args.extend(hidden.iter().map(String::as_str));
+    let _ = git(&args);
+    let _ = std::fs::remove_file(worktree.join(super::DEPLOY_MARKER));
+    tracing::info!(worktree = %worktree.display(), files = ?hidden, "Restored hidden agtx files before merge");
+    hidden
 }
 
 /// Marks agtx's block in `info/exclude` so it is written once and is obvious to

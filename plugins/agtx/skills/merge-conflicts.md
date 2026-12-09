@@ -21,6 +21,10 @@ Your feature branch has **merge conflicts** with the default branch (main/master
    git merge origin/main
    ```
    If the project uses `master` instead of `main`, use `origin/master`.
+   If the merge aborts with "Your local changes to the following files would be
+   overwritten" for a file `git status` does not show, agtx hid its own edit to that
+   file. Run `git update-index --no-skip-worktree <file> && git checkout -- <file>`,
+   then retry the merge.
 
 3. Resolve ALL merge conflicts:
    - **Before resolving**, note which files have conflicts: `git diff --name-only --diff-filter=U`
