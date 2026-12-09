@@ -426,7 +426,7 @@ impl WizardState {
     pub fn makes_epic(&self) -> bool {
         self.epic
             .selected_option()
-            .map_or(false, |o| o.name == THIS_IS_AN_EPIC)
+            .is_some_and(|o| o.name == THIS_IS_AN_EPIC)
     }
 
     /// The epic the task is filed under, if one was picked.

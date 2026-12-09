@@ -248,9 +248,10 @@ mod tests {
         move |t: &Task| {
             let refs = parse_refs(&t.referenced_tasks);
             refs.iter().all(|rid| {
-                tasks.iter().find(|x| &x.id == rid).map_or(true, |dep| {
-                    matches!(dep.status, TaskStatus::Review | TaskStatus::Done)
-                })
+                tasks
+                    .iter()
+                    .find(|x| &x.id == rid)
+                    .is_none_or(|dep| matches!(dep.status, TaskStatus::Review | TaskStatus::Done))
             })
         }
     }
