@@ -19771,3 +19771,196 @@ fn dashboard_footer_shows_a_warning() {
     let screen = render_project_list(&app.state, true, 100, 30);
     assert!(screen.contains("History works on a repository row"), "{screen}");
 }
+
+
+// ── the `b` file browser ─────────────────────────────────────────────────────
+
+/// An app on `project` whose `list_files` returns `paths` and records the
+/// directory it was asked to list.
+#[cfg(feature = "test-mocks")]
+fn file_browser_app(
+    project: &Path,
+    paths: &[&str],
+) -> (App, std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>) {
+    let listed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = listed.clone();
+    let paths: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+    let mut git = MockGitOperations::new();
+    git.expect_list_files().returning(move |root| {
+        seen.lock().unwrap().push(root.to_path_buf());
+        paths.clone()
+    });
+    let mut tmux = MockTmuxOperations::new();
+    tmux.expect_window_exists().returning(|_| Ok(false));
+    tmux.expect_has_session().returning(|_| false);
+    let app = App::new_for_test(
+        Some(project.to_path_buf()),
+        Arc::new(tmux),
+        Arc::new(git),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    (app, listed)
+}
+
+#[cfg(feature = "test-mocks")]
+fn test_workspace(root: &Path, rels: &[&str]) -> crate::workspace::Workspace {
+    crate::workspace::Workspace {
+        root: root.to_path_buf(),
+        repos: rels
+            .iter()
+            .map(|r| crate::workspace::RepoEntry {
+                rel: r.to_string(),
+                name: r.rsplit('/').next().unwrap().to_string(),
+                root: root.join(r),
+            })
+            .collect(),
+        warnings: Vec::new(),
+    }
+}
+
+/// `b` lists the project, `Enter` on a file shows it, `Esc` goes back to the
+/// tree with the cursor where it was, `q` closes.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn f_opens_the_project_files_and_enter_views_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "first line\nsecond line\n").unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["src/main.rs", "notes.txt"]);
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert_eq!(*listed.lock().unwrap(), [dir.path().to_path_buf()]);
+    app.draw().unwrap();
+    let screen = rendered_text(&app);
+    assert!(screen.contains("src/"), "{screen}");
+    assert!(screen.contains("notes.txt"), "{screen}");
+
+    app.handle_key(key(KeyCode::Char('j'))).unwrap();
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    let browser = app.state.file_browser.as_ref().expect("still open");
+    let view = browser.viewer.as_ref().expect("viewer open");
+    assert_eq!(view.lines, ["first line", "second line"]);
+    app.draw().unwrap();
+    assert!(rendered_text(&app).contains("second line"));
+
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    let browser = app.state.file_browser.as_ref().expect("back on the tree");
+    assert!(browser.viewer.is_none());
+    assert_eq!(browser.selected_file().as_deref(), Some("notes.txt"));
+
+    app.handle_key(key(KeyCode::Char('q'))).unwrap();
+    assert!(app.state.file_browser.is_none());
+}
+
+/// While the filter is being typed, `q` and `j` are text, not commands.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_filter_takes_letters_that_the_tree_binds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &["jq.rs", "other.rs"]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    app.handle_key(key(KeyCode::Char('/'))).unwrap();
+    app.handle_key(key(KeyCode::Char('j'))).unwrap();
+    app.handle_key(key(KeyCode::Char('q'))).unwrap();
+    app.handle_key(key_event(KeyCode::Char('u'), KeyModifiers::CONTROL))
+        .unwrap();
+    let browser = app.state.file_browser.as_ref().expect("q did not close");
+    assert_eq!(browser.filter.as_ref().unwrap().query, "jq", "a chord is not text");
+    assert_eq!(browser.match_count(), 1);
+
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    let browser = app.state.file_browser.as_ref().expect("Esc cancels the filter only");
+    assert!(browser.filter.is_none());
+}
+
+/// A listed path that is not a regular file (a directory here; a FIFO behind
+/// a symlink in the wild) is never read: reading a FIFO would block the UI.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_listed_path_that_is_not_a_regular_file_shows_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &["sub"]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    let view = app.state.file_browser.as_ref().unwrap().viewer.as_ref().unwrap();
+    assert_eq!(view.note.as_deref(), Some("not a regular file — not shown"));
+    assert!(view.lines.is_empty());
+}
+
+/// A file that cannot be read opens with a note instead of failing.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_listed_file_missing_on_disk_shows_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &["gone.rs"]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    let view = app.state.file_browser.as_ref().unwrap().viewer.as_ref().unwrap();
+    assert!(view.note.as_deref().unwrap().starts_with("cannot read"));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_empty_listing_warns_instead_of_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &[]);
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert!(app.state.file_browser.is_none());
+    let (msg, _) = app.state.warning_message.as_ref().expect("a warning");
+    assert!(msg.contains("no files"), "{msg}");
+}
+
+/// On a workspace board the selected repo row is browsed — never the
+/// workspace root, which is not a git toplevel.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn on_a_workspace_f_browses_the_selected_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.workspace = Some(test_workspace(dir.path(), &["api", "libs/web"]));
+    app.state.repo_filter = Some("libs/web".to_string());
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert_eq!(*listed.lock().unwrap(), [dir.path().join("libs/web")]);
+    assert_eq!(app.state.file_browser.as_ref().unwrap().label, "libs/web");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn on_a_workspace_with_no_repo_selected_f_browses_the_first_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.workspace = Some(test_workspace(dir.path(), &["api", "web"]));
+    app.state.repo_filter = None;
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert_eq!(*listed.lock().unwrap(), [dir.path().join("api")]);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_workspace_with_no_repos_warns_and_lists_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.workspace = Some(test_workspace(dir.path(), &[]));
+
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert!(app.state.file_browser.is_none());
+    assert!(listed.lock().unwrap().is_empty());
+    assert!(app.state.warning_message.is_some());
+}
+
+/// `b` works with the sidebar focused, on the repo its cursor is on.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn f_works_from_the_sidebar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
+    assert!(app.state.file_browser.is_some());
+    assert_eq!(listed.lock().unwrap().len(), 1);
+}

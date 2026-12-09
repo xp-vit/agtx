@@ -28,6 +28,7 @@ pub const HELP: &[HelpSection] = &[
             e("C-f", "Open the task's pane fullscreen"),
             e("d", "Show the task's git diff"),
             e("D", "Dependency graph overlay"),
+            e("b", "Browse the repo's files, read-only"),
             e("W", "Serve the board to a phone, and manage paired devices"),
             e("/", "Search tasks"),
             e("x", "Delete task"),
@@ -137,6 +138,18 @@ pub const HELP: &[HelpSection] = &[
             e("C-d C-u", "Scroll a page"),
             e("g / G", "Top / bottom"),
             e("Esc q F", "Close — a running sync keeps going"),
+        ],
+    },
+    HelpSection {
+        title: "Files (b)",
+        entries: &[
+            e("j k  ↓↑", "Move through the tree"),
+            e("l h  →←", "Open / close a folder, or go to its parent"),
+            e("Enter", "Open a folder, or view a file"),
+            e("/", "Filter files by name — Esc cancels"),
+            e("g G  C-d C-u", "Top / bottom, page down / up"),
+            e("h / Esc", "From a file, back to the tree"),
+            e("q", "Close"),
         ],
     },
     HelpSection {

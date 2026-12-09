@@ -56,6 +56,7 @@ src/
 │   ├── board.rs      # BoardState - kanban column/row navigation
 │   ├── config_editor.rs # In-TUI config form: declared fields, two matches
 │   ├── dep_graph.rs  # Pure dependency-graph model (topological levels, unblocked nodes)
+│   ├── file_browser.rs # The `b` overlay's model: file tree, fuzzy filter, read-only viewer (pure)
 │   ├── help.rs       # The `?` overlay's binding table (declared)
 │   ├── input.rs      # InputMode enum
 │   ├── serve_control.rs # The `W` overlay: run `agtx serve` as a child, manage devices
@@ -439,6 +440,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `Ctrl+f` | Open the task popup fullscreen; press again to return |
 | `d` | Show git diff for task |
 | `D` | Open dependency-graph overlay |
+| `b` | Browse the repo's files, read-only (also from the sidebar) |
 | `m` | Move task forward (advance workflow) |
 | `M` | Move Backlog task straight to Running |
 | `R` | Start research for a Backlog task (in place) |
@@ -481,6 +483,24 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `c` | Clear marks |
 | `Enter` | Batch-move marked (or selected) unblocked tasks forward |
 | `Esc` or `q` | Close |
+
+### File Browser (`b`)
+Read-only tree of the repository's files with a viewer for one file. `src/tui/file_browser.rs` is the pure model (tree build, navigation, filter, `view_from_bytes`); `app.rs` holds the glue (`open_file_browser`, `handle_file_browser_key`, `draw_file_browser`).
+
+- **Which repository** — `file_browser_root`: a single-repo project → the board root; a workspace → the sidebar's repo row (`repo_filter`), else the workspace's first discovered repo, else a warning (the workspace root is not a git toplevel and is never listed). Works from the board and with the sidebar focused.
+- **Source** — `GitOperations::list_files` (`git ls-files --cached --others --exclude-standard`), so gitignored files are absent. An empty listing warns instead of opening.
+- **Viewer guards** — a file over `MAX_VIEW_BYTES` (2 MiB) is not read; a NUL in the first 8 KiB marks it binary; at most `MAX_VIEW_LINES` lines. Tabs expand to 4 columns, other control characters (`\r`, escapes) are dropped. Every refusal is a note in the viewer.
+- **Key ownership** — while the filter is being typed it owns printable keys and `Esc` (Ctrl/Alt chords are not text); the viewer reads `scroll_action_for` before its own keys.
+
+| Key | Action |
+|-----|--------|
+| `j/k` or arrows | Move through the tree |
+| `l` / `h` (or →/←) | Open / close a folder; `h` on a file goes to its folder |
+| `Enter` | Toggle a folder, or view a file |
+| `/` | Filter by fuzzy path match (`Esc` while typing cancels; `Esc` after `Enter` clears it, keeping the chosen row) |
+| `g/G`, `C-d/u`, `PageDown/Up` | Top / bottom, page |
+| `h` / `Esc` in the viewer | Back to the tree |
+| `q` | Close |
 
 ### Task Popup (tmux view)
 | Key | Action |
