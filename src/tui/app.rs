@@ -902,7 +902,7 @@ impl App {
         // then writes through a control connection or one process per key is a
         // runtime decision it makes for itself: this only says not to try the
         // control connection at all.
-        let mut input_config = InputConfig::new(tmux::AGENT_SERVER, &tmux_project_name);
+        let mut input_config = InputConfig::new(tmux::agent_server(), &tmux_project_name);
         input_config.control_mode = control_mode_enabled();
         // tmux reports a window closing on this same connection, even with
         // `no-output`. That is how an exited agent becomes an `Exited` card
@@ -8214,8 +8214,10 @@ impl App {
         if !kill_windows_by_name(self.state.tmux_ops.as_ref(), &orch_target) {
             self.state.warning_message = Some((
                 format!(
-                    "Could not clear lingering `{}` window; try `tmux -L agtx kill-window -t {}`",
-                    orch_target, orch_target,
+                    "Could not clear lingering `{}` window; try `tmux -L {} kill-window -t {}`",
+                    orch_target,
+                    tmux::agent_server(),
+                    orch_target,
                 ),
                 Instant::now(),
             ));
@@ -11492,7 +11494,7 @@ fn attach_pane_push(
     watch.set_pane_id(Some(pane_id));
 
     let signal_watch = Arc::clone(watch);
-    match crate::tmux::OutputWatch::connect(crate::tmux::AGENT_SERVER, &session, move |id| {
+    match crate::tmux::OutputWatch::connect(crate::tmux::agent_server(), &session, move |id| {
         signal_watch.mark_output(id);
     }) {
         Ok(client) => {

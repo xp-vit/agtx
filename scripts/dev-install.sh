@@ -7,11 +7,12 @@
 #
 # Run it through an alias that isolates state, e.g.
 #   alias agtx-dev='AGTX_DATA_DIR=$HOME/.local/share/agtx-dev \
-#     AGTX_CONFIG_DIR=$HOME/.config/agtx-dev AGTX_NO_UPDATE_CHECK=1 \
-#     ~/.local/bin/agtx-dev'
+#     AGTX_CONFIG_DIR=$HOME/.config/agtx-dev AGTX_TMUX_SERVER=agtx-dev \
+#     AGTX_NO_UPDATE_CHECK=1 ~/.local/bin/agtx-dev'
 # Sharing the regular data dir lets the dev binary re-deploy every live
-# worktree's hooks and MCP configs to itself at startup; leaving the update
-# check on lets `u` replace the dev build with the upstream release.
+# worktree's hooks and MCP configs to itself at startup; sharing the tmux
+# server shares a project's session; leaving the update check on lets `u`
+# replace the dev build with the upstream release.
 #
 # Usage: scripts/dev-install.sh [--no-serve] [extra cargo build args...]
 #   AGTX_DEV_INSTALL_DIR  install directory (default: ~/.local/bin)

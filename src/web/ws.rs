@@ -217,7 +217,7 @@ pub struct Subscription {
     session_name: String,
     /// Captures go through `TmuxOperations` rather than a hand-rolled `tmux`
     /// invocation. Two reasons, and the second is the one that bites: the
-    /// socket name lives in exactly one place (`tmux::AGENT_SERVER`), and a
+    /// socket name lives in exactly one place (`tmux::agent_server()`), and a
     /// second spelling of `capture-pane` here would be free to drift from the
     /// flags the popup uses — `-p -e` with wrapped rows kept separate — which
     /// is what the client's renderer is written against.

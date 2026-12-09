@@ -1407,7 +1407,7 @@ impl AgtxMcpServer {
         let output = Command::new("tmux")
             .args([
                 "-L",
-                "agtx",
+                crate::tmux::agent_server(),
                 "capture-pane",
                 "-t",
                 &session_name,
