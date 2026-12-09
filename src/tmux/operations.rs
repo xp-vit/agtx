@@ -262,7 +262,7 @@ impl TmuxOperations for RealTmuxOps {
     ) -> Result<()> {
         let mut cmd = std::process::Command::new("tmux");
         let target = format!("{}:", session);
-        cmd.args(["-L", super::AGENT_SERVER])
+        cmd.args(["-L", super::agent_server()])
             .args(["new-window", "-d", "-t", &target, "-n", window_name])
             .args(["-c", working_dir]);
 
@@ -306,7 +306,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn kill_window(&self, target: &str) -> Result<()> {
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["kill-window", "-t", target])
             .output()?;
         Ok(())
@@ -314,7 +314,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn pane_id(&self, target: &str) -> Option<String> {
         let out = std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["display", "-p", "-t", target, "#{pane_id}"])
             .output()
             .ok()?;
@@ -327,7 +327,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn pane_pid(&self, target: &str) -> Option<u32> {
         let out = std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["display", "-p", "-t", target, "#{pane_pid}"])
             .output()
             .ok()?;
@@ -339,7 +339,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn list_window_targets(&self) -> Result<Vec<String>> {
         let output = std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["list-windows", "-a", "-F", "#{session_name}:#{window_name}"])
             .output()?;
         if !output.status.success() {
@@ -360,11 +360,11 @@ impl TmuxOperations for RealTmuxOps {
 
     fn send_keys(&self, target: &str, keys: &str) -> Result<()> {
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["send-keys", "-t", target, keys])
             .output()?;
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["send-keys", "-t", target, "Enter"])
             .output()?;
         Ok(())
@@ -372,7 +372,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn send_key(&self, target: &str, keys: &str) -> Result<()> {
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["send-keys", "-t", target, keys])
             .output()?;
         Ok(())
@@ -382,7 +382,7 @@ impl TmuxOperations for RealTmuxOps {
         // `-l` disables key-name lookup; `--` stops tmux parsing text that begins
         // with a dash as flags.
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["send-keys", "-t", target, "-l", "--", text])
             .output()?;
         Ok(())
@@ -391,7 +391,7 @@ impl TmuxOperations for RealTmuxOps {
     fn paste_text(&self, target: &str, text: &str) -> Result<()> {
         use std::io::Write;
         let mut child = std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["load-buffer", "-"])
             .stdin(std::process::Stdio::piped())
             .spawn()?;
@@ -400,7 +400,7 @@ impl TmuxOperations for RealTmuxOps {
         }
         child.wait()?;
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["paste-buffer", "-p", "-t", target])
             .output()?;
         Ok(())
@@ -408,7 +408,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn capture_pane(&self, target: &str) -> Result<String> {
         let output = std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["capture-pane", "-t", target, "-p"])
             .output()?;
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
@@ -416,7 +416,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn capture_pane_with_history(&self, target: &str, history_lines: i32) -> Vec<u8> {
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             // Keep wrapped rows separate: tmux reports cursor_y in physical
             // pane rows, so joining wrapped rows would misalign the cursor.
             .args(["capture-pane", "-t", target, "-p", "-e"])
@@ -428,7 +428,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn pane_metrics(&self, target: &str) -> Option<PaneMetrics> {
         let output = std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["display", "-p", "-t", target, PANE_METRICS_FORMAT])
             .output()
             .ok()?;
@@ -441,7 +441,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn resize_window(&self, target: &str, width: u16, height: u16) -> Result<()> {
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["resize-window", "-t", target])
             .args(["-x", &width.to_string()])
             .args(["-y", &height.to_string()])
@@ -451,7 +451,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn pane_current_command(&self, target: &str) -> Option<String> {
         let output = std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["display", "-p", "-t", target, "#{pane_current_command}"])
             .output()
             .ok()?;
@@ -469,7 +469,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn has_session(&self, session: &str) -> bool {
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["has-session", "-t", session])
             .output()
             .map(|o| o.status.success())
@@ -478,7 +478,7 @@ impl TmuxOperations for RealTmuxOps {
 
     fn create_session(&self, session: &str, working_dir: &str) -> Result<()> {
         std::process::Command::new("tmux")
-            .args(["-L", super::AGENT_SERVER])
+            .args(["-L", super::agent_server()])
             .args(["new-session", "-d", "-s", session])
             .args(["-c", working_dir])
             .output()?;
