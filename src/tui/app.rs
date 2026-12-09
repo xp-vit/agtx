@@ -334,6 +334,14 @@ struct AppState {
     /// parks the offset far past the last screenful and the next `C-u` moves
     /// nothing — which reads exactly like a broken scroll.
     help_max_scroll: Cell<usize>,
+    /// Scroll offset of the project list (board sidebar, dashboard list),
+    /// written back by the renderer because only it knows how many rows fit.
+    ///
+    /// Carrying it between frames keeps the viewport sticky: moving up from
+    /// the bottom moves the cursor, not the view. The two lists are never
+    /// drawn in the same frame; a stale offset after switching is corrected
+    /// by ratatui to keep the selection visible.
+    project_list_offset: Cell<usize>,
     /// The agent the open wizard's plugin list was filtered by, so a change on
     /// the agent step can rebuild it and nothing else has to.
     plugins_filtered_for: Option<String>,
@@ -1055,6 +1063,7 @@ impl App {
                 config_editor: None,
                 help_scroll: None,
                 help_max_scroll: Cell::new(0),
+                project_list_offset: Cell::new(0),
                 plugins_filtered_for: None,
                 db,
                 global_db,
@@ -1317,6 +1326,7 @@ impl App {
                 config_editor: None,
                 help_scroll: None,
                 help_max_scroll: Cell::new(0),
+                project_list_offset: Cell::new(0),
                 plugins_filtered_for: None,
                 db,
                 global_db,
@@ -3806,20 +3816,59 @@ impl App {
                 ..area
             },
         );
-        frame.render_widget(
-            List::new(items),
-            Rect {
-                x: area.x + 1,
-                y: area.y + 3,
-                width: area.width.saturating_sub(2),
-                height: area.height.saturating_sub(3),
-            },
-        );
+        let list_rect = Rect {
+            x: area.x + 1,
+            y: area.y + 3,
+            width: area.width.saturating_sub(2),
+            height: area.height.saturating_sub(3),
+        };
+        // Stateful so the list scrolls to keep the selection on screen; a
+        // stateless `List` always draws from the first item.
+        let mut list_state = Self::project_list_state(state);
+        frame.render_stateful_widget(List::new(items), list_rect, &mut list_state);
+        state.project_list_offset.set(list_state.offset());
         frame.render_widget(
             Block::default()
                 .borders(Borders::RIGHT)
                 .border_style(styles.muted()),
             area,
+        );
+        // Over the right border line, on the rows the list occupies.
+        Self::draw_project_list_scrollbar(
+            state,
+            frame,
+            Rect {
+                y: list_rect.y,
+                height: list_rect.height,
+                ..area
+            },
+            list_rect.height,
+        );
+    }
+
+    /// The project list's selection and the offset it was last drawn at.
+    fn project_list_state(state: &AppState) -> ListState {
+        let selected = (!state.projects.is_empty()).then_some(state.selected_project);
+        ListState::default()
+            .with_offset(state.project_list_offset.get())
+            .with_selected(selected)
+    }
+
+    /// A scrollbar down `track`'s right column, only when the projects
+    /// overflow the `rows` the list has.
+    fn draw_project_list_scrollbar(state: &AppState, frame: &mut Frame, track: Rect, rows: u16) {
+        if state.projects.len() <= rows as usize {
+            return;
+        }
+        let mut scrollbar_state =
+            ScrollbarState::new(state.projects.len()).position(state.selected_project);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .style(Style::default().fg(hex_to_color(&state.config.theme.color_dimmed))),
+            track,
+            &mut scrollbar_state,
         );
     }
 
@@ -3908,7 +3957,21 @@ impl App {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(selected_color)),
             );
-            frame.render_widget(list, chunks[1]);
+            let mut list_state = Self::project_list_state(state);
+            frame.render_stateful_widget(list, chunks[1], &mut list_state);
+            state.project_list_offset.set(list_state.offset());
+            // On the block's right border, inset past its corners.
+            let area = chunks[1];
+            Self::draw_project_list_scrollbar(
+                state,
+                frame,
+                Rect {
+                    y: area.y + 1,
+                    height: area.height.saturating_sub(2),
+                    ..area
+                },
+                area.height.saturating_sub(2),
+            );
         } else {
             let options = Paragraph::new(
                 "\n  [p] Open existing project\n  [n] Create new project in current directory\n",
