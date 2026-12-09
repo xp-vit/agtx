@@ -31,6 +31,7 @@ use crate::AppMode;
 
 use super::board::BoardState;
 use super::config_editor::{ConfigEditor, EditorAction, FieldKind};
+use super::file_browser::{self, FileBrowser};
 use super::help;
 use super::shell_popup::{self, ShellPopup};
 use super::text_input::TextInput;
@@ -462,6 +463,8 @@ struct AppState {
     pr_confirm_popup: Option<PrConfirmPopup>,
     // Git diff popup
     diff_popup: Option<DiffPopup>,
+    // `b`: the repo's files, read-only
+    file_browser: Option<FileBrowser>,
     // Channel for receiving PR description generation results
     pr_generation_rx: Option<mpsc::Receiver<(String, String)>>,
     /// Starts dictation recordings (injectable for testing). See `crate::voice`.
@@ -1244,6 +1247,7 @@ impl App {
                 task_search: None,
                 pr_confirm_popup: None,
                 diff_popup: None,
+                file_browser: None,
                 pr_generation_rx: None,
                 voice_engine: Arc::new(crate::voice::SystemVoice),
                 voice_hold: crate::voice::hold::HoldDetector::new(),
@@ -1511,6 +1515,7 @@ impl App {
                 task_search: None,
                 pr_confirm_popup: None,
                 diff_popup: None,
+                file_browser: None,
                 pr_generation_rx: None,
                 voice_engine: Arc::new(crate::voice::SystemVoice),
                 voice_hold: crate::voice::hold::HoldDetector::new(),
@@ -3237,6 +3242,10 @@ impl App {
             Self::draw_diff_popup(state, popup, frame, area);
         }
 
+        if let Some(ref browser) = state.file_browser {
+            draw_file_browser(state, browser, frame, area);
+        }
+
         // Dependency-graph overlay
         if let Some(ref popup) = state.dep_graph_popup {
             Self::draw_dependency_graph(popup, frame, area, &state.config.theme);
@@ -4379,6 +4388,10 @@ impl App {
         // Handle diff popup if open
         if self.state.diff_popup.is_some() {
             return self.handle_diff_popup_key(key);
+        }
+
+        if self.state.file_browser.is_some() {
+            return self.handle_file_browser_key(key);
         }
 
         // Handle dependency-graph overlay if open
@@ -6022,6 +6035,8 @@ impl App {
                         self.open_repo_history(&project);
                     }
                 }
+                // The sidebar cursor already chose the repo (`repo_filter`).
+                KeyCode::Char('b') => self.open_file_browser(),
                 _ => {}
             }
             return Ok(());
@@ -6081,6 +6096,7 @@ impl App {
             KeyCode::Char('x') => self.delete_selected_task()?,
             KeyCode::Char('d') => self.show_task_diff()?,
             KeyCode::Char('D') => self.show_dependency_graph()?,
+            KeyCode::Char('b') => self.open_file_browser(),
             KeyCode::Char('W') => {
                 // `W` and not `R`/`r`: those are start-research and resume.
                 self.state.mobile_popup = Some(crate::tui::serve_control::MobilePopup::new());
@@ -7585,6 +7601,174 @@ impl App {
                 diff_content,
                 scroll_offset: 0,
             });
+        }
+        Ok(())
+    }
+
+    /// The repository `b` browses: the sidebar's repo row on a workspace
+    /// board, else the workspace's first repo; the project itself otherwise.
+    /// A workspace root is not a git toplevel, so it is never listed.
+    fn file_browser_root(&self) -> std::result::Result<(PathBuf, String), String> {
+        let board_root = self.board_root();
+        let Some(ws) = self.state.workspace.as_ref() else {
+            let label = board_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| board_root.display().to_string());
+            return Ok((board_root, label));
+        };
+        let rel = match self.state.repo_filter.as_deref() {
+            Some(rel) => rel.to_string(),
+            None => match ws.repos.first() {
+                Some(repo) => repo.rel.clone(),
+                None => return Err("this workspace lists no repos to browse".to_string()),
+            },
+        };
+        Ok((
+            crate::workspace::task_repo_root(&board_root, Some(&rel)),
+            rel,
+        ))
+    }
+
+    /// `b`: open the file browser on the current repository.
+    fn open_file_browser(&mut self) {
+        let (root, label) = match self.file_browser_root() {
+            Ok(found) => found,
+            Err(msg) => {
+                self.state.warning_message = Some((msg, Instant::now()));
+                return;
+            }
+        };
+        let paths = self.state.git_ops.list_files(&root);
+        if paths.is_empty() {
+            self.state.warning_message =
+                Some((format!("no files to browse in {label}"), Instant::now()));
+            return;
+        }
+        self.state.file_browser = Some(FileBrowser::new(root, label, &paths, fuzzy_score));
+    }
+
+    /// Read the selected file into the viewer. A file too large, unreadable,
+    /// or binary opens with a note in place of its contents.
+    fn open_selected_file(&mut self) {
+        let Some(browser) = self.state.file_browser.as_mut() else {
+            return;
+        };
+        let Some(rel) = browser.selected_file() else {
+            return;
+        };
+        let full = browser.root.join(&rel);
+        let view = match std::fs::metadata(&full) {
+            Err(e) => file_browser::FileView::note_only(&rel, format!("cannot read: {e}")),
+            // A symlink to a FIFO or device would block the UI thread on read.
+            Ok(meta) if !meta.is_file() => {
+                file_browser::FileView::note_only(&rel, "not a regular file — not shown")
+            }
+            Ok(meta) if meta.len() > file_browser::MAX_VIEW_BYTES => {
+                file_browser::FileView::note_only(
+                    &rel,
+                    format!(
+                        "file is {} KiB — larger than {} KiB, not shown",
+                        meta.len() / 1024,
+                        file_browser::MAX_VIEW_BYTES / 1024
+                    ),
+                )
+            }
+            Ok(_) => match std::fs::read(&full) {
+                Ok(bytes) => file_browser::view_from_bytes(&rel, &bytes),
+                Err(e) => file_browser::FileView::note_only(&rel, format!("cannot read: {e}")),
+            },
+        };
+        browser.viewer = Some(view);
+    }
+
+    fn handle_file_browser_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        use crossterm::event::KeyModifiers;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let Some(browser) = self.state.file_browser.as_mut() else {
+            return Ok(());
+        };
+
+        // The viewer: one file's contents.
+        if let Some(view) = browser.viewer.as_mut() {
+            let height = browser.view_height.get();
+            if let Some(action) = scroll_action_for(key) {
+                match action {
+                    PopupScroll::Up(n) => view.scroll_by(-n, height),
+                    PopupScroll::Down(n) => view.scroll_by(n, height),
+                    PopupScroll::Bottom => view.bottom(height),
+                }
+                return Ok(());
+            }
+            match key.code {
+                KeyCode::Char('q') => self.state.file_browser = None,
+                KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => browser.viewer = None,
+                KeyCode::Char('j') | KeyCode::Down => view.scroll_by(1, height),
+                KeyCode::Char('k') | KeyCode::Up => view.scroll_by(-1, height),
+                KeyCode::Char('g') | KeyCode::Home => view.top(),
+                KeyCode::Char('G') | KeyCode::End => view.bottom(height),
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        // Typing into the filter: it owns printable keys and `Esc`.
+        if browser.filter.as_ref().is_some_and(|f| f.typing) {
+            match key.code {
+                KeyCode::Esc => browser.cancel_filter(),
+                KeyCode::Enter => {
+                    if browser.selected_file().is_some() {
+                        browser.stop_typing();
+                        self.open_selected_file();
+                    } else {
+                        browser.stop_typing();
+                    }
+                }
+                KeyCode::Backspace => browser.pop_char(),
+                KeyCode::Down => browser.move_down(),
+                KeyCode::Up => browser.move_up(),
+                KeyCode::Char('n') if ctrl => browser.move_down(),
+                KeyCode::Char('p') if ctrl => browser.move_up(),
+                KeyCode::Char(c) if !ctrl && !alt => browser.push_char(c),
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        // The tree.
+        if let Some(action) = scroll_action_for(key) {
+            match action {
+                PopupScroll::Up(n) => browser.move_by(-(n as isize)),
+                PopupScroll::Down(n) => browser.move_by(n as isize),
+                PopupScroll::Bottom => browser.last(),
+            }
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Char('q') => self.state.file_browser = None,
+            KeyCode::Esc => {
+                if browser.filter.is_some() {
+                    browser.clear_filter_keep_selection();
+                } else {
+                    self.state.file_browser = None;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => browser.move_down(),
+            KeyCode::Char('k') | KeyCode::Up => browser.move_up(),
+            KeyCode::Char('g') | KeyCode::Home => browser.first(),
+            KeyCode::Char('G') | KeyCode::End => browser.last(),
+            KeyCode::Char('l') | KeyCode::Right => browser.expand(),
+            KeyCode::Char('h') | KeyCode::Left => browser.collapse(),
+            KeyCode::Char('/') => browser.start_filter(),
+            KeyCode::Enter => {
+                if browser.selected_is_dir() {
+                    browser.toggle();
+                } else {
+                    self.open_selected_file();
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -16505,6 +16689,173 @@ fn config_editor_area(editor: &super::config_editor::ConfigEditor, area: Rect) -
 /// height — in one column the whole reference is a tall thin strip that has to
 /// be scrolled even in a large window. Falls back to one column on a narrow
 /// terminal, where two would not fit side by side at all.
+/// The `b` overlay: the tree (with the filter line when one is open), or the
+/// open file with line numbers. Writes the heights it had room for back into
+/// the browser so paging and clamping match what is on screen.
+fn draw_file_browser(state: &AppState, browser: &FileBrowser, frame: &mut Frame, area: Rect) {
+    let theme = &state.config.theme;
+    let border = hex_to_color(&theme.color_popup_border);
+    let selected_color = hex_to_color(&theme.color_selected);
+    let text_color = hex_to_color(&theme.color_text);
+    let accent = hex_to_color(&theme.color_accent);
+    let dimmed = hex_to_color(&theme.color_dimmed);
+
+    let popup_area = centered_rect(80, 85, area);
+    frame.render_widget(Clear, popup_area);
+
+    let title = match &browser.viewer {
+        Some(view) => format!(" {} › {} ", browser.label, view.path),
+        None => format!(" Files: {} ", browser.label),
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default().fg(hex_to_color(&theme.color_popup_header)),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border));
+    let inner = block.inner(popup_area);
+    frame.render_widget(block, popup_area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(1)])
+        .split(inner);
+    let (body, footer_area) = (chunks[0], chunks[1]);
+    let footer_style = Style::default().fg(dimmed);
+
+    if let Some(view) = &browser.viewer {
+        let note_rows = u16::from(view.note.is_some());
+        let text_area = Rect {
+            y: body.y + note_rows,
+            height: body.height.saturating_sub(note_rows),
+            ..body
+        };
+        if let Some(note) = &view.note {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!("({note})"),
+                    Style::default().fg(selected_color),
+                )),
+                Rect { height: 1, ..body },
+            );
+        }
+        let height = text_area.height as usize;
+        browser.view_height.set(height);
+        let scroll = view.scroll.min(view.max_scroll(height));
+        let gutter = view.lines.len().max(1).to_string().len();
+        let lines: Vec<Line> = view
+            .lines
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(height)
+            .map(|(i, line)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:>gutter$} ", i + 1),
+                        Style::default().fg(dimmed),
+                    ),
+                    Span::styled(line.as_str(), Style::default().fg(text_color)),
+                ])
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), text_area);
+
+        let position = if view.lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  {}-{}/{}",
+                scroll + 1,
+                (scroll + height).min(view.lines.len()),
+                view.lines.len()
+            )
+        };
+        let footer = format!(
+            " [j/k] scroll  [C-d/u] page  [g/G] top/bottom  [h/Esc] back  [q] close{position}"
+        );
+        frame.render_widget(Paragraph::new(footer).style(footer_style), footer_area);
+        return;
+    }
+
+    let filter_rows = u16::from(browser.filter.is_some());
+    let list_area = Rect {
+        y: body.y + filter_rows,
+        height: body.height.saturating_sub(filter_rows),
+        ..body
+    };
+    if let Some(filter) = &browser.filter {
+        let caret = if filter.typing { "▏" } else { "" };
+        let line = Line::from(vec![
+            Span::styled("/", Style::default().fg(accent)),
+            Span::styled(
+                format!("{}{caret}", filter.query),
+                Style::default().fg(text_color),
+            ),
+            Span::styled(
+                format!("   {} of {} files", browser.match_count(), browser.file_count()),
+                Style::default().fg(dimmed),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), Rect { height: 1, ..body });
+    }
+
+    let height = list_area.height as usize;
+    browser.list_height.set(height);
+    let rows = browser.rows();
+    // Scroll only as far as needed to keep the cursor on screen.
+    let mut offset = browser.list_offset.get();
+    if browser.selected < offset {
+        offset = browser.selected;
+    } else if height > 0 && browser.selected >= offset + height {
+        offset = browser.selected + 1 - height;
+    }
+    offset = offset.min(rows.len().saturating_sub(height));
+    browser.list_offset.set(offset);
+
+    let lines: Vec<Line> = if rows.is_empty() {
+        vec![Line::from(Span::styled(
+            "  no file matches",
+            Style::default().fg(dimmed),
+        ))]
+    } else {
+        rows.iter()
+            .enumerate()
+            .skip(offset)
+            .take(height)
+            .map(|(i, row)| {
+                let marker = match (row.is_dir, row.expanded) {
+                    (true, true) => "▾ ",
+                    (true, false) => "▸ ",
+                    (false, _) => "  ",
+                };
+                let name = if row.is_dir {
+                    format!("{}/", browser.name(row.node))
+                } else {
+                    browser.name(row.node).to_string()
+                };
+                let mut style = Style::default().fg(if row.is_dir { accent } else { text_color });
+                if i == browser.selected {
+                    style = style.fg(Color::Black).bg(selected_color);
+                }
+                Line::from(vec![
+                    Span::raw("  ".repeat(row.depth)),
+                    Span::styled(format!("{marker}{name}"), style),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines), list_area);
+
+    let footer = if browser.filter.as_ref().is_some_and(|f| f.typing) {
+        " type to filter  [↑/↓] move  [Enter] view  [Esc] cancel"
+    } else {
+        " [j/k] move  [l/h] open/close  [Enter] view  [/] filter  [q] close"
+    };
+    frame.render_widget(Paragraph::new(footer).style(footer_style), footer_area);
+}
+
 fn draw_help(state: &AppState, scroll: usize, frame: &mut Frame, area: Rect) {
     const PADDING: u16 = 2;
     const GUTTER: u16 = 3;
