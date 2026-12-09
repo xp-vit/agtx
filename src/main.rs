@@ -22,6 +22,9 @@ async fn main() -> Result<()> {
         // are handled here rather than in the `mode` match below because that
         // match filters out every `--`-prefixed argument, so `--version` would
         // otherwise fall through and open the current directory as a project.
+        // A bad `AGTX_TMUX_SERVER` must stop everything that talks to tmux;
+        // falling back to the default server would share it with another agtx.
+        agtx::tmux::validate_agent_server_env()?;
         match raw.get(1).map(String::as_str) {
             Some("--version" | "-V" | "version") => {
                 println!("agtx {}", env!("CARGO_PKG_VERSION"));

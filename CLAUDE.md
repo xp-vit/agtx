@@ -267,6 +267,8 @@ Databases stored centrally in the platform data dir (`GlobalConfig::data_dir`, v
 ### Tmux Architecture
 Dedicated tmux server named `agtx` (`tmux -L agtx`). Each project gets its own session (named after project); each task gets its own window in that session. Separate from the user's regular tmux. View: `tmux -L agtx list-windows -a`; attach: `tmux -L agtx attach`.
 
+`AGTX_TMUX_SERVER` overrides the server name (`tmux::agent_server()`, read once; `DEFAULT_AGENT_SERVER` otherwise) so a second binary — a local dev build — does not share a project's session. Validated at startup (`[A-Za-z0-9._-]`; a bad value exits rather than falling back to `agtx`). Task processes (MCP server, hooks) inherit it from the tmux server's environment.
+
 ### Orchestrator Agent (Experimental)
 A dedicated agent (the project's `default_agent`) that autonomously manages the board. Enabled with `--experimental`, toggled with `O`.
 

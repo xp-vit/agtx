@@ -65,10 +65,11 @@ from typing import Any, Iterable
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # The tmux server the runner starts TUIs on. agtx spawns agent windows on its
-# own `agtx` server; keeping the TUIs elsewhere means killing ours never takes
-# an agent pane with it.
+# own `agtx` server (or `AGTX_TMUX_SERVER`, which the TUI inherits from this
+# process); keeping the TUIs elsewhere means killing ours never takes an agent
+# pane with it.
 TUI_SERVER = "agtx-smoke"
-AGENT_SERVER = "agtx"
+AGENT_SERVER = os.environ.get("AGTX_TMUX_SERVER", "").strip() or "agtx"
 
 # Phases the runner can drive, in order. Research is deliberately absent: it runs
 # in place on a Backlog task and is a different transition shape.
