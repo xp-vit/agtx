@@ -33,6 +33,32 @@ cargo build --release
 cp target/release/agtx ~/.local/bin/
 ```
 
+### Running a Local Build Beside the Release
+
+To try a branch without replacing the `agtx` you use day to day, install it as
+`agtx-dev`:
+
+```bash
+scripts/dev-install.sh             # release build with the `serve` feature
+scripts/dev-install.sh --no-serve  # without it
+```
+
+The script installs to `~/.local/bin/agtx-dev` (override with `AGTX_DEV_INSTALL_DIR`)
+and never touches `~/.local/bin/agtx`. Run it through an alias that gives it its
+own state and turns off self-update:
+
+```bash
+alias agtx-dev='AGTX_DATA_DIR=$HOME/.local/share/agtx-dev AGTX_CONFIG_DIR=$HOME/.config/agtx-dev AGTX_NO_UPDATE_CHECK=1 ~/.local/bin/agtx-dev'
+```
+
+- **Separate data dir**: at startup agtx re-deploys hooks and MCP configs in every
+  task worktree that a different binary set up. On the shared database, the dev
+  binary would repoint your live tasks at itself.
+- **No update check**: `u` replaces the running binary with the latest GitHub release.
+- **Same project, same tmux session**: both binaries use the tmux server `agtx`,
+  and a session is named after its project. Test the dev build on a different
+  repository than the one your regular board has open.
+
 ## Ways to Contribute
 
 ### Bug Reports
