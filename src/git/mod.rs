@@ -38,6 +38,31 @@ pub fn repo_root(path: &Path) -> Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(root))
 }
 
+/// Whether `path` is the top of a git working tree — not merely somewhere
+/// inside one.
+///
+/// `is_git_repo` answers true anywhere below a repository, which is the wrong
+/// question for a workspace: a repo directory that lost its `.git` would
+/// otherwise resolve to the enclosing repository and have worktrees cut from
+/// it.
+pub fn is_git_toplevel(path: &Path) -> bool {
+    let Ok(output) = Command::new("git")
+        .current_dir(path)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let top = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    match (top.canonicalize(), path.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Get current branch name
 pub fn current_branch(path: &Path) -> Result<String> {
     let output = Command::new("git")

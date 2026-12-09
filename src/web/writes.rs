@@ -166,6 +166,8 @@ pub struct CreateTask {
     pub plugin: Option<String>,
     pub referenced_tasks: Option<String>,
     pub base_branch: Option<String>,
+    /// Workspace boards only: the repository the task runs in.
+    pub repo: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -192,7 +194,17 @@ pub async fn create_task(
     let (agent, plugin) = defaults_for(&state, &pid);
     let project_name = project_name_for(&state, &pid);
 
+    // On a workspace board a task must name its repository, as on the desktop.
+    let workspace = state
+        .project_path(&pid)
+        .ok()
+        .and_then(|p| crate::workspace::Workspace::load(&p));
+    let repo_path =
+        crate::workspace::resolve_task_repo(workspace.as_ref(), body.repo.as_deref(), false)
+            .map_err(ApiError::BadRequest)?;
+
     let mut task = Task::new(title, &agent, &project_name);
+    task.repo_path = repo_path;
     task.description = body.description;
     task.plugin = body.plugin.or(plugin);
     task.referenced_tasks = body.referenced_tasks;

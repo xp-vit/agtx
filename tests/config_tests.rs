@@ -115,6 +115,8 @@ fn test_merged_config_project_overrides() {
         branch_prefix: None,
         workflow_plugin: None,
         skip_worktree: None,
+        workspace: None,
+        repos: None,
     };
 
     let merged = MergedConfig::merge(&global, &project);
@@ -815,4 +817,42 @@ fn a_project_config_overrides_the_global_default_agent() {
         MergedConfig::merge(&global, &ProjectConfig::default()).default_agent,
         "opencode"
     );
+}
+
+/// `workspace` and `repos` are hand-written; a save by agtx (the `P` picker,
+/// the config editor) must keep them and the comments around them.
+#[test]
+fn workspace_keys_survive_a_save_with_their_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".agtx")).unwrap();
+    std::fs::write(
+        dir.path().join(".agtx/config.toml"),
+        "# one board for the whole folder\nworkspace = true\n# only these\nrepos = [\"api\", \"services/web\"]\n",
+    )
+    .unwrap();
+
+    let mut config = ProjectConfig::load(dir.path()).unwrap();
+    assert_eq!(config.workspace, Some(true));
+    assert_eq!(
+        config.repos.as_deref(),
+        Some(&["api".to_string(), "services/web".to_string()][..])
+    );
+    config.workflow_plugin = Some("gsd".to_string());
+    config.save(dir.path()).unwrap();
+
+    let text = std::fs::read_to_string(dir.path().join(".agtx/config.toml")).unwrap();
+    assert!(text.contains("# one board for the whole folder"), "{text}");
+    assert!(text.contains("# only these"), "{text}");
+    let reloaded = ProjectConfig::load(dir.path()).unwrap();
+    assert_eq!(reloaded.workspace, Some(true));
+    assert_eq!(reloaded.repos, config.repos);
+    assert_eq!(reloaded.workflow_plugin.as_deref(), Some("gsd"));
+
+    // Clearing `repos` removes the key rather than leaving it behind.
+    let mut cleared = reloaded;
+    cleared.repos = None;
+    cleared.save(dir.path()).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(".agtx/config.toml")).unwrap();
+    assert!(!text.contains("repos"), "{text}");
+    assert!(text.contains("workspace = true"), "{text}");
 }

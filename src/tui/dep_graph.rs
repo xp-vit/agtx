@@ -164,7 +164,9 @@ pub fn build_dep_graph(tasks: &[Task], deps_satisfied: impl Fn(&Task) -> bool) -
         .iter()
         .map(|task| {
             let level = *level_of.get(&task.id).unwrap_or(&0);
-            let unblocked = task.status == TaskStatus::Backlog && deps_satisfied(task);
+            // An epic never leaves Backlog by a move, so it is never batch-movable.
+            let unblocked =
+                task.status == TaskStatus::Backlog && !task.is_epic() && deps_satisfied(task);
             let dep_titles = deps
                 .get(&task.id)
                 .map(|d| {
@@ -232,6 +234,9 @@ mod tests {
             escalation_note: None,
             base_branch: None,
             phase_entered_at: None,
+            kind: crate::db::TaskKind::Task,
+            parent_id: None,
+            repo_path: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

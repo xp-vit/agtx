@@ -45,6 +45,14 @@ pub const HELP: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        title: "Epics",
+        entries: &[
+            e("R", "Research an epic, in place"),
+            e("s", "Split an epic into child tasks"),
+            e("z", "Collapse or expand an epic's lane"),
+        ],
+    },
+    HelpSection {
         title: "Project",
         entries: &[
             e(",", "Configuration"),

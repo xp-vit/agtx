@@ -990,3 +990,217 @@ fn a_runtime_row_remembers_the_status_it_was_computed_for() {
     assert_eq!(row.status, Some(TaskStatus::Running));
     assert_eq!(row.phase_status, PhaseStatus::Ready);
 }
+
+// === Epics ===
+
+fn epic(title: &str) -> Task {
+    let mut t = Task::new(title, "claude", "p");
+    t.kind = agtx::db::TaskKind::Epic;
+    t
+}
+
+fn child_of(title: &str, epic_id: &str) -> Task {
+    let mut t = Task::new(title, "claude", "p");
+    t.parent_id = Some(epic_id.to_string());
+    t
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn kind_and_parent_round_trip_through_every_writer() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let e = epic("Payments");
+    db.create_task(&e).unwrap();
+
+    // create_task
+    let a = child_of("A", &e.id);
+    db.create_task(&a).unwrap();
+    // create_tasks_batch
+    let b = child_of("B", &e.id);
+    db.create_tasks_batch(&[b.clone()]).unwrap();
+
+    let got = db.get_task(&e.id).unwrap().unwrap();
+    assert!(got.is_epic());
+    assert_eq!(got.parent_id, None);
+    assert_eq!(db.get_task(&a.id).unwrap().unwrap().parent_id.as_deref(), Some(e.id.as_str()));
+    assert_eq!(db.get_task(&b.id).unwrap().unwrap().parent_id.as_deref(), Some(e.id.as_str()));
+
+    // update_task
+    let mut a2 = db.get_task(&a.id).unwrap().unwrap();
+    a2.parent_id = None;
+    db.update_task(&a2).unwrap();
+    assert_eq!(db.get_task(&a.id).unwrap().unwrap().parent_id, None);
+    let mut e2 = db.get_task(&e.id).unwrap().unwrap();
+    e2.kind = agtx::db::TaskKind::Task;
+    db.update_task(&e2).unwrap();
+    assert!(!db.get_task(&e.id).unwrap().unwrap().is_epic());
+}
+
+#[test]
+fn a_new_task_is_a_plain_task_with_no_parent() {
+    let t = Task::new("x", "claude", "p");
+    assert_eq!(t.kind, agtx::db::TaskKind::Task);
+    assert!(t.parent_id.is_none());
+}
+
+#[test]
+fn an_unknown_kind_reads_as_a_plain_task() {
+    assert_eq!(agtx::db::TaskKind::from_str("story"), agtx::db::TaskKind::Task);
+    assert_eq!(agtx::db::TaskKind::from_str("epic"), agtx::db::TaskKind::Epic);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn get_children_lists_an_epics_children_oldest_first() {
+    let db = Database::open_in_memory_project().unwrap();
+    let e = epic("E");
+    db.create_task(&e).unwrap();
+    let mut first = child_of("first", &e.id);
+    first.created_at = chrono::Utc::now() - chrono::Duration::seconds(10);
+    let second = child_of("second", &e.id);
+    let unrelated = Task::new("other", "claude", "p");
+    db.create_task(&second).unwrap();
+    db.create_task(&first).unwrap();
+    db.create_task(&unrelated).unwrap();
+
+    let titles: Vec<String> = db
+        .get_children(&e.id)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(titles, vec!["first", "second"]);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn detaching_children_keeps_them_as_plain_tasks() {
+    let db = Database::open_in_memory_project().unwrap();
+    let e = epic("E");
+    db.create_task(&e).unwrap();
+    let c = child_of("c", &e.id);
+    db.create_task(&c).unwrap();
+
+    assert_eq!(db.detach_children(&e.id).unwrap(), 1);
+    assert!(db.get_children(&e.id).unwrap().is_empty());
+    assert_eq!(db.get_task(&c.id).unwrap().unwrap().parent_id, None);
+}
+
+/// An epic never reaches Review, so if its parent link were read as a
+/// dependency its children could never start.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_child_of_a_backlog_epic_is_not_blocked_by_it() {
+    let db = Database::open_in_memory_project().unwrap();
+    let e = epic("E");
+    db.create_task(&e).unwrap();
+    let c = child_of("c", &e.id);
+    db.create_task(&c).unwrap();
+    assert!(db.deps_satisfied(&c));
+}
+
+#[test]
+fn epic_state_is_derived_from_the_epic_and_its_children() {
+    use agtx::db::{epic_state, ready_to_close, EpicProgress, EpicState};
+    let e = epic("E");
+    let mut done = child_of("a", &e.id);
+    done.status = TaskStatus::Done;
+    let running = {
+        let mut t = child_of("b", &e.id);
+        t.status = TaskStatus::Running;
+        t
+    };
+
+    assert_eq!(epic_state(&e, &[], false), EpicState::Backlog);
+    assert_eq!(epic_state(&e, &[], true), EpicState::Researching);
+    assert_eq!(epic_state(&e, &[&done, &running], true), EpicState::Tracking);
+    let mut closed = e.clone();
+    closed.status = TaskStatus::Done;
+    assert_eq!(epic_state(&closed, &[&done], false), EpicState::Done);
+
+    assert_eq!(EpicProgress::of(&[&done, &running]), EpicProgress { done: 1, total: 2 });
+    assert!(!ready_to_close(&[]), "an unsplit epic is never ready to close");
+    assert!(!ready_to_close(&[&done, &running]));
+    assert!(ready_to_close(&[&done]));
+}
+
+/// A database created before the columns existed gains them, and its rows
+/// read as plain tasks with no parent.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_old_database_gains_kind_and_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+                status TEXT NOT NULL DEFAULT 'backlog', agent TEXT NOT NULL,
+                project_id TEXT NOT NULL, session_name TEXT, worktree_path TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks (id, title, status, agent, project_id, created_at, updated_at)
+             VALUES ('t1', 'old', 'backlog', 'claude', 'p',
+                     '2024-01-01T00:00:00+00:00', '2024-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+    let db = Database::open_project_at_path(&path).unwrap();
+    let t = db.get_task("t1").unwrap().unwrap();
+    assert_eq!(t.kind, agtx::db::TaskKind::Task);
+    assert_eq!(t.parent_id, None);
+}
+
+// === Workspaces ===
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn repo_path_round_trips_through_every_writer() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let mut a = Task::new("A", "claude", "ws");
+    a.repo_path = Some("services/api".to_string());
+    db.create_task(&a).unwrap();
+    let mut b = Task::new("B", "claude", "ws");
+    b.repo_path = Some("web".to_string());
+    db.create_tasks_batch(&[b.clone()]).unwrap();
+
+    assert_eq!(
+        db.get_task(&a.id).unwrap().unwrap().repo_path.as_deref(),
+        Some("services/api")
+    );
+    assert_eq!(db.get_task(&b.id).unwrap().unwrap().repo_path.as_deref(), Some("web"));
+
+    let mut a2 = db.get_task(&a.id).unwrap().unwrap();
+    a2.repo_path = None;
+    db.update_task(&a2).unwrap();
+    assert_eq!(db.get_task(&a.id).unwrap().unwrap().repo_path, None);
+}
+
+/// A database created before the column existed gains it, and its rows read
+/// as single-repo tasks.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_old_database_gains_repo_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+                status TEXT NOT NULL DEFAULT 'backlog', agent TEXT NOT NULL,
+                project_id TEXT NOT NULL, session_name TEXT, worktree_path TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks (id, title, status, agent, project_id, created_at, updated_at)
+             VALUES ('t1', 'old', 'backlog', 'claude', 'p',
+                     '2024-01-01T00:00:00+00:00', '2024-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+    let db = Database::open_project_at_path(&path).unwrap();
+    let mut t = db.get_task("t1").unwrap().unwrap();
+    assert_eq!(t.repo_path, None);
+    t.repo_path = Some("api".to_string());
+    db.update_task(&t).unwrap();
+    assert_eq!(db.get_task("t1").unwrap().unwrap().repo_path.as_deref(), Some("api"));
+}

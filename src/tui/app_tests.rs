@@ -318,6 +318,9 @@ fn test_create_pr_with_content_success() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
+        repo_path: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -419,6 +422,9 @@ fn test_create_pr_with_content_no_changes() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
+        repo_path: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -479,6 +485,9 @@ fn test_create_pr_with_content_push_failure() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
+        repo_path: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -545,6 +554,9 @@ fn test_push_changes_to_existing_pr_success() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
+        repo_path: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -602,6 +614,9 @@ fn test_push_changes_to_existing_pr_no_changes() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
+        repo_path: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -642,6 +657,9 @@ fn test_push_changes_to_existing_pr_no_url() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
+        repo_path: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -1563,7 +1581,7 @@ fn test_delete_task_resources_full_cleanup() {
     task.worktree_path = Some("/tmp/worktree".to_string());
     task.branch_name = Some("task/abc-feature".to_string());
 
-    delete_task_resources(&task, None, Path::new("/project"), &mock_tmux, &mock_git);
+    delete_task_resources(&task, None, Path::new("/project"), Path::new("/project"), &mock_tmux, &mock_git);
 }
 
 /// Test delete_task_resources handles task without resources
@@ -1579,7 +1597,7 @@ fn test_delete_task_resources_no_resources() {
     let task = Task::new("Simple task", "claude", "project-1");
     // No session_name, worktree_path, or branch_name
 
-    delete_task_resources(&task, None, Path::new("/project"), &mock_tmux, &mock_git);
+    delete_task_resources(&task, None, Path::new("/project"), Path::new("/project"), &mock_tmux, &mock_git);
 }
 
 // =============================================================================
@@ -1906,25 +1924,29 @@ fn test_setup_task_worktree_success() {
 
     let result = setup_task_worktree(
         &mut task,
-        Path::new("/project"),
-        "my-project",
-        "implement this",
-        "main",
-        ".agtx/worktrees",
-        "task",
-        None,
-        None,
-        &None,
-        "claude",
-        &vec!["claude".to_string()],
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: "implement this".to_string(),
+            base_branch: "main".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: None,
+            init_script: None,
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+        },
         &mock_tmux,
         &mock_git,
         &mock_agent,
-        &[],
-        false,
-        false,
-        false,
-        None,
     );
 
     assert!(result.is_ok());
@@ -1967,25 +1989,29 @@ fn test_setup_task_worktree_sets_task_fields() {
 
     let target = setup_task_worktree(
         &mut task,
-        Path::new("/project"),
-        "my-project",
-        "fix the bug",
-        "main",
-        ".agtx/worktrees",
-        "task",
-        Some("CLAUDE.md".to_string()),
-        Some("./init.sh".to_string()),
-        &None,
-        "claude",
-        &vec!["claude".to_string()],
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: "fix the bug".to_string(),
+            base_branch: "main".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: Some("CLAUDE.md".to_string()),
+            init_script: Some("./init.sh".to_string()),
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+        },
         &mock_tmux,
         &mock_git,
         &mock_agent,
-        &[],
-        false,
-        false,
-        false,
-        None,
     )
     .unwrap();
     let target = target.target;
@@ -2043,25 +2069,29 @@ fn test_setup_task_worktree_worktree_creation_fails() {
 
     let result = setup_task_worktree(
         &mut task,
-        Path::new("/project"),
-        "my-project",
-        "do something",
-        "main",
-        ".agtx/worktrees",
-        "task",
-        None,
-        None,
-        &None,
-        "claude",
-        &vec!["claude".to_string()],
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: "do something".to_string(),
+            base_branch: "main".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: None,
+            init_script: None,
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+        },
         &mock_tmux,
         &mock_git,
         &mock_agent,
-        &[],
-        false,
-        false,
-        false,
-        None,
     );
 
     // Should succeed despite worktree creation failure (uses fallback path)
@@ -2107,25 +2137,29 @@ fn test_setup_task_worktree_tmux_window_fails() {
 
     let result = setup_task_worktree(
         &mut task,
-        Path::new("/project"),
-        "my-project",
-        "do something",
-        "main",
-        ".agtx/worktrees",
-        "task",
-        None,
-        None,
-        &None,
-        "claude",
-        &vec!["claude".to_string()],
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: "do something".to_string(),
+            base_branch: "main".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: None,
+            init_script: None,
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+        },
         &mock_tmux,
         &mock_git,
         &mock_agent,
-        &[],
-        false,
-        false,
-        false,
-        None,
     );
 
     // Should propagate the error
@@ -2167,25 +2201,29 @@ fn test_setup_task_worktree_creates_session_when_missing() {
 
     let result = setup_task_worktree(
         &mut task,
-        Path::new("/project"),
-        "my-project",
-        "do work",
-        "main",
-        ".agtx/worktrees",
-        "task",
-        None,
-        None,
-        &None,
-        "claude",
-        &vec!["claude".to_string()],
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: "do work".to_string(),
+            base_branch: "main".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: None,
+            init_script: None,
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+        },
         &mock_tmux,
         &mock_git,
         &mock_agent,
-        &[],
-        false,
-        false,
-        false,
-        None,
     );
 
     assert!(result.is_ok());
@@ -2230,25 +2268,29 @@ fn test_setup_task_worktree_passes_init_config() {
 
     let result = setup_task_worktree(
         &mut task,
-        Path::new("/project"),
-        "my-project",
-        "implement feature",
-        "development",
-        ".agtx/worktrees",
-        "task",
-        Some("CLAUDE.md,.env".to_string()),
-        Some("./setup.sh".to_string()),
-        &None,
-        "claude",
-        &vec!["claude".to_string()],
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: "implement feature".to_string(),
+            base_branch: "development".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: Some("CLAUDE.md,.env".to_string()),
+            init_script: Some("./setup.sh".to_string()),
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+        },
         &mock_tmux,
         &mock_git,
         &mock_agent,
-        &[],
-        false,
-        false,
-        false,
-        None,
     );
 
     assert!(result.is_ok());
@@ -2527,7 +2569,7 @@ fn test_agtx_plugin_has_commands() {
 #[test]
 fn test_enumerate_available_skills_claude() {
     let skills = skills::enumerate_available_skills("claude");
-    assert_eq!(skills.len(), 6);
+    assert_eq!(skills.len(), 7);
     let commands: Vec<&str> = skills.iter().map(|(c, _)| c.as_str()).collect();
     assert!(commands.contains(&"/agtx:research"));
     assert!(commands.contains(&"/agtx:plan"));
@@ -5659,6 +5701,7 @@ fn test_create_task_full_flow() {
 
     // Press Enter to move to description
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
     assert_eq!(
         app.state.wizard.as_ref().unwrap().title.as_str(),
@@ -5692,6 +5735,7 @@ fn test_create_task_without_description() {
 
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Quick fix");
+    press_key(&mut app, KeyCode::Enter); // to the epic step
     press_key(&mut app, KeyCode::Enter); // to description
     press_key(&mut app, KeyCode::Enter); // save with empty description
 
@@ -6105,7 +6149,7 @@ fn shift_tab_reported_as_a_modified_tab_still_steps_back() {
 
     app.handle_key(key_event(KeyCode::Tab, KeyModifiers::SHIFT))
         .unwrap();
-    assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
 }
 
 // --- config editor geometry ---
@@ -6276,6 +6320,9 @@ fn stepping_back_from_the_prompt_preserves_everything_typed() {
     assert_eq!(app.state.wizard.as_ref().unwrap().agent.selected, agent);
 
     press_key(&mut app, KeyCode::BackTab);
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
+
+    press_key(&mut app, KeyCode::BackTab);
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
     assert_eq!(wiz(&app).as_str(), "Fix login");
 
@@ -6294,7 +6341,7 @@ fn shift_tab_and_ctrl_b_step_back() {
     let mut app = make_test_app_with_agents();
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
-    advance_to(&mut app, WizardStep::Agent);
+    advance_to(&mut app, WizardStep::Epic);
 
     press_key(&mut app, KeyCode::BackTab);
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
@@ -7233,6 +7280,7 @@ fn test_skill_search_slash_trigger() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Type `/` at start of buffer — should trigger skill search
@@ -7252,6 +7300,7 @@ fn test_slash_no_trigger_mid_word() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // `/` after a letter (no space) — should NOT trigger skill search
@@ -7267,6 +7316,7 @@ fn test_slash_triggers_after_space() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // `/` after a space — should trigger skill search
@@ -7289,6 +7339,7 @@ fn test_task_ref_search_exclamation_trigger() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "New task");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Type `!` at start of buffer — should trigger task ref search
@@ -7312,6 +7363,7 @@ fn test_task_ref_inserts_reference() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Uses auth");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Trigger task ref search
@@ -7358,6 +7410,7 @@ fn test_task_ref_after_space() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Ref test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Type some text, then space + `!` — should trigger
@@ -7387,6 +7440,7 @@ fn test_korean_word_in_description_preserves_buffer_and_cursor() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Typing two Korean chars should not panic and should yield correct buffer
@@ -7402,6 +7456,7 @@ fn test_korean_then_ascii_does_not_panic() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Korean char followed by ASCII must not panic on insert
@@ -7417,6 +7472,7 @@ fn test_korean_backspace_removes_whole_char_in_description() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     type_str(&mut app, "안녕");
@@ -7432,6 +7488,7 @@ fn test_korean_left_arrow_moves_whole_char_in_description() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     type_str(&mut app, "안녕");
@@ -7497,6 +7554,7 @@ fn test_delete_removes_whole_multibyte_char_in_description() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     type_str(&mut app, "안녕");
@@ -11527,6 +11585,7 @@ fn test_cleanup_does_not_archive_hook_status_files() {
         &task.worktree_path,
         None,
         project_dir.path(),
+        project_dir.path(),
         &mock_tmux,
         &mock_git,
     );
@@ -11572,6 +11631,7 @@ fn test_cleanup_task_resources_archives_md_files() {
         &task.session_name,
         &task.worktree_path,
         None,
+        project_dir.path(),
         project_dir.path(),
         &mock_tmux,
         &mock_git,
@@ -11625,6 +11685,7 @@ fn test_cleanup_task_resources_kills_window_and_removes_worktree() {
         &Some("/tmp/wt".to_string()),
         None,
         Path::new("/tmp/proj"),
+        Path::new("/tmp/proj"),
         &mock_tmux,
         &mock_git,
     );
@@ -11643,6 +11704,7 @@ fn test_cleanup_task_resources_noop_when_no_session_or_worktree() {
         &None,
         &None,
         None,
+        Path::new("/tmp/proj"),
         Path::new("/tmp/proj"),
         &mock_tmux,
         &mock_git,
@@ -11677,7 +11739,7 @@ fn test_delete_task_resources_removes_worktree_without_a_branch() {
     task.worktree_path = Some("/tmp/wt".to_string());
     task.branch_name = None;
 
-    delete_task_resources(&task, None, Path::new("/tmp/proj"), &mock_tmux, &mock_git);
+    delete_task_resources(&task, None, Path::new("/tmp/proj"), Path::new("/tmp/proj"), &mock_tmux, &mock_git);
 }
 
 /// The converse is deliberately *not* symmetric. A task with a branch and no
@@ -11696,7 +11758,7 @@ fn test_delete_task_resources_keeps_branch_of_a_done_task() {
     task.worktree_path = None;
     task.branch_name = Some("task/finished".to_string());
 
-    delete_task_resources(&task, None, Path::new("/tmp/proj"), &mock_tmux, &mock_git);
+    delete_task_resources(&task, None, Path::new("/tmp/proj"), Path::new("/tmp/proj"), &mock_tmux, &mock_git);
 }
 
 #[test]
@@ -11723,7 +11785,7 @@ fn test_delete_task_resources_kills_window_removes_worktree_and_deletes_branch()
     task.worktree_path = Some("/tmp/wt".to_string());
     task.branch_name = Some("task/my-task".to_string());
 
-    delete_task_resources(&task, None, Path::new("/tmp/proj"), &mock_tmux, &mock_git);
+    delete_task_resources(&task, None, Path::new("/tmp/proj"), Path::new("/tmp/proj"), &mock_tmux, &mock_git);
 }
 
 #[test]
@@ -11734,7 +11796,7 @@ fn test_delete_task_resources_noop_when_no_session_or_worktree() {
 
     let task = make_test_task("t2", "Nothing to clean", TaskStatus::Backlog);
     // session_name and worktree_path both None → no mock calls
-    delete_task_resources(&task, None, Path::new("/tmp/proj"), &mock_tmux, &mock_git);
+    delete_task_resources(&task, None, Path::new("/tmp/proj"), Path::new("/tmp/proj"), &mock_tmux, &mock_git);
 }
 
 // --- save_task ---
@@ -13379,6 +13441,7 @@ fn test_switch_to_project_reloads_config() {
             .to_string_lossy()
             .to_string(),
         path: project_dir.path().to_string_lossy().to_string(),
+        kind: ProjectKind::Project,
     };
     app.switch_to_project_keep_sidebar(&project_info).unwrap();
 
@@ -16805,6 +16868,7 @@ fn cleanup_reaps_pane_descendants_before_killing_the_window() {
         &Some("/tmp/wt".to_string()),
         None,
         Path::new("/tmp/proj"),
+        Path::new("/tmp/proj"),
         &mock_tmux,
         &mock_git,
     );
@@ -16852,6 +16916,7 @@ fn a_root_pid_is_refused_rather_than_reaped() {
         &Some("proj:task-win".to_string()),
         &Some("/tmp/wt".to_string()),
         None,
+        Path::new("/tmp/proj"),
         Path::new("/tmp/proj"),
         &mock_tmux,
         &mock_git,
@@ -17321,7 +17386,7 @@ fn the_exclude_cannot_hide_a_file_the_project_tracks() {
 #[test]
 #[cfg(feature = "test-mocks")]
 fn the_process_lookup_asks_ps_for_every_process() {
-    let src = include_str!("app.rs");
+    let src = include_str!("task_resources.rs");
     let call = src
         .find("\"-AEww\"")
         .map(|i| &src[i..(i + 40).min(src.len())]);
@@ -17798,4 +17863,624 @@ fn a_paste_into_the_title_is_flattened_to_one_line() {
     app.state.wizard = Some(crate::tui::wizard::WizardState::creating());
     app.handle_paste("fix\nthe   bug\n".to_string()).unwrap();
     assert_eq!(title_text(&app), "fix the bug");
+}
+
+// =============================================================================
+// Epics
+// =============================================================================
+
+#[cfg(feature = "test-mocks")]
+fn store_epic(app: &mut App, title: &str) -> Task {
+    let mut epic = Task::new(title, "claude", "p");
+    epic.kind = crate::db::TaskKind::Epic;
+    app.state.db.as_ref().unwrap().create_task(&epic).unwrap();
+    epic
+}
+
+#[cfg(feature = "test-mocks")]
+fn store_child(app: &mut App, title: &str, epic: &Task, status: TaskStatus) -> Task {
+    let mut child = Task::new(title, "claude", "p");
+    child.parent_id = Some(epic.id.clone());
+    child.status = status;
+    app.state.db.as_ref().unwrap().create_task(&child).unwrap();
+    child
+}
+
+#[cfg(feature = "test-mocks")]
+fn stored(app: &App, id: &str) -> Task {
+    app.state.db.as_ref().unwrap().get_task(id).unwrap().unwrap()
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_epic_never_moves_into_planning_or_running() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    app.refresh_tasks().unwrap();
+    assert!(app.state.board.select_task_by_id(&epic.id));
+
+    press_key(&mut app, KeyCode::Char('m'));
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+    let warning = app.state.warning_message.take().unwrap().0;
+    assert!(warning.contains("never enter Planning"), "{warning}");
+
+    press_key(&mut app, KeyCode::Char('M'));
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+    assert!(app.state.warning_message.is_some());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn splitting_needs_the_epics_research_first() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&epic.id);
+
+    press_key(&mut app, KeyCode::Char('s'));
+    let warning = app.state.warning_message.take().unwrap().0;
+    assert!(warning.contains("Research the epic first"), "{warning}");
+    assert!(stored(&app, &epic.id).session_name.is_none());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn only_an_epic_can_be_split() {
+    let mut app = make_test_app();
+    let task = Task::new("plain", "claude", "p");
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&task.id);
+
+    press_key(&mut app, KeyCode::Char('s'));
+    let warning = app.state.warning_message.take().unwrap().0;
+    assert!(warning.contains("Only an epic"), "{warning}");
+}
+
+/// The split runs in a fresh window in the epic's worktree, launched with
+/// `/agtx:split <epic id>` and a prompt naming the children it already has.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn splitting_opens_a_fresh_session_running_the_split_skill() {
+    let worktree = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(worktree.path().join(".agtx")).unwrap();
+    std::fs::write(worktree.path().join(".agtx/research.md"), "# research").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let tx = std::sync::Mutex::new(tx);
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_window_exists().returning(|_| Ok(false));
+    mock_tmux.expect_has_session().returning(|_| true);
+    mock_tmux
+        .expect_create_window()
+        .returning(move |_, _, _, cmd, _, _| {
+            let _ = tx.lock().unwrap().send(cmd.unwrap_or_default());
+            Ok(())
+        });
+    let mut mock_registry = MockAgentRegistry::new();
+    mock_registry.expect_get().returning(|_| {
+        let mut agent = MockAgentOperations::new();
+        agent
+            .expect_prompt_injection()
+            .returning(|| crate::agent::PromptInjection::Argv);
+        agent
+            .expect_build_interactive_command()
+            .returning(|prompt| format!("claude '{prompt}'"));
+        Arc::new(agent)
+    });
+    let mut app = App::new_for_test(
+        Some(PathBuf::from("/tmp/test-project")),
+        Arc::new(mock_tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+
+    let mut epic = store_epic(&mut app, "Payments");
+    epic.worktree_path = Some(worktree.path().to_string_lossy().to_string());
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    let child = store_child(&mut app, "Card form", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&epic.id);
+
+    press_key(&mut app, KeyCode::Char('s'));
+
+    let cmd = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the split window was opened");
+    assert!(cmd.contains(&format!("/agtx:split {}", epic.id)), "{cmd}");
+    assert!(cmd.contains(&child.id), "the prompt names existing children: {cmd}");
+    let after = stored(&app, &epic.id);
+    assert!(after.session_name.is_some());
+    assert_eq!(after.status, TaskStatus::Backlog);
+    // The split skill is deployed into the epic's worktree.
+    assert!(worktree
+        .path()
+        .join(".agtx/skills/agtx-split/SKILL.md")
+        .exists());
+}
+
+#[test]
+fn the_split_prompt_lists_existing_children_so_a_rerun_adds_only_what_is_missing() {
+    let mut epic = Task::new("Payments", "claude", "p");
+    epic.kind = crate::db::TaskKind::Epic;
+    let fresh = split_prompt(&epic, &[]);
+    assert!(fresh.contains("Payments") && fresh.contains(&epic.id));
+    assert!(fresh.contains("no children yet"));
+
+    let mut child = Task::new("Card form", "claude", "p");
+    child.status = TaskStatus::Running;
+    let rerun = split_prompt(&epic, &[child.clone()]);
+    assert!(rerun.contains(&format!("- [running] Card form ({})", child.id)), "{rerun}");
+    assert!(rerun.contains("only what is missing"));
+}
+
+/// An epic closes itself once its last child is Done.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_epic_closes_when_its_last_child_is_done() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let a = store_child(&mut app, "a", &epic, TaskStatus::Done);
+    let b = store_child(&mut app, "b", &epic, TaskStatus::Review);
+    app.refresh_tasks().unwrap();
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+    assert!(app.state.board.has_epic_lanes());
+
+    let mut b = stored(&app, &b.id);
+    b.status = TaskStatus::Done;
+    app.state.db.as_ref().unwrap().update_task(&b).unwrap();
+    app.refresh_tasks().unwrap();
+
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Done);
+    assert!(!app.state.board.has_epic_lanes(), "a closed epic heads no lane");
+    let _ = a;
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_unsplit_epic_does_not_close() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    app.refresh_tasks().unwrap();
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn deleting_an_epic_keeps_its_children() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let child = store_child(&mut app, "a", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+
+    app.perform_delete_task(&epic.id).unwrap();
+    assert!(app.state.db.as_ref().unwrap().get_task(&epic.id).unwrap().is_none());
+    assert_eq!(stored(&app, &child.id).parent_id, None);
+}
+
+/// A child's worktree gets the epic's research, from the epic's worktree or
+/// from its archive once that is gone.
+#[test]
+fn a_child_gets_its_epics_research() {
+    let project = tempfile::tempdir().unwrap();
+    let epic_wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(epic_wt.path().join(".agtx")).unwrap();
+    std::fs::write(epic_wt.path().join(".agtx/research.md"), "from worktree").unwrap();
+    let refs = project.path().join("child/.agtx/references");
+
+    let info = ReferencedTaskInfo {
+        slug: "abc-payments".to_string(),
+        branch_name: None,
+        worktree_path: Some(epic_wt.path().to_string_lossy().to_string()),
+        repo_root: None,
+        parent_epic: true,
+    };
+    copy_epic_research(&info, project.path(), &refs);
+    assert_eq!(
+        std::fs::read_to_string(refs.join("abc-payments/research.md")).unwrap(),
+        "from worktree"
+    );
+
+    let archive = project.path().join(".agtx/archive/abc-payments");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join("research.md"), "from archive").unwrap();
+    let gone = ReferencedTaskInfo {
+        worktree_path: None,
+        ..info
+    };
+    let refs2 = project.path().join("child2/.agtx/references");
+    copy_epic_research(&gone, project.path(), &refs2);
+    assert_eq!(
+        std::fs::read_to_string(refs2.join("abc-payments/research.md")).unwrap(),
+        "from archive"
+    );
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn reference_infos_include_the_parent_epic() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let child = store_child(&mut app, "a", &epic, TaskStatus::Backlog);
+    let infos = app.reference_infos(&child);
+    assert_eq!(infos.len(), 1);
+    assert!(infos[0].parent_epic);
+    assert!(infos[0].slug.contains("Payments"), "{}", infos[0].slug);
+}
+
+#[test]
+fn the_epic_footer_fits_a_narrow_terminal() {
+    assert!(EPIC_FOOTER.chars().count() <= 120, "{}", EPIC_FOOTER.chars().count());
+    assert!(EPIC_FOOTER.contains("[s] split"));
+    assert!(EPIC_FOOTER.contains("[?] help"));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_board_draws_an_epic_lane_with_its_progress() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    store_child(&mut app, "Card form", &epic, TaskStatus::Done);
+    store_child(&mut app, "Refunds", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.draw().unwrap();
+    let text = rendered_text(&app);
+    assert!(text.contains("\u{25c6} Payments"), "{text}");
+    assert!(text.contains("1/2 done"), "{text}");
+    assert!(text.contains("no epic"), "{text}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_new_task_in_an_epic_lane_is_filed_under_that_epic() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let child = store_child(&mut app, "Card form", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&child.id);
+
+    press_key(&mut app, KeyCode::Char('o'));
+    type_str(&mut app, "Refunds");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
+    app.handle_key(key_event(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+
+    let saved = app
+        .state
+        .board
+        .tasks
+        .iter()
+        .find(|t| t.title == "Refunds")
+        .unwrap();
+    assert_eq!(saved.parent_id.as_deref(), Some(epic.id.as_str()));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_wizard_can_create_an_epic() {
+    let mut app = make_test_app();
+    press_key(&mut app, KeyCode::Char('o'));
+    type_str(&mut app, "Payments");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
+    press_key(&mut app, KeyCode::Char('j')); // "This task is an epic"
+    app.handle_key(key_event(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+
+    let saved = &app.state.board.tasks[0];
+    assert!(saved.is_epic());
+    assert_eq!(saved.plugin.as_deref(), Some("agtx"));
+}
+
+// =============================================================================
+// Workspaces: git runs in the task's repository, the board stays at the root
+// =============================================================================
+
+#[cfg(feature = "test-mocks")]
+fn ws_git_init(path: &Path) {
+    std::fs::create_dir_all(path).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(path)
+        .status()
+        .unwrap()
+        .success());
+}
+
+/// A workspace on disk with repositories `api` and `web`.
+#[cfg(feature = "test-mocks")]
+fn ws_on_disk() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    ws_git_init(&root.path().join("api"));
+    ws_git_init(&root.path().join("web"));
+    std::fs::create_dir_all(root.path().join(".agtx")).unwrap();
+    std::fs::write(root.path().join(".agtx/config.toml"), "workspace = true\n").unwrap();
+    root
+}
+
+#[cfg(feature = "test-mocks")]
+fn ws_params(repo_root: &Path, board_root: &Path, mode: WorktreeMode) -> SetupParams {
+    SetupParams {
+        repo_root: repo_root.to_path_buf(),
+        board_root: board_root.to_path_buf(),
+        tmux_project_name: "ws".to_string(),
+        prompt: "do it".to_string(),
+        base_branch: "main".to_string(),
+        worktree_dir: ".agtx/worktrees".to_string(),
+        branch_prefix: "task".to_string(),
+        copy_files: None,
+        init_script: None,
+        skip_init_scripts: true,
+        mode,
+        workspace: true,
+        agent_hooks: false,
+        plugin: None,
+        agent: "claude".to_string(),
+        all_phase_agents: vec!["claude".to_string()],
+        referenced_tasks: Vec::new(),
+        skill_cmd: None,
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+fn ws_agent_and_tmux() -> (MockTmuxOperations, MockAgentOperations) {
+    let mut mock_tmux = MockTmuxOperations::new();
+    let mut mock_agent = MockAgentOperations::new();
+    mock_agent
+        .expect_prompt_injection()
+        .returning(|| crate::agent::PromptInjection::Unknown);
+    mock_agent
+        .expect_build_interactive_command()
+        .returning(|p| format!("claude '{p}'"));
+    mock_tmux.expect_has_session().returning(|_| true);
+    mock_tmux
+        .expect_create_window()
+        .returning(|_, _, _, _, _, _| Ok(()));
+    (mock_tmux, mock_agent)
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_workspace_task_cuts_its_worktree_from_its_own_repository() {
+    let ws = ws_on_disk();
+    let api = ws.path().join("api");
+    let (mock_tmux, mock_agent) = ws_agent_and_tmux();
+    let mut mock_git = MockGitOperations::new();
+    let wt = api.join(".agtx/worktrees/x");
+    std::fs::create_dir_all(&wt).unwrap();
+    let wt_str = wt.to_string_lossy().to_string();
+    mock_git
+        .expect_create_worktree()
+        .withf({
+            let api = api.clone();
+            move |root, _, _, _, _| root == api.as_path()
+        })
+        .times(1)
+        .returning(move |_, _, _, _, _| Ok(wt_str.clone()));
+    mock_git
+        .expect_initialize_worktree()
+        .withf({
+            let api = api.clone();
+            move |root, _, _, _, _| root == api.as_path()
+        })
+        .times(1)
+        .returning(|_, _, _, _, _| vec![]);
+
+    let mut task = Task::new("Add endpoint", "claude", "ws");
+    let result = setup_task_worktree(
+        &mut task,
+        &ws_params(&api, ws.path(), WorktreeMode::Git),
+        &mock_tmux,
+        &mock_git,
+        &mock_agent,
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(task.worktree_path.as_deref().unwrap().starts_with(api.to_str().unwrap()));
+}
+
+/// The guard behind every missed call site: a workspace task whose repository
+/// is the board root, or not a repository at all, must never reach git.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_workspace_task_without_a_repository_never_reaches_git() {
+    let ws = ws_on_disk();
+    let (mock_tmux, mock_agent) = ws_agent_and_tmux();
+    // No expectations: any git call panics.
+    let mock_git = MockGitOperations::new();
+
+    for repo_root in [ws.path().to_path_buf(), ws.path().join("missing")] {
+        let mut task = Task::new("Orphan", "claude", "ws");
+        let err = setup_task_worktree(
+            &mut task,
+            &ws_params(&repo_root, ws.path(), WorktreeMode::Git),
+            &mock_tmux,
+            &mock_git,
+            &mock_agent,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not a repository"), "{err}");
+        assert!(task.worktree_path.is_none());
+    }
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_workspace_epic_researches_in_a_scratch_directory_without_git() {
+    let ws = ws_on_disk();
+    let (mock_tmux, mock_agent) = ws_agent_and_tmux();
+    let mock_git = MockGitOperations::new();
+    let repos = crate::workspace::Workspace::load(ws.path()).unwrap().repos;
+
+    let mut epic = Task::new("Cross-repo auth", "claude", "ws");
+    epic.kind = crate::db::TaskKind::Epic;
+    setup_task_worktree(
+        &mut epic,
+        &ws_params(ws.path(), ws.path(), WorktreeMode::Scratch(repos)),
+        &mock_tmux,
+        &mock_git,
+        &mock_agent,
+    )
+    .unwrap();
+
+    let dir = PathBuf::from(epic.worktree_path.clone().unwrap());
+    assert!(dir.starts_with(ws.path().join(".agtx/epics")), "{}", dir.display());
+    assert!(is_scratch_dir(ws.path(), dir.to_str().unwrap()));
+    let repos_md = std::fs::read_to_string(dir.join(".agtx/repos.md")).unwrap();
+    assert!(repos_md.contains("`api`") && repos_md.contains("`web`"), "{repos_md}");
+
+    // Deleting it removes the directory and touches no git at all.
+    epic.session_name = None;
+    delete_task_resources(&epic, None, ws.path(), ws.path(), &mock_tmux, &mock_git);
+    assert!(!dir.exists());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn cleanup_removes_a_worktree_and_branch_in_the_tasks_repository() {
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_kill_window().returning(|_| Ok(()));
+    mock_tmux.expect_pane_pid().returning(|_| None);
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_remove_worktree()
+        .with(
+            mockall::predicate::eq(Path::new("/ws/api")),
+            mockall::predicate::always(),
+        )
+        .times(1)
+        .returning(|_, _| Ok(()));
+    mock_git
+        .expect_delete_branch()
+        .with(
+            mockall::predicate::eq(Path::new("/ws/api")),
+            mockall::predicate::eq("task/abc"),
+        )
+        .times(1)
+        .returning(|_, _| Ok(()));
+
+    let mut task = Task::new("Feature", "claude", "ws");
+    task.worktree_path = Some("/ws/api/.agtx/worktrees/abc".to_string());
+    task.branch_name = Some("task/abc".to_string());
+    delete_task_resources(
+        &task,
+        None,
+        Path::new("/ws"),
+        Path::new("/ws/api"),
+        &mock_tmux,
+        &mock_git,
+    );
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn setup_params_route_a_workspace_task_to_its_repo_and_an_epic_to_scratch() {
+    let ws = ws_on_disk();
+    let app = App::new_for_test(
+        Some(ws.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    assert!(app.state.workspace.is_some());
+
+    let mut task = Task::new("API change", "claude", "ws");
+    task.repo_path = Some("api".to_string());
+    let p = app.setup_params(&task, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.repo_root, ws.path().join("api"));
+    assert_eq!(p.board_root, ws.path());
+    assert_eq!(p.mode, WorktreeMode::Git);
+    assert!(p.workspace);
+
+    let mut epic = Task::new("Spanning epic", "claude", "ws");
+    epic.kind = crate::db::TaskKind::Epic;
+    let p = app.setup_params(&epic, "claude", &None, ws.path(), String::new(), None);
+    assert!(matches!(p.mode, WorktreeMode::Scratch(ref r) if r.len() == 2));
+
+    // A repo epic gets an ordinary worktree in its repository.
+    epic.repo_path = Some("web".to_string());
+    let p = app.setup_params(&epic, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.mode, WorktreeMode::Git);
+    assert_eq!(p.repo_root, ws.path().join("web"));
+}
+
+/// Editing a Backlog task never moves it to another repository behind the
+/// user's back: with one repo the step stays hidden and the stored repo is kept;
+/// a stored repo that is no longer in the workspace brings the step back.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn editing_a_task_keeps_its_repo_unless_the_user_picks_one() {
+    let root = tempfile::tempdir().unwrap();
+    ws_git_init(&root.path().join("api"));
+    std::fs::create_dir_all(root.path().join(".agtx")).unwrap();
+    std::fs::write(root.path().join(".agtx/config.toml"), "workspace = true\n").unwrap();
+    let mut app = App::new_for_test(
+        Some(root.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+
+    let mut kept = Task::new("Kept", "claude", "ws");
+    kept.repo_path = Some("api".to_string());
+    let mut gone = Task::new("Gone", "claude", "ws");
+    gone.repo_path = Some("removed".to_string());
+    {
+        let db = app.state.db.as_ref().unwrap();
+        db.create_task(&kept).unwrap();
+        db.create_task(&gone).unwrap();
+    }
+    app.refresh_tasks().unwrap();
+
+    // The only repo is the stored one: no step, and saving keeps it.
+    app.state.wizard = Some(filled_wizard("Kept again", "", "agtx", Some(&kept.id)));
+    app.seed_repo_step();
+    assert!(!app.state.wizard.as_ref().unwrap().offers_repo());
+    app.try_save_wizard().unwrap();
+    let saved = app.state.db.as_ref().unwrap().get_task(&kept.id).unwrap().unwrap();
+    assert_eq!(saved.repo_path.as_deref(), Some("api"));
+
+    // The stored repo is gone: the step is offered so a valid one can be set.
+    app.state.wizard = Some(filled_wizard("Gone", "", "agtx", Some(&gone.id)));
+    app.seed_repo_step();
+    assert!(app.state.wizard.as_ref().unwrap().offers_repo());
+}
+
+/// A single-repo project: `repo_path` is ignored even if set, and both roots
+/// are the project — the behaviour before workspaces existed.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn setup_params_for_a_single_repo_project_are_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = App::new_for_test(
+        Some(dir.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    assert!(app.state.workspace.is_none());
+    let mut task = Task::new("Fix", "claude", "p");
+    task.repo_path = Some("stray".to_string());
+    let p = app.setup_params(&task, "claude", &None, dir.path(), String::new(), None);
+    assert_eq!(p.repo_root, dir.path());
+    assert_eq!(p.board_root, dir.path());
+    assert!(!p.workspace);
+    assert_eq!(
+        p.mode,
+        if app.state.config.skip_worktree {
+            WorktreeMode::InPlace
+        } else {
+            WorktreeMode::Git
+        }
+    );
+    assert_eq!(p.base_branch, app.state.config.base_branch);
+    assert_eq!(p.init_script, app.state.config.init_script);
 }
