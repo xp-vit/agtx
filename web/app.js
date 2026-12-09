@@ -305,6 +305,11 @@ function confirmDelete(pid, task) {
 function taskForm(pid, task) {
   const title = el("input", { type: "text", value: task?.title || "", maxlength: 120 });
   const description = el("textarea", {}, task?.description || "");
+  // Only a new task picks its repository here; a workspace board refuses a
+  // task without one, and says which repositories it has.
+  const repo = task
+    ? null
+    : el("input", { type: "text", placeholder: "workspace boards only", value: "" });
 
   const save = el(
     "button",
@@ -312,6 +317,7 @@ function taskForm(pid, task) {
       class: "act primary",
       onclick: async () => {
         const fields = { title: title.value, description: description.value };
+        if (repo && repo.value.trim()) fields.repo = repo.value.trim();
         try {
           if (task) await api.updateTask(pid, task.id, fields);
           else await api.createTask(pid, fields);
@@ -330,6 +336,7 @@ function taskForm(pid, task) {
     task ? "Edit task" : "New task",
     el("div", { class: "field" }, el("label", { text: "Title" }), title),
     el("div", { class: "field" }, el("label", { text: "Description" }), description),
+    repo ? el("div", { class: "field" }, el("label", { text: "Repo" }), repo) : null,
     save,
   );
   // Focus after the sheet is in the DOM, or iOS ignores it and the keyboard
@@ -730,6 +737,7 @@ function taskCard(pid, t) {
       "div",
       { class: "card-meta" },
       t.kind === "epic" ? el("span", { class: "chip epic", text: "epic" }) : null,
+      t.repo ? el("span", { class: "chip", text: t.repo.split("/").pop() }) : null,
       el("span", { class: "chip agent", text: t.agent }),
       t.plugin ? el("span", { class: "chip", text: t.plugin }) : null,
       t.cycle > 1 ? el("span", { class: "chip", text: `cycle ${t.cycle}` }) : null,
@@ -845,6 +853,7 @@ function detailsBody(pid, task) {
     ["Status", task.status],
     ["Phase", task.phase_status ? phaseText(task) : "not observed"],
     ["Agent", task.agent],
+    ...(task.repo || task.repo_path ? [["Repo", task.repo || task.repo_path]] : []),
     ["Agent state", task.blocked_reason || task.agent_state || "—"],
     ["Plugin", task.plugin || "—"],
     ["Branch", task.branch_name || "—"],

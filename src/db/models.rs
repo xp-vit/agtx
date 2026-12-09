@@ -189,6 +189,11 @@ pub struct Task {
     /// Review, so `deps_satisfied` must not read it.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// The repository this task's git work runs in, relative to its workspace.
+    /// `None` in a single-repo project — the project root is the repository —
+    /// and for a workspace epic that spans repositories. See `crate::workspace`.
+    #[serde(default)]
+    pub repo_path: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -223,6 +228,7 @@ impl Task {
             phase_entered_at: Some(now),
             kind: TaskKind::Task,
             parent_id: None,
+            repo_path: None,
             created_at: now,
             updated_at: now,
         }

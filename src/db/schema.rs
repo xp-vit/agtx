@@ -219,6 +219,9 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE tasks ADD COLUMN parent_id TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN repo_path TEXT", []);
         let _ = self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)",
             [],
@@ -375,8 +378,8 @@ impl Database {
     pub fn create_task(&self, task: &Task) -> Result<()> {
         self.conn.execute(
             r#"
-            INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+            INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             "#,
             params![
                 task.id,
@@ -401,6 +404,7 @@ impl Database {
                 task.base_agent,
                 task.kind.as_str(),
                 task.parent_id,
+                task.repo_path,
             ],
         )?;
         Ok(())
@@ -411,8 +415,8 @@ impl Database {
         for task in tasks {
             tx.execute(
                 r#"
-                INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                 "#,
                 params![
                     task.id,
@@ -437,6 +441,7 @@ impl Database {
                     task.base_agent,
                     task.kind.as_str(),
                     task.parent_id,
+                    task.repo_path,
                 ],
             )?;
         }
@@ -474,7 +479,8 @@ impl Database {
                 phase_entered_at = CASE WHEN status != ?4 THEN ?17 ELSE phase_entered_at END,
                 base_agent = ?18,
                 kind = ?19,
-                parent_id = ?20
+                parent_id = ?20,
+                repo_path = ?21
             WHERE id = ?1
             "#,
             params![
@@ -498,6 +504,7 @@ impl Database {
                 task.base_agent,
                 task.kind.as_str(),
                 task.parent_id,
+                task.repo_path,
             ],
         )?;
         Ok(())
@@ -542,6 +549,7 @@ impl Database {
                 .map(|k| TaskKind::from_str(&k))
                 .unwrap_or_default(),
             parent_id: row.get("parent_id").ok().flatten(),
+            repo_path: row.get("repo_path").ok().flatten(),
             created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("created_at")?)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
                 .unwrap_or_else(|_| chrono::Utc::now()),

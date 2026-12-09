@@ -245,6 +245,8 @@ struct TaskCard {
     kind: String,
     /// The epic this task belongs to.
     parent_id: Option<String>,
+    /// The workspace repository the task runs in (relative path).
+    repo: Option<String>,
     /// An epic's derived state (backlog, researching, tracking, done).
     epic_state: Option<String>,
     /// An epic's children: Done of total.
@@ -300,6 +302,7 @@ fn card(
     TaskCard {
         kind: t.kind.as_str().to_string(),
         parent_id: t.parent_id.clone(),
+        repo: t.repo_path.clone(),
         epic_state,
         progress,
         conflicted: conflict.as_ref().map(|c| c.conflicted),
@@ -388,6 +391,16 @@ fn spawn_conflict_refresh(state: Arc<ServerState>, pid: &str, tasks: &[Task]) {
     });
 }
 
+/// The repository a task's branch lives in: on a workspace board, the task's
+/// own repository rather than the board root (which is not one).
+fn repo_root(project: &std::path::Path, task: &Task) -> std::path::PathBuf {
+    let in_workspace = crate::workspace::is_workspace(project);
+    crate::workspace::task_repo_root(
+        project,
+        task.repo_path.as_deref().filter(|_| in_workspace),
+    )
+}
+
 /// The base branch to compare against, verified to exist.
 ///
 /// The recorded base has to be *checked*, not trusted: `git diff` and
@@ -418,7 +431,7 @@ fn conflict_for(project: &std::path::Path, task: &Task) -> Option<ConflictState>
         return None;
     }
     let branch = task.branch_name.clone()?;
-    let base = resolve_base(project, &worktree, task.base_branch.as_deref())?;
+    let base = resolve_base(&repo_root(project, task), &worktree, task.base_branch.as_deref())?;
 
     match crate::git::check_merge_conflicts(&worktree, &base, &branch) {
         Ok((conflicted, files)) => Some(ConflictState { conflicted, files }),
@@ -546,7 +559,7 @@ async fn task_diff(
         )));
     }
 
-    let base = resolve_base(&project, &worktree, t.base_branch.as_deref()).ok_or_else(|| {
+    let base = resolve_base(&repo_root(&project, &t), &worktree, t.base_branch.as_deref()).ok_or_else(|| {
         ApiError::NotFound(format!(
             "no base branch to diff against: task {tid} records {:?}, and neither it nor a \
                  detected default resolves in {}",

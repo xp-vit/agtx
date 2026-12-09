@@ -282,6 +282,15 @@ pub struct ProjectConfig {
     /// Skip git worktree creation — agent works directly in the project root.
     /// Useful when the repo is already an isolated environment (e.g. Docker container).
     pub skip_worktree: Option<bool>,
+
+    /// This directory is a **workspace**: one board over several git
+    /// repositories beneath it, rather than a repository itself. See
+    /// `crate::workspace`.
+    pub workspace: Option<bool>,
+
+    /// A workspace's repositories, as paths relative to it. Unset means every
+    /// direct child directory that is a git repository.
+    pub repos: Option<Vec<String>>,
 }
 
 /// Serialise `value` over the TOML already at `path`, keeping everything agtx
@@ -496,6 +505,8 @@ const PROJECT_MANAGED: ManagedKeys = ManagedKeys {
         "workflow_plugin",
         "branch_prefix",
         "skip_worktree",
+        "workspace",
+        "repos",
     ],
     nested: &[("agents", &["research", "planning", "running", "review"])],
 };
@@ -1057,6 +1068,8 @@ mod managed_keys_tests {
             workflow_plugin: Some("gsd".into()),
             branch_prefix: Some("task".into()),
             skip_worktree: Some(false),
+            workspace: Some(true),
+            repos: Some(vec!["svc-a".into()]),
         };
         let mut doc = toml_edit::ser::to_document(&config).unwrap();
         // The writer expands inline tables before merging, so the guard has to

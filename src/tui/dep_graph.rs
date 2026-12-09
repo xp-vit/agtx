@@ -236,6 +236,7 @@ mod tests {
             phase_entered_at: None,
             kind: crate::db::TaskKind::Task,
             parent_id: None,
+            repo_path: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
