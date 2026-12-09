@@ -20,11 +20,24 @@ set -euo pipefail
 
 features=(--features serve)
 cargo_args=()
-for arg in "$@"; do
-    case "$arg" in
+# A target triple moves the binary to `target/<triple>/release`.
+triple="${CARGO_BUILD_TARGET:-}"
+while [ $# -gt 0 ]; do
+    case "$1" in
         --no-serve) features=() ;;
-        *) cargo_args+=("$arg") ;;
+        --target)
+            [ $# -ge 2 ] || { echo "--target needs a value" >&2; exit 2; }
+            triple="$2"
+            cargo_args+=("$1" "$2")
+            shift
+            ;;
+        --target=*)
+            triple="${1#--target=}"
+            cargo_args+=("$1")
+            ;;
+        *) cargo_args+=("$1") ;;
     esac
+    shift
 done
 
 repo_root="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -38,7 +51,7 @@ cargo build --release ${features[@]+"${features[@]}"} ${cargo_args[@]+"${cargo_a
 mkdir -p "$install_dir"
 staged="$install_dir/.agtx-dev.new.$$"
 trap 'rm -f "$staged"' EXIT
-cp "${CARGO_TARGET_DIR:-target}/release/agtx" "$staged"
+cp "${CARGO_TARGET_DIR:-target}/${triple:+$triple/}release/agtx" "$staged"
 chmod +x "$staged"
 mv -f "$staged" "$target"
 
