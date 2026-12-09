@@ -1010,7 +1010,7 @@ impl AgtxMcpServer {
         rt: Option<&crate::db::TaskRuntime>,
         current: TaskStatus,
     ) -> (Option<String>, Option<i64>) {
-        let rt = rt.filter(|r| r.status.map_or(true, |s| s == current));
+        let rt = rt.filter(|r| r.status.is_none_or(|s| s == current));
         (
             rt.map(|r| r.phase_status.as_str().to_string()),
             rt.map(|r| (chrono::Utc::now() - r.updated_at).num_seconds()),
@@ -1682,7 +1682,7 @@ impl AgtxMcpServer {
             None => return format!("Task {} has no active session", params.task_id),
         };
 
-        let lines = params.lines.unwrap_or(50).max(1).min(10000);
+        let lines = params.lines.unwrap_or(50).clamp(1, 10000);
         let lines_arg = format!("-{}", lines);
 
         let output = Command::new("tmux")

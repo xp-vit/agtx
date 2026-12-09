@@ -148,6 +148,7 @@ pub(super) fn run_cleanup_script_for_worktree(cleanup_script: Option<&str>, work
 /// `project_path` is the board root (the archive lives there); `repo_root` is
 /// the repository the worktree was cut from — the same directory outside a
 /// workspace.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn cleanup_task_resources(
     task_id: &str,
     agent: &str,
@@ -185,7 +186,7 @@ pub(super) fn cleanup_task_resources(
                 if let Ok(entries) = std::fs::read_dir(&artifacts_dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
-                        if path.is_file() && path.extension().map_or(false, |ext| ext == "md") {
+                        if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
                             let _ = std::fs::copy(&path, archive_dir.join(entry.file_name()));
                         }
                     }

@@ -1029,7 +1029,7 @@ fn kind_and_parent_round_trip_through_every_writer() {
     db.create_task(&a).unwrap();
     // create_tasks_batch
     let b = child_of("B", &e.id);
-    db.create_tasks_batch(&[b.clone()]).unwrap();
+    db.create_tasks_batch(std::slice::from_ref(&b)).unwrap();
 
     let got = db.get_task(&e.id).unwrap().unwrap();
     assert!(got.is_epic());

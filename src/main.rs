@@ -349,7 +349,7 @@ fn list_devices() -> Result<()> {
         println!("No paired devices. Run `agtx serve --host 0.0.0.0` and scan the QR code.");
         return Ok(());
     }
-    println!("{:<38}  {:<24}  {}", "ID", "LABEL", "LAST SEEN");
+    println!("{:<38}  {:<24}  LAST SEEN", "ID", "LABEL");
     for d in devices {
         let seen = d
             .last_seen

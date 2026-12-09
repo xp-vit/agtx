@@ -185,9 +185,9 @@ pub fn transform_plugin_command(canonical_cmd: &str, agent_name: &str) -> Option
 
 /// Strip YAML frontmatter from a skill file, returning just the body content.
 pub fn strip_frontmatter(content: &str) -> &str {
-    if content.starts_with("---") {
-        if let Some(end) = content[3..].find("---") {
-            let after = &content[3 + end + 3..];
+    if let Some(rest) = content.strip_prefix("---") {
+        if let Some(end) = rest.find("---") {
+            let after = &rest[end + 3..];
             return after.trim_start_matches('\n');
         }
     }
@@ -264,9 +264,9 @@ pub const BUNDLED_PLUGINS: &[(&str, &str, &str)] = &[
 
 /// Extract the description from YAML frontmatter.
 pub fn extract_description(content: &str) -> Option<String> {
-    if content.starts_with("---") {
-        if let Some(end) = content[3..].find("---") {
-            let frontmatter = &content[3..3 + end];
+    if let Some(rest) = content.strip_prefix("---") {
+        if let Some(end) = rest.find("---") {
+            let frontmatter = &rest[..end];
             for line in frontmatter.lines() {
                 if let Some(desc) = line.strip_prefix("description:") {
                     return Some(desc.trim().to_string());

@@ -137,10 +137,10 @@ pub(crate) fn register(
 
     let content = if let Some((key, entry)) = entry_json(kind, agtx_bin, project_path) {
         merge_json(&file, key, entry, pre_existed, &backup_path)?
-    } else if let Some(table) = entry_toml(kind, agtx_bin, project_path) {
-        merge_toml(&file, &table, pre_existed, &backup_path)?
     } else {
-        return None; // unreachable today: every kind has a JSON or TOML entry
+        // `None` is unreachable today: every kind has a JSON or TOML entry.
+        let table = entry_toml(kind, agtx_bin, project_path)?;
+        merge_toml(&file, &table, pre_existed, &backup_path)?
     };
 
     if let Some(parent) = file.parent() {

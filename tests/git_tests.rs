@@ -819,7 +819,7 @@ fn test_initialize_worktree_copy_dirs_rejects_traversal() {
         &worktree_path,
         None,
         None,
-        &[traversal.clone()],
+        std::slice::from_ref(&traversal),
     );
 
     assert!(

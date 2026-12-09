@@ -191,9 +191,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.draw(content),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .draw(content)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.draw(content).map_err(io::Error::other),
         }
     }
 
@@ -201,9 +199,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.hide_cursor(),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .hide_cursor()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.hide_cursor().map_err(io::Error::other),
         }
     }
 
@@ -211,9 +207,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.show_cursor(),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .show_cursor()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.show_cursor().map_err(io::Error::other),
         }
     }
 
@@ -221,9 +215,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.get_cursor_position(),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .get_cursor_position()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.get_cursor_position().map_err(io::Error::other),
         }
     }
 
@@ -235,9 +227,7 @@ impl ratatui::backend::Backend for AppBackend {
             Self::Crossterm(b) => b.set_cursor_position(position),
             // TestBackend's set_cursor_position is also generic, so just forward
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .set_cursor_position(position)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.set_cursor_position(position).map_err(io::Error::other),
         }
     }
 
@@ -245,9 +235,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.clear(),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .clear()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.clear().map_err(io::Error::other),
         }
     }
 
@@ -255,9 +243,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.clear_region(clear_type),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .clear_region(clear_type)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.clear_region(clear_type).map_err(io::Error::other),
         }
     }
 
@@ -265,9 +251,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.size(),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .size()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.size().map_err(io::Error::other),
         }
     }
 
@@ -275,9 +259,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.window_size(),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .window_size()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.window_size().map_err(io::Error::other),
         }
     }
 
@@ -285,9 +267,7 @@ impl ratatui::backend::Backend for AppBackend {
         match self {
             Self::Crossterm(b) => b.flush(),
             #[cfg(feature = "test-mocks")]
-            Self::Test(b) => b
-                .flush()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e)),
+            Self::Test(b) => b.flush().map_err(io::Error::other),
         }
     }
 }
@@ -1992,7 +1972,7 @@ impl App {
                     let deps_blocked = state
                         .deps_satisfied_cache
                         .get(&task.id)
-                        .map_or(false, |satisfied| !satisfied);
+                        .is_some_and(|satisfied| !satisfied);
                     Self::draw_task_card(
                         frame,
                         task,
@@ -2058,20 +2038,20 @@ impl App {
             .selected_task()
             .and_then(|t| t.plugin.as_ref())
             .and_then(|name| WorkflowPlugin::load(name, state.project_path.as_deref()).ok())
-            .map_or(false, |p| p.cyclic);
-        let epic_focused = state.board.selected_task().map_or(false, |t| t.is_epic());
-        let board_footer = if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused
-        {
-            EPIC_FOOTER.to_string()
-        } else {
-            build_footer_text(
-                state.wizard_step(),
-                state.sidebar_focused,
-                state.board.selected_column,
-                has_cyclic_plugin,
-                state.config.fullscreen_on_enter,
-            )
-        };
+            .is_some_and(|p| p.cyclic);
+        let epic_focused = state.board.selected_task().is_some_and(|t| t.is_epic());
+        let board_footer =
+            if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused {
+                EPIC_FOOTER.to_string()
+            } else {
+                build_footer_text(
+                    state.wizard_step(),
+                    state.sidebar_focused,
+                    state.board.selected_column,
+                    has_cyclic_plugin,
+                    state.config.fullscreen_on_enter,
+                )
+            };
         let (footer_text, footer_style) = if let Some((ref msg, created)) = state.warning_message {
             if created.elapsed() < std::time::Duration::from_secs(5) {
                 (msg.clone(), Style::default().fg(Color::Yellow))
@@ -3370,7 +3350,7 @@ impl App {
             let open = lane
                 .epic_id
                 .as_ref()
-                .map_or(true, |id| !board.collapsed.contains(id));
+                .is_none_or(|id| !board.collapsed.contains(id));
             let most = (0..statuses.len())
                 .map(|c| board.tasks_in_cell(lane.epic_id.as_deref(), c).len())
                 .max()
@@ -3422,7 +3402,7 @@ impl App {
                             .filter(|t| t.parent_id.as_deref() == Some(id))
                             .collect();
                         let progress = crate::db::EpicProgress::of(&children);
-                        let session = epic.map_or(false, |e| e.session_name.is_some());
+                        let session = epic.is_some_and(|e| e.session_name.is_some());
                         format!(
                             " {} \u{25c6} {}  {}/{} done{}",
                             if open { "\u{25be}" } else { "\u{25b8}" },
@@ -3481,7 +3461,7 @@ impl App {
                     let deps_blocked = state
                         .deps_satisfied_cache
                         .get(&task.id)
-                        .map_or(false, |satisfied| !satisfied);
+                        .is_some_and(|satisfied| !satisfied);
                     Self::draw_task_card(
                         frame,
                         task,
@@ -3508,6 +3488,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_task_card(
         frame: &mut Frame,
         task: &Task,
@@ -3996,10 +3977,9 @@ impl App {
             // Only allow closing if not in Creating/Pushing state
             if popup.status != PrCreationStatus::Creating
                 && popup.status != PrCreationStatus::Pushing
+                && matches!(key.code, KeyCode::Enter | KeyCode::Esc)
             {
-                if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
-                    self.state.pr_status_popup = None;
-                }
+                self.state.pr_status_popup = None;
             }
             return Ok(());
         }
@@ -5045,7 +5025,7 @@ impl App {
             .collect();
 
         // Sort by score (higher is better)
-        matches.sort_by(|a, b| b.3.cmp(&a.3));
+        matches.sort_by_key(|a| std::cmp::Reverse(a.3));
 
         matches
             .into_iter()
@@ -5451,8 +5431,8 @@ impl App {
                 // Cyclic: Review → Planning (next phase) — only when plugin is cyclic
                 if let Some(task) = self.state.board.selected_task() {
                     if task.status == TaskStatus::Review {
-                        let plugin = self.load_task_plugin(&task);
-                        if plugin.as_ref().map_or(false, |p| p.cyclic) {
+                        let plugin = self.load_task_plugin(task);
+                        if plugin.as_ref().is_some_and(|p| p.cyclic) {
                             let task_id = task.id.clone();
                             self.move_review_to_planning(&task_id)?;
                         }
@@ -6141,7 +6121,7 @@ impl App {
                         }
                     })
                     .collect();
-                scored.sort_by(|a, b| b.1.cmp(&a.1));
+                scored.sort_by_key(|a| std::cmp::Reverse(a.1));
                 search.matches = scored.into_iter().take(10).map(|(e, _)| e).collect();
             }
             search.selected = 0;
@@ -6322,7 +6302,7 @@ impl App {
         for epic in self.state.board.tasks.iter().filter(|t| {
             t.is_epic()
                 && t.status != TaskStatus::Done
-                && editing.as_ref().map_or(true, |e| e.id != t.id)
+                && editing.as_ref().is_none_or(|e| e.id != t.id)
         }) {
             options.push(PickOption::new(
                 &epic.id,
@@ -6357,7 +6337,7 @@ impl App {
             .and_then(|id| self.state.board.tasks.iter().find(|t| t.id == id).cloned());
         let offer = editing
             .as_ref()
-            .map_or(true, |t| t.status == TaskStatus::Backlog && t.session_name.is_none());
+            .is_none_or(|t| t.status == TaskStatus::Backlog && t.session_name.is_none());
         let wizard = self.wizard_mut();
         let makes_epic = wizard.makes_epic();
         let previous = if wizard.repo.take_seed() {
@@ -7038,7 +7018,7 @@ impl App {
         ) {
             return false;
         }
-        let agent_running = task.session_name.as_ref().map_or(false, |target| {
+        let agent_running = task.session_name.as_ref().is_some_and(|target| {
             self.state.tmux_ops.window_exists(target).unwrap_or(false)
                 && is_agent_active(&*self.state.tmux_ops, target, Some(task.agent.as_str()))
         });
@@ -7067,15 +7047,15 @@ impl App {
         // Block if planning phase doesn't accept {task} and no prior phase artifact exists
         if plugin
             .as_ref()
-            .map_or(false, |p| !p.phase_accepts_task("planning"))
+            .is_some_and(|p| !p.phase_accepts_task("planning"))
         {
             let has_research = task
                 .worktree_path
                 .as_ref()
-                .map_or(false, |wt| research_artifact_exists(wt, &task.id, &plugin));
+                .is_some_and(|wt| research_artifact_exists(wt, &task.id, &plugin));
             if !has_research {
                 self.state.warning_message = Some((
-                    format!("Research phase required first — press R to start research"),
+                    "Research phase required first — press R to start research".to_string(),
                     std::time::Instant::now(),
                 ));
                 return Ok(true);
@@ -7085,7 +7065,7 @@ impl App {
         let (planning_agent, agent_switch) =
             needs_agent_switch(&self.state.config, task, "planning");
 
-        let has_live_session = task_has_live_session(&task, self.state.tmux_ops.as_ref());
+        let has_live_session = task_has_live_session(task, self.state.tmux_ops.as_ref());
         if has_live_session {
             // Reuse existing session from research
             let target = task.session_name.clone().unwrap();
@@ -7464,7 +7444,7 @@ impl App {
         let has_uncommitted = task
             .worktree_path
             .as_ref()
-            .map_or(false, |wt| self.state.git_ops.has_changes(Path::new(wt)));
+            .is_some_and(|wt| self.state.git_ops.has_changes(Path::new(wt)));
         if has_uncommitted {
             self.state.done_confirm_popup = Some(DoneConfirmPopup {
                 task_id: task.id.clone(),
@@ -7545,9 +7525,9 @@ impl App {
         let plugin = self.load_task_plugin(&task);
 
         // Block if plugin has no research command (e.g. OpenSpec uses planning as first phase)
-        let has_research_cmd = plugin.as_ref().map_or(false, |p| {
-            p.commands.research.is_some() || p.commands.preresearch.is_some()
-        });
+        let has_research_cmd = plugin
+            .as_ref()
+            .is_some_and(|p| p.commands.research.is_some() || p.commands.preresearch.is_some());
         if !has_research_cmd {
             self.state.warning_message = Some((
                 "This plugin has no research phase — move to Planning instead".to_string(),
@@ -7608,7 +7588,7 @@ impl App {
 
                     // Determine preresearch vs research by checking if preresearch artifacts
                     // exist in the worktree (they would have been copied from project root via copy_files)
-                    let use_preresearch = plugin.as_ref().map_or(false, |p| {
+                    let use_preresearch = plugin.as_ref().is_some_and(|p| {
                         p.commands.preresearch.is_some()
                             && !p.artifacts.preresearch.is_empty()
                             && !p
@@ -8281,7 +8261,7 @@ impl App {
                 // Prefer research if the plugin defines a research/preresearch command.
                 SetupIntent::PluginDefault => {
                     let plugin = self.load_task_plugin(&task);
-                    let has_research_cmd = plugin.as_ref().map_or(false, |p| {
+                    let has_research_cmd = plugin.as_ref().is_some_and(|p| {
                         p.commands.research.is_some() || p.commands.preresearch.is_some()
                     });
                     if has_research_cmd {
@@ -8435,15 +8415,15 @@ impl App {
         let plugin_check = self.load_task_plugin(&task);
         if plugin_check
             .as_ref()
-            .map_or(false, |p| !p.phase_accepts_task("running"))
+            .is_some_and(|p| !p.phase_accepts_task("running"))
         {
-            let has_prior = task.worktree_path.as_ref().map_or(false, |wt| {
+            let has_prior = task.worktree_path.as_ref().is_some_and(|wt| {
                 research_artifact_exists(wt, &task.id, &plugin_check)
                     || phase_artifact_exists(wt, TaskStatus::Planning, &plugin_check, task.cycle)
             });
             if !has_prior {
                 self.state.warning_message = Some((
-                    format!("Research or planning phase required first"),
+                    "Research or planning phase required first".to_string(),
                     std::time::Instant::now(),
                 ));
                 return Ok(());
@@ -8480,9 +8460,7 @@ impl App {
         let auto_dismiss = plugin
             .as_ref()
             .map_or_else(Vec::new, |p| p.auto_dismiss.clone());
-        let clear_context_on_advance = plugin
-            .as_ref()
-            .map_or(false, |p| p.clear_context_on_advance);
+        let clear_context_on_advance = plugin.as_ref().is_some_and(|p| p.clear_context_on_advance);
 
         // If a live session already exists (e.g. from a prior research/planning phase),
         // reuse it instead of creating a duplicate tmux window.
@@ -9877,7 +9855,7 @@ impl App {
             })
             .collect();
         // Sort alphabetically by name (case-insensitive)
-        indexed.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        indexed.sort_by_key(|a| a.name.to_lowercase());
 
         // A workspace expands into a header row and one row per repository,
         // discovered now — they are not indexed themselves.
@@ -10021,7 +9999,7 @@ impl App {
                 self.state
                     .phase_status_cache
                     .get(&t.id)
-                    .map_or(true, |(_, ts)| now.duration_since(*ts) >= CACHE_TTL)
+                    .is_none_or(|(_, ts)| now.duration_since(*ts) >= CACHE_TTL)
             })
             .map(|t| {
                 // was_ready: true if previously Ready OR not in cache yet (first poll after startup).
@@ -10030,7 +10008,7 @@ impl App {
                     .state
                     .phase_status_cache
                     .get(&t.id)
-                    .map_or(true, |(prev, _)| *prev == PhaseStatus::Ready);
+                    .is_none_or(|(prev, _)| *prev == PhaseStatus::Ready);
                 (
                     t.id.clone(),
                     t.status,
@@ -10096,7 +10074,7 @@ impl App {
 
                 let phase_status = if status == TaskStatus::Backlog {
                     // Preresearch copy-back
-                    if let (Some(ref wt), Some(ref pp)) = (&worktree_path, &Some(&repo_root)) {
+                    if let (Some(ref wt), Some(pp)) = (&worktree_path, &Some(&repo_root)) {
                         if let Some(ref p) = plugin {
                             if let Some(entries) = p.copy_back.get("preresearch") {
                                 let all_at_root = !entries.is_empty()
@@ -10120,7 +10098,7 @@ impl App {
 
                     let found = worktree_path
                         .as_ref()
-                        .map_or(false, |wt| research_artifact_exists(wt, &task_id, plugin));
+                        .is_some_and(|wt| research_artifact_exists(wt, &task_id, plugin));
                     if found {
                         PhaseStatus::Ready
                     } else {
@@ -10155,7 +10133,7 @@ impl App {
 
                 // Copy-back on Working → Ready transition
                 if phase_status == PhaseStatus::Ready && !was_ready {
-                    if let (Some(ref wt), Some(ref pp)) = (&worktree_path, &Some(&repo_root)) {
+                    if let (Some(ref wt), Some(pp)) = (&worktree_path, &Some(&repo_root)) {
                         let phase_name = if status == TaskStatus::Backlog {
                             "research"
                         } else {
@@ -10434,9 +10412,7 @@ impl App {
                         }
                     }
                 }
-            } else if phase == PhaseStatus::Ready {
-                self.state.pane_content_hashes.remove(&task_status.task_id);
-            } else if phase == PhaseStatus::Exited {
+            } else if matches!(phase, PhaseStatus::Ready | PhaseStatus::Exited) {
                 self.state.pane_content_hashes.remove(&task_status.task_id);
             }
 
@@ -10493,37 +10469,35 @@ impl App {
                 .tasks
                 .iter()
                 .any(|t| t.id == task_status.task_id && t.is_epic());
-            if newly_ready && !is_epic {
-                if self.state.orchestrator_session.is_some() {
-                    if let Some(db) = &self.state.db {
-                        let task_title = self
-                            .state
-                            .board
-                            .tasks
-                            .iter()
-                            .find(|t| t.id == task_status.task_id)
-                            .map(|t| t.title.as_str())
-                            .unwrap_or("unknown");
-                        let phase_name = if task_status.status == TaskStatus::Backlog {
-                            "research"
-                        } else {
-                            task_status.status.as_str()
-                        };
-                        let short_id = if task_status.task_id.len() >= 8 {
-                            &task_status.task_id[..8]
-                        } else {
-                            &task_status.task_id
-                        };
-                        let notif = crate::db::Notification::for_task(
-                            crate::db::NotificationKind::PhaseCompleted,
-                            &task_status.task_id,
-                            format!(
-                                "Task \"{}\" ({}) completed phase: {}",
-                                task_title, short_id, phase_name
-                            ),
-                        );
-                        let _ = db.create_notification(&notif);
-                    }
+            if newly_ready && !is_epic && self.state.orchestrator_session.is_some() {
+                if let Some(db) = &self.state.db {
+                    let task_title = self
+                        .state
+                        .board
+                        .tasks
+                        .iter()
+                        .find(|t| t.id == task_status.task_id)
+                        .map(|t| t.title.as_str())
+                        .unwrap_or("unknown");
+                    let phase_name = if task_status.status == TaskStatus::Backlog {
+                        "research"
+                    } else {
+                        task_status.status.as_str()
+                    };
+                    let short_id = if task_status.task_id.len() >= 8 {
+                        &task_status.task_id[..8]
+                    } else {
+                        &task_status.task_id
+                    };
+                    let notif = crate::db::Notification::for_task(
+                        crate::db::NotificationKind::PhaseCompleted,
+                        &task_status.task_id,
+                        format!(
+                            "Task \"{}\" ({}) completed phase: {}",
+                            task_title, short_id, phase_name
+                        ),
+                    );
+                    let _ = db.create_notification(&notif);
                 }
             }
 
@@ -10540,7 +10514,7 @@ impl App {
                         .state
                         .pane_content_hashes
                         .get(&task_status.task_id)
-                        .map_or(false, |(_, last_change)| {
+                        .is_some_and(|(_, last_change)| {
                             now.duration_since(*last_change) >= std::time::Duration::from_secs(30)
                         }),
                     _ => false,
@@ -10562,28 +10536,26 @@ impl App {
                             let agent_name = task_status.agent.clone();
 
                             std::thread::spawn(move || {
-                                match git_ops.fetch_and_check_conflicts(Path::new(&wt)) {
-                                    Ok(true) => {
-                                        // The skill merges inside the worktree; a
-                                        // hidden agtx file would make it abort.
-                                        task_resources::restore_hidden_agtx_files(Path::new(&wt));
-                                        let skill_cmd = skills::transform_plugin_command(
-                                            "/agtx:merge-conflicts",
-                                            &agent_name,
-                                        );
-                                        send_skill_and_prompt(
-                                            &tmux_ops,
-                                            &sn,
-                                            &skill_cmd,
-                                            "The feature branch has merge conflicts with the default branch. Please resolve them now.",
-                                            &None,
-                                            "",
-                                            &agent_name,
-                                            &[],
-                                            false,
-                                        );
-                                    }
-                                    Ok(false) | Err(_) => {}
+                                if let Ok(true) = git_ops.fetch_and_check_conflicts(Path::new(&wt))
+                                {
+                                    // The skill merges inside the worktree; a
+                                    // hidden agtx file would make it abort.
+                                    task_resources::restore_hidden_agtx_files(Path::new(&wt));
+                                    let skill_cmd = skills::transform_plugin_command(
+                                        "/agtx:merge-conflicts",
+                                        &agent_name,
+                                    );
+                                    send_skill_and_prompt(
+                                        &tmux_ops,
+                                        &sn,
+                                        &skill_cmd,
+                                        "The feature branch has merge conflicts with the default branch. Please resolve them now.",
+                                        &None,
+                                        "",
+                                        &agent_name,
+                                        &[],
+                                        false,
+                                    );
                                 }
                             });
                         }
@@ -10847,7 +10819,6 @@ impl Drop for App {
     }
 }
 
-/// Ensure tmux session exists for a project
 // =============================================================================
 // Orchestrator idle detection (extracted for testability)
 // =============================================================================
@@ -10907,7 +10878,7 @@ fn check_orchestrator_idle(
 fn task_has_live_session(task: &Task, tmux_ops: &dyn TmuxOperations) -> bool {
     task.session_name
         .as_ref()
-        .map_or(false, |s| tmux_ops.window_exists(s).unwrap_or(false))
+        .is_some_and(|s| tmux_ops.window_exists(s).unwrap_or(false))
 }
 
 fn ensure_project_tmux_session(
@@ -12539,7 +12510,7 @@ fn fuzzy_find_files(
         .collect();
 
     // Sort by score (higher is better)
-    matches.sort_by(|a, b| b.1.cmp(&a.1));
+    matches.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     matches
         .into_iter()
@@ -12929,6 +12900,7 @@ fn deliver_message(
 /// When there is no prompt_trigger, combines skill command + prompt into a single message
 /// (separated by a newline). When a prompt_trigger is set, sends them as two separate messages
 /// with the prompt sent only after the trigger text appears in the pane.
+#[allow(clippy::too_many_arguments)]
 fn send_skill_and_prompt(
     tmux_ops: &Arc<dyn TmuxOperations>,
     target: &str,
@@ -13121,11 +13093,11 @@ fn send_skill_and_prompt(
         // Skill + prompt trigger: must send separately, wait for trigger between them
         (Some(cmd), Some(trigger)) => {
             let _ = tmux_ops.send_keys(target, cmd);
-            if !prompt.is_empty() {
-                if wait_for_prompt_trigger(tmux_ops, target, trigger, auto_dismiss) {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    let _ = tmux_ops.send_keys(target, prompt);
-                }
+            if !prompt.is_empty()
+                && wait_for_prompt_trigger(tmux_ops, target, trigger, auto_dismiss)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = tmux_ops.send_keys(target, prompt);
             }
         }
         // Skill + prompt, no trigger: send separately, wait for agent to finish processing
@@ -13330,7 +13302,7 @@ fn determine_phase_variant(
     match phase {
         "planning" => {
             let has_research =
-                worktree_path.map_or(false, |wt| research_artifact_exists(wt, task_id, plugin));
+                worktree_path.is_some_and(|wt| research_artifact_exists(wt, task_id, plugin));
             if has_research {
                 "planning_with_research"
             } else {
@@ -13338,7 +13310,7 @@ fn determine_phase_variant(
             }
         }
         "running" => {
-            let has_prior = worktree_path.map_or(false, |wt| {
+            let has_prior = worktree_path.is_some_and(|wt| {
                 research_artifact_exists(wt, task_id, plugin)
                     || phase_artifact_exists(wt, TaskStatus::Planning, plugin, cycle)
             });
@@ -13585,7 +13557,7 @@ fn is_pane_at_shell(tmux_ops: &dyn TmuxOperations, target: &str) -> bool {
         // ending in it. Every one of those would read as "an agent is running"
         // for *every* task, since this list is flattened across all agents.
         let cmd = cmd.trim();
-        !AGENT_COMMANDS.iter().any(|a| cmd == *a)
+        !AGENT_COMMANDS.contains(&cmd)
     } else {
         false
     }
@@ -15569,11 +15541,7 @@ fn draw_config_editor(
             let list_area = Rect {
                 x: rows[1].x + value_column,
                 y: rows[1].y + row.min(rows[1].height),
-                width: rows[1]
-                    .width
-                    .saturating_sub(value_column + 2)
-                    .min(40)
-                    .max(12),
+                width: rows[1].width.saturating_sub(value_column + 2).clamp(12, 40),
                 height,
             };
             let list_area = if list_area.y + list_area.height > inner.y + inner.height {

@@ -314,6 +314,7 @@ pub fn write_status(worktree: &Path, task_id: &str, status: &AgentHookStatus) ->
 /// Returns `None` when the event should not change the stored record. Two rules:
 /// an event with no mapping *for this agent* is ignored, and a `Working` event is
 /// dropped while a fresh `Blocked` record stands (see [`BLOCKED_GUARD_SECS`]).
+#[allow(clippy::too_many_arguments)]
 pub fn merge_event(
     previous: Option<&AgentHookStatus>,
     kind: HookConfigKind,

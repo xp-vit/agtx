@@ -33,6 +33,8 @@ impl TaskStatus {
         }
     }
 
+    // Infallible / `Option`-returning lookup, not a `FromStr` parse.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "backlog" => Some(TaskStatus::Backlog),
@@ -76,6 +78,8 @@ impl TaskKind {
 
     /// Parses a stored kind. Anything unrecognised reads as a plain task, so a
     /// row written by a newer binary still loads.
+    // Infallible / `Option`-returning lookup, not a `FromStr` parse.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Self {
         match s {
             "epic" => TaskKind::Epic,
@@ -387,6 +391,8 @@ impl NotificationKind {
         }
     }
 
+    // Infallible / `Option`-returning lookup, not a `FromStr` parse.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "phase_completed" => Some(NotificationKind::PhaseCompleted),
@@ -461,6 +467,8 @@ impl PhaseStatus {
         }
     }
 
+    // Infallible / `Option`-returning lookup, not a `FromStr` parse.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "working" => Some(PhaseStatus::Working),

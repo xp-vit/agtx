@@ -1193,13 +1193,15 @@ fn the_capture_depth_follows_the_scroll_position() {
     assert_eq!(popup_capture_depth(0), SHELL_POPUP_TAIL_LINES);
     assert_eq!(popup_capture_depth(-1), SHELL_POPUP_CAPTURE_LINES);
     assert_eq!(popup_capture_depth(-40), SHELL_POPUP_CAPTURE_LINES);
-    assert!(SHELL_POPUP_TAIL_LINES < SHELL_POPUP_CAPTURE_LINES);
+    const { assert!(SHELL_POPUP_TAIL_LINES < SHELL_POPUP_CAPTURE_LINES) };
     // Not zero: the first `C-u` has to have somewhere to scroll to, and a page
     // is the pane's height.
-    assert!(
-        SHELL_POPUP_TAIL_LINES >= 60,
-        "the tail must cover a few pages, or the first scroll-up hits the end"
-    );
+    const {
+        assert!(
+            SHELL_POPUP_TAIL_LINES >= 60,
+            "the tail must cover a few pages, or the first scroll-up hits the end"
+        )
+    };
 }
 
 #[test]
@@ -2959,8 +2961,10 @@ fn test_install_plugin_writes_files() {
         std::fs::write(plugin_dir.join("plugin.toml"), content).unwrap();
     }
 
-    let mut project_config = ProjectConfig::default();
-    project_config.workflow_plugin = Some(plugin_name.to_string());
+    let project_config = ProjectConfig {
+        workflow_plugin: Some(plugin_name.to_string()),
+        ..Default::default()
+    };
     project_config.save(&tmp).unwrap();
 
     // Verify plugin.toml was written
@@ -2989,8 +2993,10 @@ fn test_install_plugin_none_clears_config() {
     std::fs::create_dir_all(&tmp).unwrap();
 
     // Start with gsd configured
-    let mut project_config = ProjectConfig::default();
-    project_config.workflow_plugin = Some("gsd".to_string());
+    let project_config = ProjectConfig {
+        workflow_plugin: Some("gsd".to_string()),
+        ..Default::default()
+    };
     project_config.save(&tmp).unwrap();
 
     // Simulate clearing plugin (selecting "(none)")
@@ -8262,7 +8268,7 @@ fn test_transition_to_planning_warning_when_research_required() {
     let result = app.transition_to_planning(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), true); // handled, don't continue with db update
+    assert!(result.unwrap()); // handled, don't continue with db update
     assert!(app.state.warning_message.is_some());
 }
 
@@ -8299,7 +8305,7 @@ fn test_transition_to_planning_reuses_live_session() {
     let result = app.transition_to_planning(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), false); // Ok(false) → continue with db update
+    assert!(!result.unwrap()); // Ok(false) → continue with db update
 }
 
 #[test]
@@ -8326,7 +8332,7 @@ fn test_transition_to_planning_returns_true_when_setup_in_progress() {
     let result = app.transition_to_planning(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), true);
+    assert!(result.unwrap());
     // setup_rx should still be the original one (not replaced)
     assert!(app.state.setup_rx.is_some());
 }
@@ -8358,7 +8364,7 @@ fn test_transition_to_planning_spawns_background_setup() {
     let result = app.transition_to_planning(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), true);
+    assert!(result.unwrap());
     // setup_rx should be set (background thread spawned)
     assert!(app.state.setup_rx.is_some());
 }
@@ -8385,7 +8391,7 @@ fn test_transition_to_running_no_session_returns_false() {
     let result = app.transition_to_running(&mut task);
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), false);
+    assert!(!result.unwrap());
 }
 
 #[test]
@@ -8420,7 +8426,7 @@ fn test_transition_to_running_with_session_returns_false() {
     let result = app.transition_to_running(&mut task);
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), false);
+    assert!(!result.unwrap());
     // agent should be unchanged (no switch configured)
     assert_eq!(task.agent, "claude");
 }
@@ -8459,7 +8465,7 @@ fn test_transition_to_review_no_pr_sets_review_confirm_popup() {
     let result = app.transition_to_review(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), true);
+    assert!(result.unwrap());
     assert!(app.state.review_confirm_popup.is_some());
     let popup = app.state.review_confirm_popup.as_ref().unwrap();
     assert_eq!(popup.task_id, "t1");
@@ -8511,7 +8517,7 @@ fn test_transition_to_review_existing_pr_spawns_push() {
     let result = app.transition_to_review(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), true);
+    assert!(result.unwrap());
     assert!(app.state.pr_status_popup.is_some());
     assert!(app.state.pr_creation_rx.is_some());
 }
@@ -8544,7 +8550,7 @@ fn test_transition_to_done_merged_pr_shows_popup() {
     let result = app.transition_to_done(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), true);
+    assert!(result.unwrap());
     assert!(app.state.done_confirm_popup.is_some());
     let popup = app.state.done_confirm_popup.as_ref().unwrap();
     assert!(matches!(popup.pr_state, DoneConfirmPrState::Merged));
@@ -8576,7 +8582,7 @@ fn test_transition_to_done_uncommitted_changes_shows_popup() {
     let result = app.transition_to_done(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), true);
+    assert!(result.unwrap());
     assert!(app.state.done_confirm_popup.is_some());
     let popup = app.state.done_confirm_popup.as_ref().unwrap();
     assert!(matches!(
@@ -8615,8 +8621,8 @@ fn test_transition_to_done_clean_clears_session_and_worktree() {
     let result = app.transition_to_done(&mut task, Path::new("/tmp/test-project"));
 
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), false); // Ok(false) → continue with db update
-                                        // Task fields cleared synchronously before background thread
+    assert!(!result.unwrap()); // Ok(false) → continue with db update
+                               // Task fields cleared synchronously before background thread
     assert!(task.session_name.is_none());
     assert!(task.worktree_path.is_none());
     // No popup shown
@@ -13110,8 +13116,10 @@ fn test_load_plugin_if_configured_syncs_bundled_to_disk() {
     // Bundled plugin should be written to .agtx/plugins/{name}/plugin.toml
     let dir = tempfile::tempdir().unwrap();
     use crate::config::{GlobalConfig, MergedConfig, ProjectConfig};
-    let mut project = ProjectConfig::default();
-    project.workflow_plugin = Some("agtx".to_string());
+    let project = ProjectConfig {
+        workflow_plugin: Some("agtx".to_string()),
+        ..Default::default()
+    };
     let config = MergedConfig::merge(&GlobalConfig::default(), &project);
 
     let plugin = load_plugin_if_configured(&config, Some(dir.path()));
@@ -13143,8 +13151,10 @@ fn test_load_plugin_if_configured_no_plugin_returns_agtx_default() {
 fn test_load_plugin_if_configured_unknown_plugin_falls_back_to_agtx() {
     // Unknown plugin name → load fails → falls back to agtx default
     use crate::config::{GlobalConfig, MergedConfig, ProjectConfig};
-    let mut project = ProjectConfig::default();
-    project.workflow_plugin = Some("nonexistent-plugin".to_string());
+    let project = ProjectConfig {
+        workflow_plugin: Some("nonexistent-plugin".to_string()),
+        ..Default::default()
+    };
     let config = MergedConfig::merge(&GlobalConfig::default(), &project);
     let plugin = load_plugin_if_configured(&config, None);
     // Falls back to bundled agtx
@@ -13819,14 +13829,11 @@ fn test_gemini_hooks_merge_with_existing_settings() {
         serde_json::json!("Dracula"),
         "user key survived"
     );
-    assert_eq!(v["mcpServers"]["agtx"]["command"].is_string(), true);
+    assert!(v["mcpServers"]["agtx"]["command"].is_string());
     let before_tool = v["hooks"]["BeforeTool"].as_array().unwrap();
     assert_eq!(before_tool.len(), 2, "user hook kept, agtx hook appended");
     assert_eq!(before_tool[0]["hooks"][0]["command"], "mine.sh");
-    assert_eq!(
-        v["hooks"]["AfterAgent"][0]["hooks"][0]["command"].is_string(),
-        true
-    );
+    assert!(v["hooks"]["AfterAgent"][0]["hooks"][0]["command"].is_string());
 }
 
 /// Redeploying must replace agtx's entries rather than accumulate them —
@@ -14442,7 +14449,7 @@ fn test_write_skills_preserves_existing_claude_settings() {
     let has_user_hook = stop.iter().any(|d| {
         d["hooks"]
             .as_array()
-            .map_or(false, |h| h.iter().any(|x| x["command"] == "my-own-hook"))
+            .is_some_and(|h| h.iter().any(|x| x["command"] == "my-own-hook"))
     });
     assert!(has_user_hook, "user's own Stop hook was discarded: {}", raw);
 }
@@ -15218,16 +15225,14 @@ fn test_cursor_and_codex_trust_dialogs_do_not_cross_fire() {
     let ops: Arc<dyn TmuxOperations> = Arc::new(mock);
     // ...and cursor's heading is absent from codex's own dialog.
     let codex_pane = "Do you trust the contents of this directory?\n  1. Yes\n  2. No";
-    assert!(
-        dismiss_launch_dialog(
-            &ops,
-            "t:1",
-            Some("cursor"),
-            codex_pane,
-            &mut LaunchDialogState::default(),
-            true,
-        ) == false
-    );
+    assert!(!dismiss_launch_dialog(
+        &ops,
+        "t:1",
+        Some("cursor"),
+        codex_pane,
+        &mut LaunchDialogState::default(),
+        true,
+    ));
 }
 
 /// The reverse of the scoping guard: antigravity's own wording must not be
@@ -15397,7 +15402,7 @@ fn test_trust_block_clears_once_the_dialog_is_gone() {
     assert!(app.state.trust_blocked.contains("t1"));
     app.apply_session_refresh(blocked(None));
     assert!(!app.state.trust_blocked.contains("t1"));
-    assert!(app.state.blocked_reasons.get("t1").is_none());
+    assert!(!app.state.blocked_reasons.contains_key("t1"));
 }
 
 // ===========================================================================

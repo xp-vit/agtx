@@ -68,6 +68,8 @@ pub fn validate_agent_server_env() -> Result<()> {
 /// `tmux -L` places it in its socket directory, so a `/` would escape that
 /// directory, and anything outside `[A-Za-z0-9._-]` would need quoting in the
 /// commands printed for the user.
+// The only failure is "not a valid name"; callers print the value themselves.
+#[allow(clippy::result_unit_err)]
 pub fn agent_server_from_env(value: Option<&str>) -> std::result::Result<&str, ()> {
     match value.map(str::trim) {
         None | Some("") => Ok(DEFAULT_AGENT_SERVER),
