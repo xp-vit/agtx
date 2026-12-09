@@ -5554,6 +5554,95 @@ fn sidebar_enter_preserves_board_selection() {
     );
 }
 
+/// Draw one project list (`dashboard` picks which) and return its rows.
+#[cfg(feature = "test-mocks")]
+fn render_project_list(state: &AppState, dashboard: bool, w: u16, h: u16) -> String {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("terminal");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            if dashboard {
+                App::draw_dashboard(state, frame, area);
+            } else {
+                App::draw_sidebar(state, frame, area);
+            }
+        })
+        .expect("draw");
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(w as usize)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(feature = "test-mocks")]
+fn app_with_projects(n: usize) -> App {
+    let mut app = make_test_app();
+    app.state.projects = (0..n)
+        .map(|i| ProjectInfo {
+            name: format!("proj-{i:02}"),
+            path: format!("/tmp/proj-{i:02}"),
+        })
+        .collect();
+    app
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn sidebar_project_list_scrolls_to_the_selection() {
+    let mut app = app_with_projects(40);
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 39;
+
+    let screen = render_project_list(&app.state, false, 25, 20);
+    assert!(screen.contains("proj-39"), "{screen}");
+    assert!(!screen.contains("proj-00"), "{screen}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_project_list_scrolls_to_the_selection() {
+    let mut app = app_with_projects(40);
+    app.state.show_project_list = true;
+    app.state.selected_project = 39;
+
+    let screen = render_project_list(&app.state, true, 80, 24);
+    assert!(screen.contains("proj-39"), "{screen}");
+    assert!(!screen.contains("proj-00"), "{screen}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn project_list_viewport_is_sticky() {
+    let mut app = app_with_projects(40);
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 39;
+    render_project_list(&app.state, false, 25, 20);
+
+    // Moving up one from the bottom moves the cursor, not the view.
+    app.state.selected_project = 38;
+    let screen = render_project_list(&app.state, false, 25, 20);
+    assert!(screen.contains("proj-39"), "{screen}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn short_project_list_starts_at_the_top() {
+    let mut app = app_with_projects(3);
+    app.state.show_project_list = true;
+    let screen = render_project_list(&app.state, true, 80, 24);
+    assert!(
+        screen.contains("proj-00") && screen.contains("proj-02"),
+        "{screen}"
+    );
+}
+
 /// The wizard's active text field — the title on the title step, the prompt on
 /// the prompt step. Tests assert against whichever one they opened.
 #[cfg(feature = "test-mocks")]
