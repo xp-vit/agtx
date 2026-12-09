@@ -79,6 +79,7 @@ src/
 ├── web/              # `agtx serve` — the board over HTTP (feature = "serve")
 │   └── mod.rs, routes.rs, writes.rs, ws.rs, state.rs, auth.rs, assets.rs, qr.rs, tunnel.rs
 ├── update/{mod.rs, version.rs, check.rs, github.rs, release.rs, install.rs}
+├── workspace.rs      # Workspaces: one board over a folder of repos (discovery, RepoSettings)
 └── config/mod.rs     # GlobalConfig, ProjectConfig, MergedConfig, WorkflowPlugin, TrustStore
 
 web/                   # The mobile PWA — plain ES modules, no build step
@@ -272,7 +273,7 @@ Orchestrator → TUI: transition_requests table.  TUI → Orchestrator: notifica
 - MCP registered per-session and cleaned up on exit, selected by `McpConfigKind` in `build_orchestrator_command()` (src/agent/operations.rs): Claude via `claude mcp add-json --scope local` as **`agtx-orchestrator`** (not `agtx`, avoids config conflict); file-based agents (opencode, codex, gemini, cursor, grok, antigravity, pi) by merging the entry into their config file at the project root (e.g. `opencode.json`), backed up first and restored — or removed, if created — when the orchestrator exits (src/agent/mcp.rs); agents with no MCP (copilot) launch bare. Manages Planning/Running; the user triages Backlog/Research and handles merging. A coordinator, not a reviewer. Only "completed phase" notifications sent; on startup an existing session is reconnected with catch-up notifications (deduped via `peek_notifications`).
 
 **MCP tools**:
-- Discovery: `list_projects` (global mode only), `get_config` (global + project merged — the only way a caller learns `auto_trust`; carries both file paths).
+- Discovery: `list_projects` (global mode only), `get_config` (global + project merged — the only way a caller learns `auto_trust`; carries both file paths, `workspace`, `repos`), `list_repos` (a workspace's repos).
 - Read: `list_tasks`, `get_task` (includes `allowed_actions`), `wait_for_board_change`, `get_transition_status`, `check_conflicts`, `get_notifications`, `read_pane_content`. `list_tasks`/`get_task` carry `phase_status` + `phase_age_secs` + `tui_connected`. `list_tasks` returns `{tui_connected, tasks: [...]}`, omits descriptions unless `include_description` is set. `read_pane_content` returns a real tail (`pane_tail`) via `capture-pane -S -N`.
 - Write: `move_task` (queues a transition request; actions `research`, `move_forward`, `move_to_planning`, `move_to_running`, `move_to_review`, `move_to_done`, `move_to_done_and_merge`, `resume`, `escalate_to_user`), `send_to_task` (Planning/Running/Review, 4096-byte cap; bracketed paste + watched submit). `resume` runs the task round a whole execute cycle.
 - CRUD (Backlog only for update/delete): `create_task` (`kind`, `parent_id`), `create_tasks_batch` (max 50, index-based `depends_on`, `depends_on_ids` for existing tasks, batch or per-task `parent_id`), `update_task` (`parent_id`, `""` detaches), `delete_task` (an epic's children are detached, not deleted). `list_tasks`/`get_task` carry `kind`, `parent_id`, and for an epic `epic_state` + progress (`get_task`: `children`). An epic never wakes `wait_for_board_change` except on reaching Done (`TaskMark::epic`).
@@ -339,6 +340,21 @@ Per-project overrides at `{project}/.agtx/config.toml` (`ProjectConfig`), merged
 | `workflow_plugin` | Active plugin for new tasks |
 | `branch_prefix` | Branch name prefix |
 | `skip_worktree` | Work directly in the project root |
+| `workspace` | `true`: this directory is a workspace board over the repos beneath it (see Workspaces) |
+| `repos` | A workspace's repos as relative paths (nesting allowed); unset = every direct child with a `.git` |
+
+### Workspaces
+A **workspace** is a directory whose `.agtx/config.toml` says `workspace = true`: one board (one DB, one tmux session, one plugin, one MCP server) over several git repos beneath it. `src/workspace.rs`.
+
+- **Declared, not inferred.** `is_workspace` reads the config; `is_board_root` = workspace **or** git repo, workspace checked first (a workspace may sit inside a repo). `agtx`, `mcp-serve <p>`, `serve`, dashboard `n` accept either.
+- **Discovery** — `discover_repos`: `repos = [...]` in listed order, each must resolve inside the workspace and be a git *toplevel* (`git::is_git_toplevel`) else skipped with a warning; unset → direct children with `.git`, sorted, hidden dirs skipped. Run at `App::new` / project switch / `refresh_projects` (`reload_workspace`), per request in MCP/web — never per tick.
+- **Two roots.** `Task::repo_path` (relative, `None` in a single-repo project) → `task_repo_root`. **Repo root**: `create_worktree`, `initialize_worktree`/`copy_files`, `remove_worktree`, `delete_branch`, merge (`merge_then_done`), PR create/state, `check_conflicts`, web diff/conflict base, `copy_back`, wizard `#`/`@` file search, a referenced task's `git diff`. **Board root**: DB, tmux session, plugin, `mcp-serve` target in every worktree, epic archive (`.agtx/archive/`). `App::task_repo_rel` honours `repo_path` only on a workspace board. `SetupParams { repo_root, board_root, mode: WorktreeMode, workspace }`.
+- **Guard** — in `WorktreeMode::Git` on a workspace board, `setup_task_worktree` refuses a `repo_root` that is the board root or not a git toplevel, before any git call (a missed call site would otherwise run git in the workspace dir, or a parent repo, and `create_initial_commit` there).
+- **Per-repo settings** — `RepoSettings::load`/`resolve`: a repo's own `.agtx/config.toml` overrides `base_branch`, `worktree_dir`, `branch_prefix`, `github_url`, `skip_worktree`, and — only when that repo is trusted (`TrustStore`, per canonical path; `agtx trust` run inside it) — `copy_files`/`init_script`/`cleanup_script`. Untrusted → those three are dropped (not inherited from the workspace). `--no-init-scripts` drops both scripts. Plugin and agents stay workspace-level. Untrusted repos are listed in one startup warning; per-repo trust never flips the global `no_init_scripts`. A single-repo task gets exactly the board's values.
+- **Tasks need a repo, epics may span.** Wizard **Repo** step (Title → Epic → Repo → Agent → Plugin → Prompt; offered on create and for a Backlog task with no session; "Workspace (no repo)" only for an epic; default: stored → parent epic's → sidebar filter → first). MCP `create_task`/`create_tasks_batch` (`repo`, batch default, falls back to the parent epic's) / `update_task` (`""` clears, epics only; refused once a session exists) validate through `resolve_task_repo`; `repo` on a non-workspace board is an error.
+- **Scratch epic** — an epic with no repo runs in `{workspace}/.agtx/epics/{slug}` (`WorktreeMode::Scratch`, plain dir, no git, no `initialize_worktree`) with `.agtx/repos.md` listing the repos; the research skill reads it. Cleanup archives `.agtx/` then `remove_dir_all` (`is_scratch_dir`, by location), never `delete_branch`.
+- **Board** — sidebar lists a workspace as a `◇` header row with indented repo rows (`ProjectKind::{Project, Workspace, Repo(rel)}`; repo rows are not in `index.db`). A repo row sets `AppState.repo_filter`; `refresh_tasks` narrows via `filter_tasks_by_repo` (keeps epics with a child in the repo) **before** `set_tasks`. Header shows `workspace › repo`; cards show the repo (dimmed) when unfiltered. Hidden tasks are not phase-polled while filtered.
+- **MCP** — `list_repos` (`name`, `path`, `root`, `base_branch`, `trusted`; empty off a workspace); `get_config` adds `workspace`, `repos`; `list_tasks`/`get_task` carry `repo`. Phone: `TaskCard.repo`, create takes `repo`.
 
 ### Project Trust
 `init_script`, `cleanup_script`, `copy_files` are stripped from an untrusted project's config at startup (`App::new`) with a warning banner. Trust is a **canonical path → SHA-256 of `.agtx/config.toml`** map in `TrustStore` (`trusted_projects.toml`); editing the config invalidates trust. A project with no `.agtx/config.toml` is trusted by default. An untrusted project also forces `flags.no_init_scripts = true`. Approve via the in-TUI popup (any key) or `agtx trust`.
@@ -410,7 +426,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `u` | Update agtx (only bound when a newer release was found) |
 | `W` | Serve the board to a phone: QR, pairing, paired devices |
 | `O` | Toggle orchestrator agent (experimental) |
-| `e` | Toggle project sidebar |
+| `e` | Toggle project sidebar (a workspace lists its repos beneath it; a repo row narrows the board to that repo) |
 | `q` | Quit |
 
 ### Dashboard Mode (`agtx -g`, or launched outside a git repo)
@@ -454,7 +470,7 @@ All three scroll rows are delegated to the agent when the pane has no tmux scrol
 | `Esc` | Cancel |
 
 ### Task Creation Wizard
-Flow: **Title → Epic → Agent → Plugin → Prompt**. Agent and Plugin are optional and drop out when there is nothing to choose (one installed agent, or one compatible plugin), so `steps()` is derived. The **Epic** step (`No epic` / `This task is an epic` / an open epic) is offered on create, and on edit only for a Backlog task with no session that is not an epic with children; `o` inside an epic's lane preselects that epic. Choosing "This task is an epic" drops the Plugin step (epics run `agtx`).
+Flow: **Title → Epic → Repo → Agent → Plugin → Prompt**. Repo appears only on a workspace board (see Workspaces). Agent and Plugin are optional and drop out when there is nothing to choose (one installed agent, or one compatible plugin), so `steps()` is derived. The **Epic** step (`No epic` / `This task is an epic` / an open epic) is offered on create, and on edit only for a Backlog task with no session that is not an epic with children; `o` inside an epic's lane preselects that epic. Choosing "This task is an epic" drops the Plugin step (epics run `agtx`).
 
 | Key | Action |
 |-----|--------|

@@ -32,6 +32,10 @@ title, id), if it has any. `get_task` also returns them in `children`.
      research under `.agtx/references/`).
    - **Dependencies**: which other tickets (new or existing) it needs first.
      Keep tasks independently mergeable where you can — each child is one PR.
+   - **Repo** (workspaces only): if `mcp__agtx__get_config` reports
+     `workspace: true`, every child must name the repository it changes — call
+     `mcp__agtx__list_repos` and pick one per ticket. A change spanning two
+     repositories is two tickets. Default to the epic's own `repo` when it has one.
 4. Show the proposal to the user as a numbered list and **wait for them to
    confirm or edit it**. Do not create anything before they agree.
 5. Create the confirmed tickets in one call:
@@ -39,7 +43,8 @@ title, id), if it has any. `get_task` also returns them in `children`.
    mcp__agtx__create_tasks_batch(
      parent_id: "<epic id>",
      tasks: [
-       { title, description, depends_on: [<0-based index of a new ticket>],
+       { title, description, repo: "<repo, workspaces only>",
+         depends_on: [<0-based index of a new ticket>],
          depends_on_ids: ["<id of an existing child>"] },
        ...
      ]

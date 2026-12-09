@@ -96,7 +96,10 @@ fn build_footer_text(
         Some(WizardStep::Title) => {
             " Enter task title...  [Enter] next  [C-s] save  [Esc] cancel ".to_string()
         }
-        Some(WizardStep::Epic) | Some(WizardStep::Agent) | Some(WizardStep::Plugin) => {
+        Some(WizardStep::Epic)
+        | Some(WizardStep::Repo)
+        | Some(WizardStep::Agent)
+        | Some(WizardStep::Plugin) => {
             " [j/k] select  [/] filter  [Enter] next  [S-Tab] back  [C-s] save  [Esc] cancel "
                 .to_string()
         }
@@ -462,6 +465,12 @@ struct AppState {
     // two disagree about where a Backlog task should land.
     setup_queue: VecDeque<QueuedSetup>,
     instance_id: String,
+    /// The workspace this board is, when it is one: the repositories its tasks
+    /// run in. `None` for a single-repo project. See `crate::workspace`.
+    workspace: Option<crate::workspace::Workspace>,
+    /// The repository the sidebar narrowed the board to (a `RepoEntry::rel`).
+    /// Only meaningful with `workspace`.
+    repo_filter: Option<String>,
 }
 
 /// Where a queued Backlog task should go once a setup slot frees up.
@@ -666,6 +675,37 @@ struct PrConfirmPopup {
 struct ProjectInfo {
     name: String,
     path: String,
+    kind: ProjectKind,
+}
+
+/// What a sidebar row opens. A workspace is listed with its repositories
+/// beneath it; those rows are not in `index.db` — they open their workspace
+/// narrowed to one repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjectKind {
+    Project,
+    Workspace,
+    /// A repository of the workspace at `path`, by `RepoEntry::rel`.
+    Repo(String),
+}
+
+impl ProjectInfo {
+    /// The sidebar text: repositories indented under their workspace.
+    fn row_label(&self) -> String {
+        match self.kind {
+            ProjectKind::Project => self.name.clone(),
+            ProjectKind::Workspace => format!("{} \u{25c7}", self.name),
+            ProjectKind::Repo(_) => format!("  \u{2514} {}", self.name),
+        }
+    }
+
+    /// The repository filter opening this row sets.
+    fn repo_filter(&self) -> Option<String> {
+        match &self.kind {
+            ProjectKind::Repo(rel) => Some(rel.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// State for file search dropdown
@@ -1012,8 +1052,11 @@ impl App {
                 serve_session: None,
                 setup_queue: VecDeque::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
+                workspace: None,
+                repo_filter: None,
             },
         };
+        app.reload_workspace();
 
         // Load and cache workflow plugin
         app.state.cached_plugin = Some(load_plugin_if_configured(
@@ -1118,6 +1161,10 @@ impl App {
         }
 
         app.open_first_run_editor();
+
+        if let Some(warning) = app.workspace_startup_warning() {
+            app.state.warning_message = Some((warning, Instant::now()));
+        }
 
         // Display trust confirmation popup if project config was suppressed
         if trust_warning.is_some() {
@@ -1269,8 +1316,11 @@ impl App {
                 serve_session: None,
                 setup_queue: VecDeque::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
+                workspace: None,
+                repo_filter: None,
             },
         };
+        app.reload_workspace();
         // The same call the real constructor makes, so a test exercises the
         // first-run path rather than a copy of it.
         app.open_first_run_editor();
@@ -1711,8 +1761,15 @@ impl App {
 
         // Header
         let plugin_label = state.config.workflow_plugin.as_deref().unwrap_or("agtx");
+        let header_name = match (&state.workspace, &state.repo_filter) {
+            (Some(ws), Some(rel)) => {
+                let repo = ws.repo(rel).map_or(rel.as_str(), |r| r.name.as_str());
+                format!("{} \u{203a} {}", state.project_name, repo)
+            }
+            _ => state.project_name.clone(),
+        };
         let left = Span::styled(
-            format!("  {}", state.project_name),
+            format!("  {}", header_name),
             Style::default().fg(styles.text).bold(),
         );
         let mut right_spans: Vec<Span> = Vec::new();
@@ -1753,7 +1810,7 @@ impl App {
                 Style::default().fg(hex_to_color(&state.config.theme.color_dimmed)),
             ),
         ]);
-        let left_len = state.project_name.chars().count() + 2;
+        let left_len = header_name.chars().count() + 2;
         // Character count, not byte count: the update notice's "⬆" is 3 bytes
         // and one column, and a byte-based width would over-pad the header.
         let right_len: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
@@ -1868,6 +1925,7 @@ impl App {
                         &state.config.theme,
                         state.phase_status_cache.get(&task.id),
                         deps_blocked,
+                        state.workspace.is_some() && state.repo_filter.is_none(),
                     );
                 }
 
@@ -3303,6 +3361,7 @@ impl App {
                         &state.config.theme,
                         state.phase_status_cache.get(&task.id),
                         deps_blocked,
+                        state.workspace.is_some() && state.repo_filter.is_none(),
                     );
                 }
             }
@@ -3328,6 +3387,7 @@ impl App {
         theme: &ThemeConfig,
         phase_status: Option<&(PhaseStatus, Instant)>,
         deps_blocked: bool,
+        show_repo: bool,
     ) {
         let styles = TuiStyles::from_theme(theme);
         let border_style = if is_selected {
@@ -3538,6 +3598,17 @@ impl App {
             if let Some(label) = phase_label {
                 spans.push(Span::styled(label, styles.muted()));
             }
+            // On a workspace board, the repository the task runs in — dimmed,
+            // before the agent. Not when the board is already narrowed to it.
+            if show_repo {
+                let repo = match task.repo_path.as_deref() {
+                    Some(rel) => rel.rsplit('/').next().unwrap_or(rel).to_string(),
+                    None if task.is_epic() => "workspace".to_string(),
+                    None => "no repo".to_string(),
+                };
+                let sep = if spans.is_empty() { "" } else { "  " };
+                spans.push(Span::styled(format!("{sep}{repo}"), styles.muted()));
+            }
             let used: usize = spans.iter().map(|span| span.width()).sum();
             let agent = format!(" {} ", task.agent);
             let gap = (footer_area.width as usize).saturating_sub(used + agent.chars().count());
@@ -3561,7 +3632,8 @@ impl App {
             .enumerate()
             .map(|(i, project)| {
                 let is_selected = i == state.selected_project && state.sidebar_focused;
-                let is_current = current_path.as_ref() == Some(&project.path);
+                let is_current = current_path.as_ref() == Some(&project.path)
+                    && project.repo_filter() == state.repo_filter;
 
                 let style = if is_selected {
                     Style::default()
@@ -3574,7 +3646,7 @@ impl App {
                 };
 
                 let marker = if is_current { "▌" } else { " " };
-                ListItem::new(format!("{} {}", marker, project.name)).style(style)
+                ListItem::new(format!("{} {}", marker, project.row_label())).style(style)
             })
             .collect();
 
@@ -3586,7 +3658,17 @@ impl App {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" PROJECTS", title_style),
-                Span::styled(format!("  {}", state.projects.len()), styles.muted()),
+                Span::styled(
+                    format!(
+                        "  {}",
+                        state
+                            .projects
+                            .iter()
+                            .filter(|p| !matches!(p.kind, ProjectKind::Repo(_)))
+                            .count()
+                    ),
+                    styles.muted(),
+                ),
             ])),
             Rect { height: 1, ..area },
         );
@@ -3690,7 +3772,7 @@ impl App {
                     } else {
                         Style::default()
                     };
-                    ListItem::new(format!("  {}", project.name)).style(style)
+                    ListItem::new(format!("  {}", project.row_label())).style(style)
                 })
                 .collect();
 
@@ -4312,11 +4394,9 @@ impl App {
                 let tmux_ops = Arc::clone(&self.state.tmux_ops);
                 let git_ops = Arc::clone(&self.state.git_ops);
                 let task_id = task.id.clone();
-                let cleanup_script = if self.state.flags.no_init_scripts {
-                    None
-                } else {
-                    self.state.config.cleanup_script.clone()
-                };
+                let repo = self.repo_settings(&task);
+                let cleanup_script = repo.cleanup_script;
+                let repo_root = repo.root;
                 std::thread::spawn(move || {
                     cleanup_task_resources(
                         &task_id,
@@ -4326,6 +4406,7 @@ impl App {
                         &worktree_path,
                         cleanup_script.as_deref(),
                         &project_path,
+                        &repo_root,
                         tmux_ops.as_ref(),
                         git_ops.as_ref(),
                     );
@@ -4461,6 +4542,7 @@ impl App {
                 // Clone data for background thread
                 let task_clone = task.clone();
                 let project_path_clone = project_path.clone();
+                let repo_root = self.task_repo_root(&task);
                 let pr_title_clone = pr_title.to_string();
                 let pr_body_clone = pr_body.to_string();
                 let git_ops = Arc::clone(&self.state.git_ops);
@@ -4478,7 +4560,7 @@ impl App {
                 std::thread::spawn(move || {
                     let result = create_pr_with_content(
                         &task_clone,
-                        &project_path_clone,
+                        &repo_root,
                         &pr_title_clone,
                         &pr_body_clone,
                         git_ops.as_ref(),
@@ -4844,16 +4926,22 @@ impl App {
                 }
                 KeyCode::Char('n') => {
                     let current_dir = std::env::current_dir()?;
-                    if crate::git::is_git_repo(&current_dir) {
+                    if crate::workspace::is_board_root(&current_dir) {
                         let canonical = current_dir.canonicalize().unwrap_or(current_dir);
                         let name = canonical
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("unknown")
                             .to_string();
+                        let kind = if crate::workspace::is_workspace(&canonical) {
+                            ProjectKind::Workspace
+                        } else {
+                            ProjectKind::Project
+                        };
                         let project = ProjectInfo {
                             name: name.clone(),
                             path: canonical.to_string_lossy().to_string(),
+                            kind,
                         };
                         self.switch_to_project(&project)?;
                         self.state.mode = AppMode::Project(canonical);
@@ -5127,7 +5215,7 @@ impl App {
 
         match self.wizard_mut().step() {
             WizardStep::Title => self.handle_title_input(key),
-            WizardStep::Epic | WizardStep::Agent | WizardStep::Plugin => {
+            WizardStep::Epic | WizardStep::Repo | WizardStep::Agent | WizardStep::Plugin => {
                 self.handle_list_step_key(key)
             }
             WizardStep::Prompt => self.handle_prompt_input(key),
@@ -5215,6 +5303,17 @@ impl App {
         if self.wizard_mut().step() == WizardStep::Agent {
             self.reseed_plugins_for_agent();
         }
+        // "No repo" is offered only to an epic, and an epic's repository is
+        // the default for a task filed under it: both follow the epic step.
+        if self.wizard_mut().step() == WizardStep::Epic {
+            self.seed_repo_step();
+        }
+        if self.wizard_mut().step() == WizardStep::Repo {
+            if let Some(problem) = self.repo_problem() {
+                self.wizard_mut().validation = Some(problem);
+                return Ok(());
+            }
+        }
         if !self.wizard_mut().advance() {
             return self.try_save_wizard();
         }
@@ -5263,11 +5362,23 @@ impl App {
         // The plugin list is filtered by the agent; saving from the agent step
         // itself would otherwise store a plugin that agent does not support.
         self.reseed_plugins_for_agent();
+        self.seed_repo_step();
         if let Some(problem) = self.title_problem() {
             let wizard = self.wizard_mut();
             // Send the user where the problem is, not where the key was pressed.
             // `back` clears the message on the way, so it is set afterwards.
             while wizard.step() != WizardStep::Title && wizard.back() {}
+            wizard.validation = Some(problem);
+            return Ok(());
+        }
+        if let Some(problem) = self.repo_problem() {
+            let wizard = self.wizard_mut();
+            let target = if wizard.offers_repo() {
+                WizardStep::Repo
+            } else {
+                WizardStep::Title
+            };
+            while wizard.step() != target && wizard.back() {}
             wizard.validation = Some(problem);
             return Ok(());
         }
@@ -5644,12 +5755,12 @@ impl App {
     }
 
     fn update_file_search_matches(&mut self) {
-        if let (Some(ref mut search), Some(ref project_path)) =
-            (&mut self.state.file_search, &self.state.project_path)
-        {
+        let Some(root) = self.file_search_root() else {
+            return;
+        };
+        if let Some(ref mut search) = self.state.file_search {
             let pattern = &search.pattern;
-            search.matches =
-                fuzzy_find_files(project_path, pattern, 10, self.state.git_ops.as_ref());
+            search.matches = fuzzy_find_files(&root, pattern, 10, self.state.git_ops.as_ref());
             search.selected = 0;
         }
     }
@@ -5710,6 +5821,17 @@ impl App {
         // The epic step was offered only where the task may still change what
         // it is; elsewhere its seeded value is the stored one, unchanged.
         let epic_step_offered = wizard.steps().contains(&WizardStep::Epic);
+        // Likewise the repo: stored only where it could still be chosen.
+        let repo_decided = self.state.workspace.is_some()
+            && (wizard.offers_repo() || wizard.editing_task_id.is_none() || {
+                let id = wizard.editing_task_id.as_deref();
+                self.state.board.tasks.iter().any(|t| {
+                    Some(t.id.as_str()) == id
+                        && t.status == TaskStatus::Backlog
+                        && t.session_name.is_none()
+                })
+            });
+        let repo_path = wizard.repo_rel().map(str::to_string);
         let refs = if wizard.referenced_task_ids.is_empty() {
             None
         } else {
@@ -5749,6 +5871,9 @@ impl App {
                         task.kind = kind;
                         task.parent_id = parent_id;
                     }
+                    if repo_decided {
+                        task.repo_path = repo_path;
+                    }
                     task.updated_at = chrono::Utc::now();
                     db.update_task(&task)?;
                 }
@@ -5761,6 +5886,7 @@ impl App {
                 task.referenced_tasks = refs;
                 task.kind = kind;
                 task.parent_id = parent_id;
+                task.repo_path = repo_path;
                 // Task starts in Backlog without tmux window.
                 // No orchestrator notification — it only manages Planning/Running.
                 db.create_task(&task)?;
@@ -5792,6 +5918,7 @@ impl App {
     /// and then grows two steps once you commit to a title.
     fn seed_wizard_lists(&mut self) {
         self.seed_epic_step();
+        self.seed_repo_step();
         self.seed_agent_step();
         self.seed_plugin_step();
     }
@@ -5857,6 +5984,96 @@ impl App {
         wizard.epic.options = options;
         wizard.epic.selected = selected;
         wizard.set_optional_step(WizardStep::Epic, offer);
+    }
+
+    /// Build the repo list on a workspace board: its repositories, plus "no
+    /// repo" when the task is an epic (a plain task's git work needs a
+    /// repository). Offered on create, and on edit only for a Backlog task with
+    /// no session — a worktree already cut from one repository cannot move.
+    ///
+    /// Default, in order: the task's stored repo, the chosen epic's repo, the
+    /// sidebar's repo filter, the first repository.
+    fn seed_repo_step(&mut self) {
+        let Some(ws) = self.state.workspace.clone() else {
+            self.wizard_mut().set_optional_step(WizardStep::Repo, false);
+            return;
+        };
+        let editing = self
+            .wizard_mut()
+            .editing_task_id
+            .clone()
+            .and_then(|id| self.state.board.tasks.iter().find(|t| t.id == id).cloned());
+        let offer = editing
+            .as_ref()
+            .map_or(true, |t| t.status == TaskStatus::Backlog && t.session_name.is_none());
+        let wizard = self.wizard_mut();
+        let makes_epic = wizard.makes_epic();
+        let previous = if wizard.repo.take_seed() {
+            None
+        } else {
+            wizard.repo.selected_option().map(|o| o.name.clone())
+        };
+        let parent_epic = wizard.parent_epic_id().map(str::to_string);
+        let epic_repo = parent_epic.and_then(|id| {
+            self.state
+                .board
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .and_then(|t| t.repo_path.clone())
+        });
+        let wanted = previous
+            .or_else(|| editing.as_ref().map(|t| t.repo_path.clone().unwrap_or_default()))
+            .or(epic_repo)
+            .or_else(|| self.state.repo_filter.clone());
+        let mut options: Vec<PickOption> = ws
+            .repos
+            .iter()
+            .map(|r| PickOption::new(&r.rel, &r.name, &r.rel, false))
+            .collect();
+        if makes_epic {
+            options.push(PickOption::new(
+                super::wizard::NO_REPO,
+                "Workspace (no repo)",
+                "Research across every repository",
+                false,
+            ));
+        }
+        let selected = wanted
+            .and_then(|w| options.iter().position(|o| o.name == w))
+            .unwrap_or(0);
+        let offer = offer && options.len() > 1;
+        let wizard = self.wizard_mut();
+        wizard.repo.options = options;
+        wizard.repo.selected = selected;
+        wizard.set_optional_step(WizardStep::Repo, offer);
+    }
+
+    /// What is wrong with the repo pick, if anything: in a workspace a plain
+    /// task needs a repository for its worktree.
+    fn repo_problem(&self) -> Option<String> {
+        let wizard = self.state.wizard.as_ref()?;
+        let ws = self.state.workspace.as_ref()?;
+        let decided_here = wizard.offers_repo() || !wizard.is_editing();
+        if !decided_here || wizard.makes_epic() || wizard.repo_rel().is_some() {
+            return None;
+        }
+        Some(if ws.repos.is_empty() {
+            "This workspace has no git repositories for the task to run in.".to_string()
+        } else {
+            "Pick the repository this task runs in.".to_string()
+        })
+    }
+
+    /// The directory `#`/`@` file search lists: the wizard's repository on a
+    /// workspace board, else the board root.
+    fn file_search_root(&self) -> Option<PathBuf> {
+        let board = self.state.project_path.clone()?;
+        let rel = self.state.wizard.as_ref().and_then(|w| w.repo_rel());
+        Some(match (&self.state.workspace, rel) {
+            (Some(_), Some(rel)) => board.join(rel),
+            _ => board,
+        })
     }
 
     /// Rebuild the plugin list when the agent it was filtered by has changed.
@@ -6082,11 +6299,9 @@ impl App {
     fn perform_delete_task(&mut self, task_id: &str) -> Result<()> {
         if let (Some(db), Some(project_path)) = (&self.state.db, &self.state.project_path) {
             if let Some(task) = db.get_task(task_id)? {
-                let cleanup_script = if self.state.flags.no_init_scripts {
-                    None
-                } else {
-                    self.state.config.cleanup_script.clone()
-                };
+                let repo = self.repo_settings(&task);
+                let cleanup_script = repo.cleanup_script;
+                let repo_root = repo.root;
                 // An epic's children outlive it, as plain tasks.
                 if task.is_epic() {
                     db.detach_children(&task.id)?;
@@ -6109,6 +6324,7 @@ impl App {
                         &task,
                         cleanup_script.as_deref(),
                         &project_path,
+                        &repo_root,
                         tmux_ops.as_ref(),
                         git_ops.as_ref(),
                     );
@@ -6668,7 +6884,7 @@ impl App {
             let pr_state = self
                 .state
                 .git_provider_ops
-                .get_pr_state(project_path, pr_number)?;
+                .get_pr_state(&self.task_repo_root(task), pr_number)?;
             let confirm_state = match pr_state {
                 PullRequestState::Merged => DoneConfirmPrState::Merged,
                 PullRequestState::Closed => DoneConfirmPrState::Closed,
@@ -6709,11 +6925,9 @@ impl App {
         let git_ops = Arc::clone(&self.state.git_ops);
         let task_id_clone = task.id.clone();
         let project_path_clone = project_path.to_path_buf();
-        let cleanup_script = if self.state.flags.no_init_scripts {
-            None
-        } else {
-            self.state.config.cleanup_script.clone()
-        };
+        let repo = self.repo_settings(task);
+        let cleanup_script = repo.cleanup_script;
+        let repo_root = repo.root;
         std::thread::spawn(move || {
             cleanup_task_resources(
                 &task_id_clone,
@@ -6723,6 +6937,7 @@ impl App {
                 &worktree_path,
                 cleanup_script.as_deref(),
                 &project_path_clone,
+                &repo_root,
                 tmux_ops.as_ref(),
                 git_ops.as_ref(),
             );
@@ -8346,10 +8561,14 @@ impl App {
     /// reversible in the sense that matters (the branch survives); a merge
     /// commit in the user's checkout is not, so its outcome has to be known
     /// before the task's status is changed to match.
-    fn merge_then_done(&mut self, task: &Task, project_path: &Path) -> Result<()> {
+    fn merge_then_done(&mut self, task: &Task, _project_path: &Path) -> Result<()> {
         let Some(branch) = task.branch_name.clone() else {
             anyhow::bail!("Task has no branch to merge");
         };
+        // The branch lives in the task's repository, which in a workspace is not
+        // the board root.
+        let repo_root = self.task_repo_root(task);
+        let project_path = repo_root.as_path();
         let base = match task.base_branch.as_deref() {
             Some(b) if !b.trim().is_empty() => b.trim().to_string(),
             _ => crate::git::detect_main_branch(project_path)?,
@@ -8780,6 +8999,85 @@ impl App {
         Ok(())
     }
 
+    /// Re-read whether the open project is a workspace, and its repositories.
+    /// Cheap — one `read_dir` — but not per tick: on open and on a sidebar
+    /// refresh.
+    fn reload_workspace(&mut self) {
+        self.state.workspace = self
+            .state
+            .project_path
+            .as_deref()
+            .and_then(crate::workspace::Workspace::load);
+        let keep = match (&self.state.workspace, &self.state.repo_filter) {
+            (Some(ws), Some(rel)) => ws.repo(rel).is_some(),
+            _ => false,
+        };
+        if !keep {
+            self.state.repo_filter = None;
+        }
+    }
+
+    /// One line for the footer when a workspace opens with something to say:
+    /// repositories whose own config is untrusted (their scripts and
+    /// `copy_files` are off until `agtx trust` is run inside them), and
+    /// declared repositories that were skipped.
+    fn workspace_startup_warning(&self) -> Option<String> {
+        let ws = self.state.workspace.as_ref()?;
+        let store = crate::config::TrustStore::load().unwrap_or_default();
+        let untrusted: Vec<&str> = ws
+            .repos
+            .iter()
+            .filter(|r| {
+                let cfg = ProjectConfig::load(&r.root).unwrap_or_default();
+                !dangerous_fields(&cfg).is_empty() && !store.is_trusted(&r.root)
+            })
+            .map(|r| r.name.as_str())
+            .collect();
+        let mut parts = Vec::new();
+        if !untrusted.is_empty() {
+            parts.push(format!(
+                "Untrusted repo config ({}): scripts and copy_files disabled — run `agtx trust` in each",
+                untrusted.join(", ")
+            ));
+        }
+        parts.extend(ws.warnings.iter().cloned());
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// The board's root directory: the project, or the workspace.
+    fn board_root(&self) -> PathBuf {
+        self.state
+            .project_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// A task's stored repository, honoured only on a workspace board — so a
+    /// stray value on a single-repo project can never point git elsewhere.
+    fn task_repo_rel<'a>(&self, task: &'a Task) -> Option<&'a str> {
+        self.state
+            .workspace
+            .as_ref()
+            .and(task.repo_path.as_deref())
+    }
+
+    /// The repository a task's git work runs in. See `crate::workspace`.
+    fn task_repo_root(&self, task: &Task) -> PathBuf {
+        crate::workspace::task_repo_root(&self.board_root(), self.task_repo_rel(task))
+    }
+
+    /// The settings of the repository a task runs in: the board's own for a
+    /// single-repo task, else the board's overridden by the repository's
+    /// `.agtx/config.toml` (subject to that repository's own trust).
+    fn repo_settings(&self, task: &Task) -> crate::workspace::RepoSettings {
+        crate::workspace::RepoSettings::load(
+            &self.board_root(),
+            self.task_repo_rel(task),
+            &self.state.config,
+            self.state.flags.no_init_scripts,
+        )
+    }
+
     /// The arguments every route into a fresh worktree shares — planning,
     /// research and Backlog → Running. Only the phase's own prompt and launch
     /// command differ, so those are the caller's.
@@ -8794,25 +9092,30 @@ impl App {
     ) -> SetupParams {
         let config = &self.state.config;
         let no_init_scripts = self.state.flags.no_init_scripts;
+        let repo = self.repo_settings(task);
+        // A workspace epic with no repository spans them all: it gets a plain
+        // directory under the workspace instead of a worktree in any one.
+        let mode = match &self.state.workspace {
+            Some(ws) if task.is_epic() && self.task_repo_rel(task).is_none() => {
+                WorktreeMode::Scratch(ws.repos.clone())
+            }
+            _ if repo.skip_worktree => WorktreeMode::InPlace,
+            _ => WorktreeMode::Git,
+        };
         SetupParams {
-            repo_root: project_path.to_path_buf(),
+            repo_root: repo.root,
             board_root: project_path.to_path_buf(),
             tmux_project_name: self.state.tmux_project_name.clone(),
             prompt,
-            base_branch: task
-                .base_branch
-                .clone()
-                .unwrap_or_else(|| config.base_branch.clone()),
-            worktree_dir: config.worktree_dir.clone(),
-            branch_prefix: config.branch_prefix.clone(),
-            copy_files: config.copy_files.clone(),
-            init_script: if no_init_scripts {
-                None
-            } else {
-                config.init_script.clone()
-            },
+            base_branch: task.base_branch.clone().unwrap_or(repo.base_branch),
+            worktree_dir: repo.worktree_dir,
+            branch_prefix: repo.branch_prefix,
+            copy_files: repo.copy_files,
+            // `RepoSettings` already dropped it under `no_init_scripts`.
+            init_script: repo.init_script,
             skip_init_scripts: no_init_scripts,
-            skip_worktree: config.skip_worktree,
+            mode,
+            workspace: self.state.workspace.is_some(),
             agent_hooks: config.agent_hooks,
             plugin: plugin.clone(),
             agent: agent.to_string(),
@@ -8840,6 +9143,7 @@ impl App {
                 slug: generate_task_slug(&ref_task.id, &ref_task.title),
                 branch_name: ref_task.branch_name.clone(),
                 worktree_path: ref_task.worktree_path.clone(),
+                repo_root: Some(self.task_repo_root(&ref_task)),
                 parent_epic: false,
             })
             .collect();
@@ -8852,6 +9156,7 @@ impl App {
                 slug: generate_task_slug(&epic.id, &epic.title),
                 branch_name: None,
                 worktree_path: epic.worktree_path.clone(),
+                repo_root: None,
                 parent_epic: true,
             });
         }
@@ -8874,7 +9179,14 @@ impl App {
             tracing::warn!(error = %e, "Failed to close finished epics");
         }
         if let Some(db) = &self.state.db {
-            self.state.board.set_tasks(db.get_all_tasks()?);
+            let mut tasks = db.get_all_tasks()?;
+            // Narrowing happens before `set_tasks`, so lanes, columns and the
+            // cursor are derived from what is shown and need no filter of their
+            // own.
+            if let (Some(_), Some(rel)) = (&self.state.workspace, &self.state.repo_filter) {
+                tasks = crate::workspace::filter_tasks_by_repo(tasks, rel);
+            }
+            self.state.board.set_tasks(tasks);
             // Refresh dependency satisfaction cache for backlog tasks with references
             self.state.deps_satisfied_cache.clear();
             for task in &self.state.board.tasks {
@@ -8934,11 +9246,9 @@ impl App {
             let tmux_ops = Arc::clone(&self.state.tmux_ops);
             let git_ops = Arc::clone(&self.state.git_ops);
             let project_path = project_path.clone();
-            let cleanup_script = if self.state.flags.no_init_scripts {
-                None
-            } else {
-                self.state.config.cleanup_script.clone()
-            };
+            let repo = self.repo_settings(epic);
+            let cleanup_script = repo.cleanup_script;
+            let repo_root = repo.root;
             let epic = epic.clone();
             std::thread::spawn(move || {
                 cleanup_task_resources(
@@ -8949,12 +9259,18 @@ impl App {
                     &epic.worktree_path,
                     cleanup_script.as_deref(),
                     &project_path,
+                    &repo_root,
                     tmux_ops.as_ref(),
                     git_ops.as_ref(),
                 );
                 // The epic branch is research scaffolding, never merged or pushed.
-                if let Some(branch) = &epic.branch_name {
-                    let _ = git_ops.delete_branch(&project_path, branch);
+                // A workspace epic's scratch directory never had one.
+                let scratch = epic
+                    .worktree_path
+                    .as_deref()
+                    .is_some_and(|wt| is_scratch_dir(&project_path, wt));
+                if let (Some(branch), false) = (&epic.branch_name, scratch) {
+                    let _ = git_ops.delete_branch(&repo_root, branch);
                 }
             });
         }
@@ -8965,27 +9281,44 @@ impl App {
         // Load projects from global database
         let db_projects = self.state.global_db.get_all_projects()?;
 
-        self.state.projects = db_projects
-            .into_iter()
-            .map(|p| ProjectInfo {
-                name: p.name,
-                path: p.path,
-            })
-            .collect();
-
+        let mut indexed: Vec<_> = db_projects.into_iter().collect();
         // Sort alphabetically by name (case-insensitive)
-        self.state
-            .projects
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        indexed.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        // A workspace expands into a header row and one row per repository,
+        // discovered now — they are not indexed themselves.
+        let mut rows = Vec::new();
+        for p in indexed {
+            let workspace = crate::workspace::Workspace::load(Path::new(&p.path));
+            rows.push(ProjectInfo {
+                name: p.name,
+                path: p.path.clone(),
+                kind: if workspace.is_some() {
+                    ProjectKind::Workspace
+                } else {
+                    ProjectKind::Project
+                },
+            });
+            for repo in workspace.map(|w| w.repos).unwrap_or_default() {
+                rows.push(ProjectInfo {
+                    name: repo.name,
+                    path: p.path.clone(),
+                    kind: ProjectKind::Repo(repo.rel),
+                });
+            }
+        }
+        self.state.projects = rows;
+        self.reload_workspace();
 
         // Find current project in list and select it
         if let Some(project_path) = &self.state.project_path {
             let current_path = project_path.to_string_lossy();
+            let filter = self.state.repo_filter.clone();
             if let Some(pos) = self
                 .state
                 .projects
                 .iter()
-                .position(|p| p.path == current_path)
+                .position(|p| p.path == current_path && p.repo_filter() == filter)
             {
                 self.state.selected_project = pos;
             }
@@ -9114,6 +9447,9 @@ impl App {
                     was_ready,
                     t.agent.clone(),
                     t.phase_entered_at,
+                    // `copy_back` lands in the task's repository, where
+                    // `copy_files` reads it back from.
+                    self.task_repo_root(t),
                 )
             })
             .collect();
@@ -9151,6 +9487,7 @@ impl App {
                 was_ready,
                 agent,
                 phase_entered_at,
+                repo_root,
             ) in tasks_to_check
             {
                 let plugin =
@@ -9165,7 +9502,7 @@ impl App {
 
                 let phase_status = if status == TaskStatus::Backlog {
                     // Preresearch copy-back
-                    if let (Some(ref wt), Some(ref pp)) = (&worktree_path, &project_path) {
+                    if let (Some(ref wt), Some(ref pp)) = (&worktree_path, &Some(&repo_root)) {
                         if let Some(ref p) = plugin {
                             if let Some(entries) = p.copy_back.get("preresearch") {
                                 let all_at_root = !entries.is_empty()
@@ -9224,7 +9561,7 @@ impl App {
 
                 // Copy-back on Working → Ready transition
                 if phase_status == PhaseStatus::Ready && !was_ready {
-                    if let (Some(ref wt), Some(ref pp)) = (&worktree_path, &project_path) {
+                    if let (Some(ref wt), Some(ref pp)) = (&worktree_path, &Some(&repo_root)) {
                         let phase_name = if status == TaskStatus::Backlog {
                             "research"
                         } else {
@@ -9774,6 +10111,16 @@ impl App {
     fn switch_to_project_keep_sidebar(&mut self, project: &ProjectInfo) -> Result<()> {
         let project_path = PathBuf::from(&project.path);
 
+        // Moving between a workspace and its repositories only narrows the
+        // board: same database, same session, nothing to reload.
+        if project.kind != ProjectKind::Project
+            && self.state.workspace.is_some()
+            && self.state.project_path.as_deref() == Some(project_path.as_path())
+        {
+            self.state.repo_filter = project.repo_filter();
+            return self.refresh_tasks();
+        }
+
         // Check if project path exists
         if !project_path.exists() {
             // Skip non-existent projects silently
@@ -9824,6 +10171,8 @@ impl App {
             &self.state.config,
             Some(&project_path),
         ));
+        self.state.repo_filter = project.repo_filter();
+        self.reload_workspace();
 
         // Reload tasks for new project
         self.refresh_tasks()?;
@@ -14777,6 +15126,7 @@ fn draw_wizard(
         .filter_map(|step| match step {
             WizardStep::Title => Some(("Title", wizard.title.as_str().to_string())),
             WizardStep::Epic => Some(("Epic", wizard.epic_label().to_string())),
+            WizardStep::Repo => Some(("Repo", wizard.repo_label().to_string())),
             WizardStep::Agent => Some((
                 "Agent",
                 wizard.agent_name().unwrap_or("default").to_string(),
@@ -14875,7 +15225,7 @@ fn draw_wizard(
             "# files   / skills   ! tasks",
             &wizard.highlighted_references,
         ),
-        WizardStep::Epic | WizardStep::Agent | WizardStep::Plugin => {
+        WizardStep::Epic | WizardStep::Repo | WizardStep::Agent | WizardStep::Plugin => {
             if let Some(list) = wizard.current_list() {
                 draw_wizard_list(wizard.step().label(), list, state, frame, body);
             }

@@ -1,7 +1,7 @@
 use agtx::{
     agent,
     config::{self, GlobalConfig},
-    git, tui, AppMode, FeatureFlags,
+    tui, AppMode, FeatureFlags,
 };
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -69,8 +69,8 @@ async fn main() -> Result<()> {
             let project_path = match project_path {
                 Some(p) => {
                     let p = p.canonicalize()?;
-                    if !git::is_git_repo(&p) {
-                        anyhow::bail!("mcp-serve requires a git project directory");
+                    if !agtx::workspace::is_board_root(&p) {
+                        anyhow::bail!("mcp-serve requires a git project or workspace directory");
                     }
                     Some(p)
                 }
@@ -90,9 +90,11 @@ async fn main() -> Result<()> {
         Some(".") => AppMode::Project(std::env::current_dir()?),
         Some(path) => AppMode::Project(PathBuf::from(path)),
         None => {
-            // Default: if in git repo, use project mode; otherwise dashboard
+            // Default: in a workspace or a git repo, project mode; otherwise
+            // dashboard. The workspace check goes first — a workspace inside a
+            // repository must open as the workspace, not the repository.
             let current_dir = std::env::current_dir()?;
-            if git::is_git_repo(&current_dir) {
+            if agtx::workspace::is_board_root(&current_dir) {
                 AppMode::Project(current_dir)
             } else {
                 AppMode::Dashboard

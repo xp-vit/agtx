@@ -33,6 +33,9 @@ pub(super) struct ReferencedTaskInfo {
     pub(super) slug: String,
     pub(super) branch_name: Option<String>,
     pub(super) worktree_path: Option<String>,
+    /// The repository the referenced task's branch lives in, when it is not the
+    /// referencing task's own (a workspace task in another repository).
+    pub(super) repo_root: Option<PathBuf>,
     /// The task's parent epic rather than a dependency. An epic's branch holds
     /// no deliverable, so no diff is taken; its research is what a child needs,
     /// copied to `.agtx/references/{slug}/research.md`.
@@ -136,6 +139,10 @@ pub(super) fn run_cleanup_script_for_worktree(cleanup_script: Option<&str>, work
 
 /// Background-safe cleanup: archive artifacts, kill tmux window, run cleanup script, remove worktree.
 /// Takes owned/cloned values so it can run in a spawned thread.
+///
+/// `project_path` is the board root (the archive lives there); `repo_root` is
+/// the repository the worktree was cut from — the same directory outside a
+/// workspace.
 pub(super) fn cleanup_task_resources(
     task_id: &str,
     agent: &str,
@@ -144,6 +151,7 @@ pub(super) fn cleanup_task_resources(
     worktree_path: &Option<String>,
     cleanup_script: Option<&str>,
     project_path: &Path,
+    repo_root: &Path,
     tmux_ops: &dyn TmuxOperations,
     git_ops: &dyn GitOperations,
 ) {
@@ -197,9 +205,30 @@ pub(super) fn cleanup_task_resources(
     }
     if let Some(worktree) = worktree_path {
         run_cleanup_script_for_worktree(cleanup_script, Path::new(worktree));
-        if let Err(e) = git_ops.remove_worktree(project_path, worktree) {
-            tracing::warn!(worktree = %worktree, error = %e, "Failed to remove worktree");
+        remove_task_dir(project_path, repo_root, worktree, git_ops);
+    }
+}
+
+/// Whether `worktree` is a workspace epic's scratch directory rather than a
+/// git worktree. Decided by location, so it holds for a task stored long ago.
+pub(super) fn is_scratch_dir(board_root: &Path, worktree: &str) -> bool {
+    let epics = board_root.join(".agtx").join("epics");
+    let path = Path::new(worktree);
+    path.starts_with(&epics) && path != epics
+}
+
+/// Remove a task's working directory: a scratch directory is plain files and
+/// is deleted; anything else is a worktree and goes through `remove_worktree`
+/// against the repository it was cut from.
+fn remove_task_dir(board_root: &Path, repo_root: &Path, worktree: &str, git_ops: &dyn GitOperations) {
+    if is_scratch_dir(board_root, worktree) {
+        if let Err(e) = std::fs::remove_dir_all(worktree) {
+            tracing::warn!(dir = %worktree, error = %e, "Failed to remove scratch directory");
         }
+        return;
+    }
+    if let Err(e) = git_ops.remove_worktree(repo_root, worktree) {
+        tracing::warn!(worktree = %worktree, error = %e, "Failed to remove worktree");
     }
 }
 
@@ -502,6 +531,60 @@ pub(super) fn descendants_of(root: u32) -> Vec<u32> {
     found
 }
 
+/// Where a task's working directory comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WorktreeMode {
+    /// A git worktree cut from `repo_root` — the normal case.
+    Git,
+    /// `repo_root` itself, no worktree (`skip_worktree`).
+    InPlace,
+    /// A plain directory under the workspace, for an epic that spans its
+    /// repositories: `{board_root}/.agtx/epics/{slug}`, no git at all. Carries
+    /// the repositories so the directory can say what its codebase is.
+    Scratch(Vec<crate::workspace::RepoEntry>),
+}
+
+/// Cut a git worktree; on failure, fall back to the path it would have had so
+/// the window still opens (and the agent reports the missing checkout).
+fn git_worktree(
+    git_ops: &dyn GitOperations,
+    repo_root: &Path,
+    slug: &str,
+    base_branch: &str,
+    worktree_dir: &str,
+    branch_prefix: &str,
+) -> String {
+    match git_ops.create_worktree(repo_root, slug, base_branch, worktree_dir, branch_prefix) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("Failed to create worktree: {}", e);
+            repo_root
+                .join(worktree_dir)
+                .join(slug)
+                .to_string_lossy()
+                .to_string()
+        }
+    }
+}
+
+/// `.agtx/repos.md` in a scratch epic: what "the codebase" means there.
+pub(super) fn repos_md(repos: &[crate::workspace::RepoEntry]) -> String {
+    let mut out = String::from(
+        "# Workspace repositories\n\n\
+         This epic spans a workspace. Its codebase is these git repositories \
+         (read them in place; do not modify them here):\n\n",
+    );
+    for r in repos {
+        out.push_str(&format!("- `{}` — {}\n", r.rel, r.root.display()));
+    }
+    out
+}
+
+/// Where a workspace epic with no repository does its research.
+pub(super) fn scratch_epic_dir(board_root: &Path, slug: &str) -> PathBuf {
+    board_root.join(".agtx").join("epics").join(slug)
+}
+
 /// Everything `setup_task_worktree` needs besides the task and the trait objects.
 ///
 /// Owned, because every caller moves it into a setup thread. Two roots, because
@@ -523,7 +606,10 @@ pub(super) struct SetupParams {
     pub(super) copy_files: Option<String>,
     pub(super) init_script: Option<String>,
     pub(super) skip_init_scripts: bool,
-    pub(super) skip_worktree: bool,
+    pub(super) mode: WorktreeMode,
+    /// The board is a workspace: a git worktree must come from a repository
+    /// beneath it, never from the board root itself.
+    pub(super) workspace: bool,
     pub(super) agent_hooks: bool,
     pub(super) plugin: Option<WorkflowPlugin>,
     pub(super) agent: String,
@@ -559,7 +645,8 @@ pub(super) fn setup_task_worktree(
         copy_files,
         init_script,
         skip_init_scripts,
-        skip_worktree,
+        mode,
+        workspace,
         agent_hooks,
         plugin,
         agent: agent_name,
@@ -568,42 +655,42 @@ pub(super) fn setup_task_worktree(
         skill_cmd,
     } = params;
     let (repo_root, board_root) = (repo_root.as_path(), board_root.as_path());
-    let (skip_init_scripts, skip_worktree, agent_hooks) =
-        (*skip_init_scripts, *skip_worktree, *agent_hooks);
+    let (skip_init_scripts, agent_hooks) = (*skip_init_scripts, *agent_hooks);
     let (copy_files, init_script) = (copy_files.clone(), init_script.clone());
     let skill_cmd = skill_cmd.as_deref();
     let unique_slug = generate_task_slug(&task.id, &task.title);
     let window_name = format!("task-{}", unique_slug);
     let target = format!("{}:{}", tmux_project_name, window_name);
 
-    // When skip_worktree is set, use the project root directly instead of creating a git worktree.
-    // Useful for isolated environments (e.g. Docker) where the repo is already the working copy.
-    let worktree_path_str = if skip_worktree {
-        repo_root.to_string_lossy().to_string()
-    } else {
-        // Create git worktree from the configured base branch
-        match git_ops.create_worktree(
-            repo_root,
-            &unique_slug,
-            base_branch,
-            worktree_dir,
-            branch_prefix,
-        ) {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("Failed to create worktree: {}", e);
-                repo_root
-                    .join(worktree_dir)
-                    .join(&unique_slug)
-                    .to_string_lossy()
-                    .to_string()
+    let worktree_path_str = match mode {
+        // `skip_worktree`: use the repository directly. Useful for isolated
+        // environments (e.g. Docker) where the repo is already the working copy.
+        WorktreeMode::InPlace => repo_root.to_string_lossy().to_string(),
+        WorktreeMode::Scratch(repos) => {
+            let dir = scratch_epic_dir(board_root, &unique_slug);
+            std::fs::create_dir_all(dir.join(".agtx"))?;
+            std::fs::write(dir.join(".agtx").join("repos.md"), repos_md(repos))?;
+            dir.to_string_lossy().to_string()
+        }
+        WorktreeMode::Git => {
+            // In a workspace the repository must be one beneath it. Anything else
+            // would run git in the workspace directory — or, if the workspace
+            // sits inside a repository, cut a worktree from *that* one, and
+            // `has_no_commits` → `create_initial_commit` would commit to it.
+            if *workspace && (repo_root == board_root || !git::is_git_toplevel(repo_root)) {
+                anyhow::bail!(
+                    "{} is not a repository of this workspace — set the task's repo",
+                    repo_root.display()
+                );
             }
+            git_worktree(git_ops, repo_root, &unique_slug, base_branch, worktree_dir, branch_prefix)
         }
     };
 
     // Initialize worktree: copy files and run init script
     // Merge plugin-level copy_files with project-level copy_files
     let worktree_path = Path::new(&worktree_path_str);
+    let scratch = matches!(mode, WorktreeMode::Scratch(_));
     let copy_dirs = plugin
         .as_ref()
         .map_or_else(Vec::new, |p| p.copy_dirs.clone());
@@ -625,13 +712,18 @@ pub(super) fn setup_task_worktree(
             Some(parts.join(","))
         }
     };
-    let init_warnings = git_ops.initialize_worktree(
-        repo_root,
-        worktree_path,
-        merged_copy_files,
-        init_script,
-        copy_dirs,
-    );
+    // A scratch directory has no repository to copy from or initialise.
+    let init_warnings = if scratch {
+        Vec::new()
+    } else {
+        git_ops.initialize_worktree(
+            repo_root,
+            worktree_path,
+            merged_copy_files,
+            init_script,
+            copy_dirs,
+        )
+    };
     let warning = init_warnings.first().map(|first| {
         let detail: String = first
             .lines()
@@ -669,7 +761,7 @@ pub(super) fn setup_task_worktree(
             if let Some(ref branch) = ref_info.branch_name {
                 if let Ok(output) = std::process::Command::new("git")
                     .args(["diff", &format!("main..{}", branch)])
-                    .current_dir(repo_root)
+                    .current_dir(ref_info.repo_root.as_deref().unwrap_or(repo_root))
                     .output()
                 {
                     if output.status.success() && !output.stdout.is_empty() {
@@ -786,11 +878,13 @@ pub(super) fn setup_task_worktree(
     })
 }
 
-/// Delete task resources: kill tmux window, run cleanup script, remove worktree, delete branch
+/// Delete task resources: kill tmux window, run cleanup script, remove worktree, delete branch.
+/// `project_path` is the board root, `repo_root` the task's repository.
 pub(super) fn delete_task_resources(
     task: &Task,
     cleanup_script: Option<&str>,
     project_path: &Path,
+    repo_root: &Path,
     tmux_ops: &dyn TmuxOperations,
     git_ops: &dyn GitOperations,
 ) {
@@ -810,17 +904,18 @@ pub(super) fn delete_task_resources(
     // research session that never reached Planning.
     if let Some(ref worktree) = task.worktree_path {
         run_cleanup_script_for_worktree(cleanup_script, Path::new(worktree));
-        if let Err(e) = git_ops.remove_worktree(project_path, worktree) {
-            tracing::warn!(worktree = %worktree, error = %e, "Failed to remove worktree");
-        }
+        let scratch = is_scratch_dir(project_path, worktree);
+        remove_task_dir(project_path, repo_root, worktree, git_ops);
 
         // Deleting the branch stays paired with having had a worktree, and is not
         // hoisted out with the removal above. A task with a branch but no worktree
         // is one that reached Done, where the workflow keeps the branch on
         // purpose — and `delete_branch` is `git branch -D`, so hoisting it would
         // silently force-delete work the user was told was preserved.
-        if let Some(ref branch_name) = task.branch_name {
-            let _ = git_ops.delete_branch(project_path, branch_name);
+        //
+        // A scratch directory never had a branch, whatever `branch_name` says.
+        if let (Some(branch_name), false) = (&task.branch_name, scratch) {
+            let _ = git_ops.delete_branch(repo_root, branch_name);
         }
     }
 }

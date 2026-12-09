@@ -1138,3 +1138,57 @@ fn an_old_database_gains_kind_and_parent() {
     assert_eq!(t.kind, agtx::db::TaskKind::Task);
     assert_eq!(t.parent_id, None);
 }
+
+// === Workspaces ===
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn repo_path_round_trips_through_every_writer() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let mut a = Task::new("A", "claude", "ws");
+    a.repo_path = Some("services/api".to_string());
+    db.create_task(&a).unwrap();
+    let mut b = Task::new("B", "claude", "ws");
+    b.repo_path = Some("web".to_string());
+    db.create_tasks_batch(&[b.clone()]).unwrap();
+
+    assert_eq!(
+        db.get_task(&a.id).unwrap().unwrap().repo_path.as_deref(),
+        Some("services/api")
+    );
+    assert_eq!(db.get_task(&b.id).unwrap().unwrap().repo_path.as_deref(), Some("web"));
+
+    let mut a2 = db.get_task(&a.id).unwrap().unwrap();
+    a2.repo_path = None;
+    db.update_task(&a2).unwrap();
+    assert_eq!(db.get_task(&a.id).unwrap().unwrap().repo_path, None);
+}
+
+/// A database created before the column existed gains it, and its rows read
+/// as single-repo tasks.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_old_database_gains_repo_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+                status TEXT NOT NULL DEFAULT 'backlog', agent TEXT NOT NULL,
+                project_id TEXT NOT NULL, session_name TEXT, worktree_path TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks (id, title, status, agent, project_id, created_at, updated_at)
+             VALUES ('t1', 'old', 'backlog', 'claude', 'p',
+                     '2024-01-01T00:00:00+00:00', '2024-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+    let db = Database::open_project_at_path(&path).unwrap();
+    let mut t = db.get_task("t1").unwrap().unwrap();
+    assert_eq!(t.repo_path, None);
+    t.repo_path = Some("api".to_string());
+    db.update_task(&t).unwrap();
+    assert_eq!(db.get_task("t1").unwrap().unwrap().repo_path.as_deref(), Some("api"));
+}
