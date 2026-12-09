@@ -628,9 +628,10 @@ impl Database {
             _ => return true,
         };
         refs_str.split(',').filter(|s| !s.is_empty()).all(|ref_id| {
-            self.get_task(ref_id).ok().flatten().map_or(true, |t| {
-                matches!(t.status, TaskStatus::Review | TaskStatus::Done)
-            })
+            self.get_task(ref_id)
+                .ok()
+                .flatten()
+                .is_none_or(|t| matches!(t.status, TaskStatus::Review | TaskStatus::Done))
         })
     }
 
@@ -952,7 +953,7 @@ impl Database {
             .collect();
 
         // `RETURNING` doesn't guarantee any particular row order — sort in Rust.
-        notifs.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        notifs.sort_by_key(|a| a.created_at);
         Ok(notifs)
     }
 

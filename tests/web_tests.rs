@@ -1291,7 +1291,7 @@ async fn every_api_route_is_behind_the_token() {
     let pid = &f.project_id;
 
     for (method, uri) in [
-        ("GET", format!("/api/projects")),
+        ("GET", "/api/projects".to_string()),
         ("GET", format!("/api/projects/{pid}/tasks")),
         ("GET", format!("/api/projects/{pid}/tasks/{}", t.id)),
         ("GET", format!("/api/projects/{pid}/tasks/{}/diff", t.id)),

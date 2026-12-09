@@ -258,6 +258,11 @@ pub fn initialize_worktree(
             );
             match run_worktree_script(script, worktree_path, &[]) {
                 Ok(result) => {
+                    tracing::debug!(
+                        stdout = %result.stdout.trim(),
+                        status = %result.status,
+                        "init_script finished"
+                    );
                     if !result.status.success() {
                         warnings.push(format!(
                             "init_script exited with {}: {}",

@@ -100,7 +100,7 @@ impl GitProviderOperations for RealGitHubOps {
         // Extract PR number from URL (e.g., https://github.com/owner/repo/pull/123)
         let pr_number = pr_url
             .split('/')
-            .last()
+            .next_back()
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(0);
 

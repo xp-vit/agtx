@@ -285,7 +285,7 @@ impl BoardState {
     fn lane_is_open(&self, lane: &Lane) -> bool {
         lane.epic_id
             .as_ref()
-            .map_or(true, |id| !self.collapsed.contains(id))
+            .is_none_or(|id| !self.collapsed.contains(id))
     }
 
     /// Move selection up: within the cell, then onto the lane's header, then

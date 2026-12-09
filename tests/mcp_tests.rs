@@ -1,4 +1,6 @@
-use agtx::db::{Database, Notification, Project, Task, TaskStatus, TransitionRequest};
+#[cfg(feature = "test-mocks")]
+use agtx::db::{Database, Notification, Project};
+use agtx::db::{Task, TaskStatus, TransitionRequest};
 
 // === TransitionRequest Model Tests ===
 
