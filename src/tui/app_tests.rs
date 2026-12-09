@@ -19471,13 +19471,14 @@ fn lane_scroll_lands_on_a_card_row_and_pins_its_lane() {
 }
 
 #[test]
-fn lane_scroll_starting_on_a_lane_header_pins_nothing() {
+fn lane_scroll_with_a_header_focused_pins_only_the_lane_above() {
     let stops = lane_stops(10, 6);
-    // Lane 1's header focused: row 61, one header row plus one card.
-    let (offset, pinned) = lane_scroll(&stops, 61, 7, 20);
-    let stop = stops.iter().find(|s| s.row == offset).expect("a stop");
-    assert!(offset <= 61 && 61 + 7 - offset <= if stop.is_header { 20 } else { 19 });
-    assert_eq!(pinned, (!stop.is_header).then_some(stop.lane));
+    // Lane 1's header focused: row 61, one header row plus one card (7 rows).
+    // Room to spare: the view starts on a card row of lane 0 (49 = 1 + 8 * 6),
+    // pinning lane 0 above lane 1's in-flow header.
+    assert_eq!(lane_scroll(&stops, 61, 7, 20), (49, Some(0)));
+    // Exactly enough room: the view starts on lane 1's header, nothing pinned.
+    assert_eq!(lane_scroll(&stops, 61, 7, 7), (61, None));
 }
 
 #[test]
