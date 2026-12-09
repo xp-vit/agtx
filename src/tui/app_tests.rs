@@ -17452,6 +17452,16 @@ fn a_tracked_mcp_json_is_merged_and_hidden_from_git_in_the_worktree() {
     // The main checkout's index is its own.
     std::fs::write(repo.join(".mcp.json"), "{}").unwrap();
     assert!(status(repo).contains(".mcp.json"), "{:?}", status(repo));
+
+    // `skip_worktree` deploys into the main checkout itself: nothing is marked
+    // there, so the user's own edits to the file stay visible.
+    git(repo, &["checkout", "-q", "--", ".mcp.json"]);
+    write_skills_to_worktree(&repo.to_string_lossy(), repo, &None, &["claude"], false);
+    assert!(
+        status(repo).contains(".mcp.json"),
+        "the main checkout must not get skip-worktree: {:?}",
+        status(repo)
+    );
 }
 
 /// `ps` needs an explicit process selector. Without one it lists only the

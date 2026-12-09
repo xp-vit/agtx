@@ -263,6 +263,35 @@ pub(super) const AGTX_WRITTEN_PATHS: &[&str] = &[
     ".pi/skills/agtx-*/",
 ];
 
+/// True when `dir` is a linked worktree (`git worktree add`), not a main
+/// checkout: its git dir differs from the common dir. False on any doubt.
+fn is_linked_worktree(dir: &Path) -> bool {
+    let Ok(out) = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    match (lines.next(), lines.next()) {
+        (Some(git_dir), Some(common)) => {
+            let canon = |p: &str| Path::new(p).canonicalize().ok();
+            canon(git_dir).is_some() && canon(git_dir) != canon(common)
+        }
+        _ => false,
+    }
+}
+
 /// Hide agtx's rewrite of a file the project **tracks** (a `.mcp.json` checked
 /// in, say) from git in this worktree, by setting `skip-worktree` on it.
 ///
@@ -275,9 +304,16 @@ pub(super) const AGTX_WRITTEN_PATHS: &[&str] = &[
 /// the user's main checkout and other worktrees are untouched; removing the
 /// worktree drops it. Only paths in `AGTX_WRITTEN_PATHS` are ever marked, and
 /// never under `.agtx/`: a project tracks its own `.agtx/config.toml` and
-/// plugins there, and agtx's writes in `.agtx/` are all untracked files. Best
-/// effort: outside a git repository, or on any git failure, nothing happens.
+/// plugins there, and agtx's writes in `.agtx/` are all untracked files.
+///
+/// Only in a **linked** worktree. With `skip_worktree` agtx writes into the
+/// user's own checkout, and marking a file there would hide the user's later
+/// edits to it in the checkout they keep. Best effort: outside a git
+/// repository, or on any git failure, nothing happens.
 pub(super) fn hide_agtx_edits_to_tracked_files(worktree: &Path) {
+    if !is_linked_worktree(worktree) {
+        return;
+    }
     // As pathspecs: a wildcard pathspec with a trailing `/` matches nothing,
     // and without it `*` also crosses `/`, so `agtx-*` covers the directory.
     let pathspecs: Vec<&str> = AGTX_WRITTEN_PATHS
