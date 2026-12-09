@@ -4199,9 +4199,29 @@ impl App {
         let Some(repo) =
             crate::workspace::Workspace::load(&workspace_root).and_then(|ws| ws.repo(rel).cloned())
         else {
+            self.state.warning_message = Some((
+                format!("Join: `{rel}` is no longer a repository of this workspace"),
+                Instant::now(),
+            ));
             return;
         };
         let repo_root = repo.root.canonicalize().unwrap_or(repo.root);
+        // Checked before the repository's DB is opened: opening one creates it.
+        if !matches!(
+            self.state
+                .global_db
+                .get_project_by_path(&repo_root.to_string_lossy()),
+            Ok(Some(_))
+        ) {
+            self.state.warning_message = Some((
+                format!(
+                    "Join: {} has no agtx board of its own — nothing to join",
+                    repo_root.display()
+                ),
+                Instant::now(),
+            ));
+            return;
+        }
         let source = match Database::open_project(&repo_root) {
             Ok(db) => db,
             Err(e) => {
@@ -4281,8 +4301,18 @@ impl App {
             path: popup.workspace_root.to_string_lossy().to_string(),
             kind: ProjectKind::Repo(report.rel.clone()),
         };
-        self.switch_to_project_keep_sidebar(&workspace)?;
-        self.refresh_projects()?;
+        // The join is done and recorded; failing to show it must not read as
+        // a failed join.
+        let mut report = report;
+        if let Err(e) = self
+            .switch_to_project_keep_sidebar(&workspace)
+            .and_then(|_| self.refresh_projects())
+        {
+            tracing::warn!(error = %e, "join: could not switch to the workspace board");
+            report
+                .warnings
+                .push(format!("could not open the workspace board: {e:#}"));
+        }
         self.redeploy_stale_worktree_configs();
         Ok(report)
     }
