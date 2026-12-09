@@ -7,8 +7,8 @@ use agtx::config::{GlobalConfig, MergedConfig, ProjectConfig};
 use agtx::db::{Task, TaskKind};
 use agtx::workspace::{
     discover_repos, filter_tasks_by_repo, is_board_root, is_workspace, repos_after_addition,
-    repos_after_removal, resolve_task_repo, task_repo_root, undeclared_repos, RepoSettings,
-    Workspace,
+    repos_after_removal, resolve_task_repo, task_repo_root, undeclared_repos, unlisted_children,
+    ChildDir, RepoSettings, Workspace,
 };
 
 fn git_init(path: &Path) {
@@ -305,6 +305,35 @@ fn removing_under_discovery_materialises_the_rest_and_the_last_leaves_none() {
         repos_after_removal(root.path(), &listing(&["alpha"]), "alpha"),
         Some(vec![]),
         "the last removal is an explicit empty list"
+    );
+}
+
+#[test]
+fn unlisted_children_report_non_repository_folders_too() {
+    let root = workspace_with(&["b", "listed"], "workspace = true\n");
+    git_init(&root.path().join(".hidden"));
+    std::fs::create_dir_all(root.path().join("plain")).unwrap();
+    std::fs::create_dir_all(root.path().join("a-dir")).unwrap();
+    let child = |rel: &str, is_repo: bool| ChildDir {
+        rel: rel.to_string(),
+        is_repo,
+    };
+    assert_eq!(
+        unlisted_children(root.path(), &listing(&["./listed"])),
+        [
+            child("a-dir", false),
+            child("b", true),
+            child("plain", false)
+        ]
+    );
+    let auto = ProjectConfig {
+        workspace: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        unlisted_children(root.path(), &auto),
+        [child("a-dir", false), child("plain", false)],
+        "discovery lists every child repository; only the plain folders are off the board"
     );
 }
 
