@@ -269,7 +269,9 @@ pub fn joined_redirect_from_index(path: &Path) -> Option<(PathBuf, String)> {
     joined_redirect(&global, path)
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+/// Whether two paths name the same directory, comparing canonical forms when
+/// both exist.
+pub fn same_path(a: &Path, b: &Path) -> bool {
     a == b
         || match (a.canonicalize(), b.canonicalize()) {
             (Ok(a), Ok(b)) => a == b,

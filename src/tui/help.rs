@@ -60,6 +60,8 @@ pub const HELP: &[HelpSection] = &[
             e("e", "Toggle the project sidebar"),
             e("E", "Focus the active task from the project sidebar"),
             e("J", "Join a repo's own board into its workspace (sidebar repo row)"),
+            e("x", "Remove a repo from the workspace board (sidebar repo row)"),
+            e("a", "Add a child repo to the workspace board (sidebar)"),
             e("u", "Install the update, when one was found"),
             e("O", "Toggle the orchestrator (--experimental)"),
         ],

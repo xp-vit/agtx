@@ -167,6 +167,70 @@ fn normalize_rel(raw: &str) -> String {
         .join("/")
 }
 
+/// The `repos` list to write once `rel` is taken off the board, or `None` when
+/// the workspace does not have `rel`.
+///
+/// With `repos` set, every other raw entry is kept verbatim — including one
+/// currently skipped with a warning, which a removal must not silently clean
+/// up — and an entry is matched by its normalised form (`./svc-a/` is
+/// `svc-a`). Without it, the discovered list is materialised minus `rel`:
+/// discovery stops there, which is what lets a removed child stay removed.
+/// The result may be empty — `repos = []` means "none", not "discover".
+pub fn repos_after_removal(root: &Path, config: &ProjectConfig, rel: &str) -> Option<Vec<String>> {
+    match &config.repos {
+        Some(list) => {
+            let kept: Vec<String> = list
+                .iter()
+                .filter(|raw| normalize_rel(raw) != rel)
+                .cloned()
+                .collect();
+            (kept.len() != list.len()).then_some(kept)
+        }
+        None => {
+            let rels: Vec<String> = discover_repos(root, config)
+                .0
+                .into_iter()
+                .map(|r| r.rel)
+                .collect();
+            rels.iter()
+                .any(|r| r == rel)
+                .then(|| rels.into_iter().filter(|r| r != rel).collect())
+        }
+    }
+}
+
+/// Direct child repositories of the workspace that its `repos` list leaves
+/// out — what can be added. Non-hidden directories at the top of a git
+/// working tree, sorted. Empty when `repos` is unset: discovery already lists
+/// every child.
+pub fn undeclared_repos(root: &Path, config: &ProjectConfig) -> Vec<String> {
+    let Some(list) = &config.repos else {
+        return Vec::new();
+    };
+    let listed: Vec<String> = list.iter().map(|r| normalize_rel(r)).collect();
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| !n.starts_with('.'))
+        .filter(|n| !listed.contains(n))
+        .filter(|n| crate::git::is_git_toplevel(&root.join(n)))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The `repos` list with `rel` appended, unless an entry already names it.
+pub fn repos_after_addition(config: &ProjectConfig, rel: &str) -> Vec<String> {
+    let mut list = config.repos.clone().unwrap_or_default();
+    if !list.iter().any(|r| normalize_rel(r) == rel) {
+        list.push(rel.to_string());
+    }
+    list
+}
+
 /// The repository a task's git work runs in: the board root itself for a
 /// single-repo project (`repo_path` unset), else the named repository beneath
 /// it. Pure — it neither checks the directory exists nor that it is a repo.

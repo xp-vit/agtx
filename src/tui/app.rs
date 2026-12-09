@@ -413,6 +413,10 @@ struct AppState {
     trust_confirm_popup: Option<TrustConfirmPopup>,
     /// `J` on a workspace's repo row: join that repository's own board into it.
     join_confirm_popup: Option<JoinConfirmPopup>,
+    /// `x` on a workspace's repo row: take that repository off the board.
+    repo_remove_popup: Option<RepoRemovePopup>,
+    /// `a` on a workspace's sidebar rows: put a child repository on the board.
+    repo_add_popup: Option<RepoAddPopup>,
     // Channel for receiving background worktree setup results
     setup_rx: Option<mpsc::Receiver<SetupResult>>,
     // Phase detection
@@ -865,6 +869,62 @@ struct JoinConfirmPopup {
     task_count: usize,
 }
 
+/// A bordered, centred popup sized to its lines, clamped to `area`.
+fn draw_text_popup(frame: &mut Frame, area: Rect, title: &'static str, lines: Vec<Line<'static>>) {
+    let widest = lines.iter().map(|l| l.width()).max().unwrap_or(60);
+    let width = (widest as u16 + 6).min(area.width.saturating_sub(4));
+    let height = (lines.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, popup_area);
+    frame.render_widget(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Yellow)),
+        popup_area,
+    );
+    let inner = popup_area.inner(ratatui::layout::Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().fg(Color::White))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+/// A footer message followed by whatever else the user should hear.
+fn with_notes(message: String, notes: &[String]) -> String {
+    notes.iter().fold(message, |acc, n| format!("{acc} — {n}"))
+}
+
+/// Confirmation before taking a repository off a workspace's board. Holds
+/// only what was checked when it opened; the removal re-checks.
+#[derive(Debug, Clone)]
+struct RepoRemovePopup {
+    workspace_root: PathBuf,
+    rel: String,
+    /// Done tasks in the repository: kept in the database, shown in the text.
+    done_count: usize,
+    /// `repos` is unset, so the removal writes the discovered list.
+    materialises: bool,
+}
+
+/// Picker of a workspace's child repositories that its `repos` list leaves out.
+#[derive(Debug, Clone)]
+struct RepoAddPopup {
+    workspace_root: PathBuf,
+    candidates: Vec<String>,
+    selected: usize,
+}
+
 /// State for trust-on-first-use confirmation popup
 #[derive(Debug, Clone)]
 struct TrustConfirmPopup {
@@ -1104,6 +1164,8 @@ impl App {
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
+                repo_remove_popup: None,
+                repo_add_popup: None,
                 phase_status_cache: HashMap::new(),
                 last_transition_poll: Instant::now(),
                 window_events,
@@ -1369,6 +1431,8 @@ impl App {
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
+                repo_remove_popup: None,
+                repo_add_popup: None,
                 phase_status_cache: HashMap::new(),
                 last_transition_poll: Instant::now(),
                 window_events: Arc::new(AtomicBool::new(false)),
@@ -2744,6 +2808,69 @@ impl App {
             );
         }
 
+        if let Some(ref popup) = state.repo_remove_popup {
+            let accent = hex_to_color(&state.config.theme.color_accent);
+            let mut lines: Vec<Line<'static>> = vec![
+                Line::from(Span::styled(
+                    format!("Remove `{}` from this workspace's board?", popup.rel),
+                    Style::default().fg(Color::White).bold(),
+                )),
+                Line::from(String::new()),
+            ];
+            if popup.materialises {
+                lines.push(Line::from(
+                    "This writes the discovered list to `repos` in .agtx/config.toml:".to_string(),
+                ));
+                lines.push(Line::from(
+                    "new child repositories no longer appear on their own.".to_string(),
+                ));
+            }
+            if popup.done_count > 0 {
+                lines.push(Line::from(format!(
+                    "Its {} Done task(s) stay in the database.",
+                    popup.done_count
+                )));
+            }
+            lines.push(Line::from(
+                "Nothing on disk is deleted — `a` adds it back.".to_string(),
+            ));
+            lines.push(Line::from(String::new()));
+            lines.push(Line::from(Span::styled(
+                "[y] remove   [n/Esc] cancel".to_string(),
+                Style::default().fg(accent),
+            )));
+            draw_text_popup(frame, area, " Remove Repository ", lines);
+        }
+
+        if let Some(ref popup) = state.repo_add_popup {
+            let accent = hex_to_color(&state.config.theme.color_accent);
+            let mut lines: Vec<Line<'static>> = vec![
+                Line::from(Span::styled(
+                    "Add a repository to this workspace's board".to_string(),
+                    Style::default().fg(Color::White).bold(),
+                )),
+                Line::from(String::new()),
+            ];
+            for (i, rel) in popup.candidates.iter().enumerate() {
+                lines.push(if i == popup.selected {
+                    Line::from(Span::styled(
+                        format!("> {rel}"),
+                        Style::default()
+                            .fg(hex_to_color(&state.config.theme.color_selected))
+                            .bold(),
+                    ))
+                } else {
+                    Line::from(format!("  {rel}"))
+                });
+            }
+            lines.push(Line::from(String::new()));
+            lines.push(Line::from(Span::styled(
+                "[Enter] add   [j/k] move   [Esc] cancel".to_string(),
+                Style::default().fg(accent),
+            )));
+            draw_text_popup(frame, area, " Add Repository ", lines);
+        }
+
         // Trust confirmation popup
         if let Some(ref popup) = state.trust_confirm_popup {
             // Sized to the content. At a fixed 30% height the answer line fell
@@ -4045,6 +4172,14 @@ impl App {
             return self.handle_join_confirm_key(key);
         }
 
+        if self.state.repo_remove_popup.is_some() {
+            return self.handle_repo_remove_key(key);
+        }
+
+        if self.state.repo_add_popup.is_some() {
+            return self.handle_repo_add_key(key);
+        }
+
         // Handle diff popup if open
         if self.state.diff_popup.is_some() {
             return self.handle_diff_popup_key(key);
@@ -4416,6 +4551,246 @@ impl App {
         }
         self.redeploy_stale_worktree_configs();
         Ok(report)
+    }
+
+    /// Why the workspace row `project` cannot have its repository list edited
+    /// from here: it must be a workspace's row, and that workspace the open
+    /// board (moving the cursor switches boards, so a failed switch is the
+    /// only way they differ).
+    fn repo_edit_refusal(&self, project: &ProjectInfo, verb: &str) -> Option<String> {
+        if project.kind == ProjectKind::Project {
+            return Some(format!("{verb} works on a workspace's rows in the sidebar"));
+        }
+        let open = self
+            .state
+            .project_path
+            .as_ref()
+            .is_some_and(|p| crate::join::same_path(p, Path::new(&project.path)));
+        (!open).then(|| format!("{verb}: open this workspace's board first"))
+    }
+
+    /// Tasks in the repository `rel` of the open board: (not Done, Done).
+    /// Epics count — an epic stored in the repository would be left naming
+    /// one the board no longer has.
+    fn tasks_in_repo(&self, rel: &str) -> (usize, usize) {
+        let tasks = self
+            .state
+            .db
+            .as_ref()
+            .and_then(|db| db.get_all_tasks().ok())
+            .unwrap_or_default();
+        tasks
+            .iter()
+            .filter(|t| t.repo_path.as_deref() == Some(rel))
+            .fold((0, 0), |(open, done), t| {
+                if t.status == TaskStatus::Done {
+                    (open, done + 1)
+                } else {
+                    (open + 1, done)
+                }
+            })
+    }
+
+    /// Why `rel` cannot come off the workspace at `workspace_root` now, if it
+    /// cannot. Checked when the popup opens and again on `y`.
+    fn repo_removal_refusal(&self, workspace_root: &Path, rel: &str) -> Option<String> {
+        let Some(repo) =
+            crate::workspace::Workspace::load(workspace_root).and_then(|ws| ws.repo(rel).cloned())
+        else {
+            return Some(format!(
+                "Remove: `{rel}` is no longer a repository of this workspace"
+            ));
+        };
+        let (open, _) = self.tasks_in_repo(rel);
+        if open > 0 {
+            return Some(format!(
+                "Remove: {open} open task(s) in `{rel}` — finish or delete them first"
+            ));
+        }
+        // A joined repository whose workspace stops listing it opens its own,
+        // stale, pre-join board again.
+        let repo_root = repo.root.canonicalize().unwrap_or(repo.root);
+        let joined_here = self
+            .state
+            .global_db
+            .get_project_by_path(&repo_root.to_string_lossy())
+            .ok()
+            .flatten()
+            .and_then(|p| p.joined_into)
+            .is_some_and(|ws| crate::join::same_path(Path::new(&ws), workspace_root));
+        if joined_here {
+            return Some(format!(
+                "Remove: `{rel}` was joined into this workspace — its own board would come back"
+            ));
+        }
+        None
+    }
+
+    /// `x` on a sidebar repo row: offer to take that repository off the
+    /// workspace's board. Refusals are reported now, before asking.
+    fn open_repo_remove(&mut self, project: &ProjectInfo) {
+        let refusal = match &project.kind {
+            ProjectKind::Repo(_) => self.repo_edit_refusal(project, "Remove"),
+            _ => Some("Remove works on a repository row under a workspace".to_string()),
+        };
+        if let Some(msg) = refusal {
+            self.state.warning_message = Some((msg, Instant::now()));
+            return;
+        }
+        let ProjectKind::Repo(rel) = &project.kind else {
+            return;
+        };
+        let workspace_root = PathBuf::from(&project.path);
+        if let Some(msg) = self.repo_removal_refusal(&workspace_root, rel) {
+            self.state.warning_message = Some((msg, Instant::now()));
+            return;
+        }
+        let materialises = ProjectConfig::load(&workspace_root)
+            .map(|c| c.repos.is_none())
+            .unwrap_or(false);
+        self.state.repo_remove_popup = Some(RepoRemovePopup {
+            workspace_root,
+            rel: rel.clone(),
+            done_count: self.tasks_in_repo(rel).1,
+            materialises,
+        });
+    }
+
+    /// Changes what the board shows, so it takes a deliberate `y`, like join.
+    fn handle_repo_remove_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {}
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.state.repo_remove_popup = None;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        let Some(popup) = self.state.repo_remove_popup.take() else {
+            return Ok(());
+        };
+        let message = match self.remove_repo_from_workspace(&popup) {
+            Ok(notes) => with_notes(
+                format!(
+                    "Removed `{}` from the workspace board (its worktrees, branches and directory are untouched)",
+                    popup.rel
+                ),
+                &notes,
+            ),
+            Err(e) => format!("Remove failed: {e:#}"),
+        };
+        self.state.warning_message = Some((message, Instant::now()));
+        Ok(())
+    }
+
+    fn remove_repo_from_workspace(&mut self, popup: &RepoRemovePopup) -> Result<Vec<String>> {
+        if let Some(msg) = self.repo_removal_refusal(&popup.workspace_root, &popup.rel) {
+            anyhow::bail!(msg);
+        }
+        let config = ProjectConfig::load(&popup.workspace_root)?;
+        let repos =
+            crate::workspace::repos_after_removal(&popup.workspace_root, &config, &popup.rel)
+                .ok_or_else(|| anyhow::anyhow!("`{}` is not in the workspace", popup.rel))?;
+        self.write_workspace_repos(&popup.workspace_root, repos)
+    }
+
+    /// `a` on a workspace's sidebar row: pick a child repository its `repos`
+    /// list leaves out.
+    fn open_repo_add(&mut self, project: &ProjectInfo) {
+        if let Some(msg) = self.repo_edit_refusal(project, "Add") {
+            self.state.warning_message = Some((msg, Instant::now()));
+            return;
+        }
+        let workspace_root = PathBuf::from(&project.path);
+        let config = ProjectConfig::load(&workspace_root).unwrap_or_default();
+        let message = if config.repos.is_none() {
+            "Add: every child repository is already on the board (`repos` is unset)"
+        } else {
+            let candidates = crate::workspace::undeclared_repos(&workspace_root, &config);
+            if !candidates.is_empty() {
+                self.state.repo_add_popup = Some(RepoAddPopup {
+                    workspace_root,
+                    candidates,
+                    selected: 0,
+                });
+                return;
+            }
+            "Add: no child repository is missing from the board"
+        };
+        self.state.warning_message = Some((message.to_string(), Instant::now()));
+    }
+
+    fn handle_repo_add_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        let Some(popup) = self.state.repo_add_popup.as_mut() else {
+            return Ok(());
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if popup.selected + 1 < popup.candidates.len() {
+                    popup.selected += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                popup.selected = popup.selected.saturating_sub(1);
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.state.repo_add_popup = None,
+            KeyCode::Enter => {
+                let Some(popup) = self.state.repo_add_popup.take() else {
+                    return Ok(());
+                };
+                let Some(rel) = popup.candidates.get(popup.selected).cloned() else {
+                    return Ok(());
+                };
+                let message = match self.add_repo_to_workspace(&popup.workspace_root, &rel) {
+                    Ok(notes) => {
+                        with_notes(format!("Added `{rel}` to the workspace board"), &notes)
+                    }
+                    Err(e) => format!("Add failed: {e:#}"),
+                };
+                self.state.warning_message = Some((message, Instant::now()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn add_repo_to_workspace(&mut self, workspace_root: &Path, rel: &str) -> Result<Vec<String>> {
+        if !crate::git::is_git_toplevel(&workspace_root.join(rel)) {
+            anyhow::bail!("`{rel}` is not a git repository");
+        }
+        let config = ProjectConfig::load(workspace_root)?;
+        let repos = crate::workspace::repos_after_addition(&config, rel);
+        self.write_workspace_repos(workspace_root, repos)
+    }
+
+    /// Write a workspace's `repos` list and show the board it describes.
+    ///
+    /// Trust is read before the save and restored after it: the save changes
+    /// the config's hash, which is what trust is. Nothing on disk besides the
+    /// config is touched — not a worktree, a branch, or the repository.
+    /// Returns what the user should still hear about once the write succeeded.
+    fn write_workspace_repos(&mut self, root: &Path, repos: Vec<String>) -> Result<Vec<String>> {
+        let was_trusted = crate::config::TrustStore::load()
+            .map(|store| store.is_trusted(root))
+            .unwrap_or(false);
+        let mut config = ProjectConfig::load(root)?;
+        config.repos = Some(repos);
+        config.save(root)?;
+        let mut notes = Vec::new();
+        if let Err(e) = crate::config::TrustStore::retrust_after_agtx_write(root, was_trusted) {
+            notes.push(format!("re-trusting the workspace failed: {e}"));
+        }
+        // Rebuilds the rows and drops a repository filter the workspace no
+        // longer has, so the board widens to the whole workspace.
+        self.refresh_projects()?;
+        self.refresh_tasks()?;
+        if self.state.selected_project >= self.state.projects.len() {
+            self.state.selected_project = self.state.projects.len().saturating_sub(1);
+        }
+        if let Some(w) = self.workspace_startup_warning() {
+            notes.push(w);
+        }
+        Ok(notes)
     }
 
     /// Keys while the `?` overlay is up. It is a reference, so it only scrolls
@@ -5347,6 +5722,26 @@ impl App {
                         self.state.projects.get(self.state.selected_project).cloned()
                     {
                         self.open_join_confirm(&project);
+                    }
+                }
+                KeyCode::Char('x') => {
+                    if let Some(project) = self
+                        .state
+                        .projects
+                        .get(self.state.selected_project)
+                        .cloned()
+                    {
+                        self.open_repo_remove(&project);
+                    }
+                }
+                KeyCode::Char('a') => {
+                    if let Some(project) = self
+                        .state
+                        .projects
+                        .get(self.state.selected_project)
+                        .cloned()
+                    {
+                        self.open_repo_add(&project);
                     }
                 }
                 _ => {}

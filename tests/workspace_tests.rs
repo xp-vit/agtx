@@ -6,8 +6,9 @@ use std::process::Command;
 use agtx::config::{GlobalConfig, MergedConfig, ProjectConfig};
 use agtx::db::{Task, TaskKind};
 use agtx::workspace::{
-    discover_repos, filter_tasks_by_repo, is_board_root, is_workspace, resolve_task_repo,
-    task_repo_root, RepoSettings, Workspace,
+    discover_repos, filter_tasks_by_repo, is_board_root, is_workspace, repos_after_addition,
+    repos_after_removal, resolve_task_repo, task_repo_root, undeclared_repos, RepoSettings,
+    Workspace,
 };
 
 fn git_init(path: &Path) {
@@ -266,4 +267,70 @@ fn narrowing_to_a_repo_keeps_the_epic_lane_of_its_children() {
     );
     let titles: Vec<&str> = shown.iter().map(|t| t.title.as_str()).collect();
     assert_eq!(titles, ["cross", "api child", "api task"]);
+}
+
+fn listing(repos: &[&str]) -> ProjectConfig {
+    ProjectConfig {
+        workspace: Some(true),
+        repos: Some(repos.iter().map(|r| r.to_string()).collect()),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn removing_from_a_list_keeps_every_other_entry_verbatim() {
+    let root = workspace_with(&["svc-a", "svc-b"], "workspace = true\n");
+    let config = listing(&["./svc-a/", "missing", "svc-b"]);
+    assert_eq!(
+        repos_after_removal(root.path(), &config, "svc-a"),
+        Some(vec!["missing".to_string(), "svc-b".to_string()]),
+        "matched by normalised form; a skipped entry is not cleaned up"
+    );
+    assert_eq!(repos_after_removal(root.path(), &config, "nope"), None);
+}
+
+#[test]
+fn removing_under_discovery_materialises_the_rest_and_the_last_leaves_none() {
+    let root = workspace_with(&["zeta", "alpha", "mid"], "workspace = true\n");
+    let auto = ProjectConfig {
+        workspace: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        repos_after_removal(root.path(), &auto, "mid"),
+        Some(vec!["alpha".to_string(), "zeta".to_string()])
+    );
+    assert_eq!(repos_after_removal(root.path(), &auto, "gone"), None);
+    assert_eq!(
+        repos_after_removal(root.path(), &listing(&["alpha"]), "alpha"),
+        Some(vec![]),
+        "the last removal is an explicit empty list"
+    );
+}
+
+#[test]
+fn undeclared_repos_are_unlisted_non_hidden_child_repositories() {
+    let root = workspace_with(&["b", "a", "listed"], "workspace = true\n");
+    git_init(&root.path().join(".hidden"));
+    std::fs::create_dir_all(root.path().join("plain")).unwrap();
+    assert_eq!(
+        undeclared_repos(root.path(), &listing(&["./listed"])),
+        ["a", "b"]
+    );
+    let auto = ProjectConfig {
+        workspace: Some(true),
+        ..Default::default()
+    };
+    assert!(
+        undeclared_repos(root.path(), &auto).is_empty(),
+        "discovery already lists every child"
+    );
+}
+
+#[test]
+fn adding_appends_once() {
+    assert_eq!(repos_after_addition(&listing(&["a"]), "b"), ["a", "b"]);
+    assert_eq!(repos_after_addition(&listing(&["./a/"]), "a"), ["./a/"]);
+    let auto = ProjectConfig::default();
+    assert_eq!(repos_after_addition(&auto, "a"), ["a"]);
 }
