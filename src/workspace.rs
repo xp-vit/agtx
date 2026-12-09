@@ -223,7 +223,7 @@ pub fn unlisted_children(root: &Path, config: &ProjectConfig) -> Vec<ChildDir> {
         .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .filter(|n| !n.starts_with('.'))
-        .filter(|n| listed.as_ref().map_or(true, |l| !l.contains(n)))
+        .filter(|n| listed.as_ref().is_none_or(|l| !l.contains(n)))
         .map(|rel| ChildDir {
             is_repo: crate::git::is_git_toplevel(&root.join(&rel)),
             rel,

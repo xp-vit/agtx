@@ -4783,9 +4783,13 @@ impl App {
             .projects
             .iter()
             .position(|p| p.path == root && p.kind == ProjectKind::Repo(popup.rel.clone()));
-        let notes = self.write_workspace_repos(&popup.workspace_root, repos)?;
+        let mut notes = self.write_workspace_repos(&popup.workspace_root, repos)?;
+        // The config is written by now: a failure to move the cursor is a
+        // note, not a failed removal.
         if let Some(at) = removed_at {
-            self.select_row_above_removed(&root, at)?;
+            if let Err(e) = self.select_row_above_removed(&root, at) {
+                notes.push(format!("selecting the row above failed: {e:#}"));
+            }
         }
         Ok(notes)
     }
