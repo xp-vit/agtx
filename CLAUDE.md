@@ -23,6 +23,9 @@ cargo build --release
 # Trust the current project's config (enables its scripts and copy_files)
 ./target/release/agtx trust
 
+# Join a repo's own board into a workspace that lists it (repo defaults to cwd; one-way)
+./target/release/agtx join <workspace> [repo]
+
 # Run the MCP server (global mode, or project-scoped with a path)
 ./target/release/agtx mcp-serve [path]
 
@@ -81,6 +84,7 @@ src/
 ├── update/{mod.rs, version.rs, check.rs, github.rs, release.rs, install.rs}
 ├── voice/            # Wizard dictation: hold.rs (pure hold detector), recorder.rs, transcribe.rs
 ├── workspace.rs      # Workspaces: one board over a folder of repos (discovery, RepoSettings)
+├── join.rs           # Joining a standalone project's board into a workspace (+ joined_redirect)
 └── config/mod.rs     # GlobalConfig, ProjectConfig, MergedConfig, WorkflowPlugin, TrustStore
 
 web/                   # The mobile PWA — plain ES modules, no build step
@@ -123,7 +127,7 @@ Backlog → Planning → Running → Review → Done
 
 **Reaping spawned processes** — `kill-window` misses processes backgrounded into their own group. `reap_task_processes` finds them by environment (`AGTX_TASK_ID` set on the window by `create_window`, inherited by children — catches daemons) and by descent from the pane (backstop, runs before `kill_window`). `processes_for_task` reads `/proc/<pid>/environ` else `ps`. A root pid (0/1) or agtx's own pid is refused. Children signalled before parents (TERM then KILL) via the `kill` command.
 
-**agtx's own files excluded from git** — `exclude_agtx_files_from_git` writes `AGTX_WRITTEN_PATHS` into `$GIT_COMMON_DIR/info/exclude` at worktree setup (per-worktree `info/exclude` is ignored by git). Exclude patterns affect untracked files only. Makes `git add -A` safe in the phase skills.
+**agtx's own files excluded from git** — `exclude_agtx_files_from_git` writes `AGTX_WRITTEN_PATHS` into `$GIT_COMMON_DIR/info/exclude` at worktree setup (per-worktree `info/exclude` is ignored by git). Exclude patterns affect untracked files only, so a file the project **tracks** (e.g. its own `.mcp.json`) gets `git update-index --skip-worktree` instead — `hide_agtx_edits_to_tracked_files`, run after every writer in `write_skills_to_worktree`; linked worktrees only (never the main checkout `skip_worktree` deploys into), never under `.agtx/`. Makes `git add -A` safe in the phase skills.
 
 **The phase skills commit** — `execute.md` and `review.md` end by committing (Done requires a clean tree; merging requires commits).
 
@@ -163,7 +167,7 @@ Skills are markdown with YAML frontmatter deployed to agent-native paths in work
 | opencode | opencode config | JSON, `mcp` |
 | pi | `.pi/mcp.json` | JSON, `mcpServers` |
 
-Four writers (grok, antigravity, gemini, pi) **merge** instead of overwriting (their file may already exist — tracked, or copied from the project root by `AGENT_CONFIG_DIRS`). Claude's `settings.local.json` side-effect merges too and gets `enableAllProjectMcpServers: true` + `skipDangerousModePermissionPrompt: true` (avoids a first-open dialog). `write_skills_to_worktree` also seeds antigravity's `trustedWorkspaces` when the project root is trusted (`agent::trust`; home lookups via `agent_trust_home()` honouring `AGTX_AGENT_HOME`).
+Five writers (claude `.mcp.json`, grok, antigravity, gemini, pi) **merge** instead of overwriting (their file may already exist — tracked, or copied from the project root by `AGENT_CONFIG_DIRS`). Claude's `settings.local.json` side-effect merges too and gets `enableAllProjectMcpServers: true` + `skipDangerousModePermissionPrompt: true` (avoids a first-open dialog). `write_skills_to_worktree` also seeds antigravity's `trustedWorkspaces` when the project root is trusted (`agent::trust`; home lookups via `agent_trust_home()` honouring `AGTX_AGENT_HOME`).
 
 Commands are written once canonical (`/ns:command`) and auto-translated: Claude/Gemini `/ns:command`; OpenCode/Cursor/Grok/Antigravity `/ns-command`; Codex `$ns-command`; Copilot prompt-only.
 
@@ -362,9 +366,10 @@ A **workspace** is a directory whose `.agtx/config.toml` says `workspace = true`
 - **Guard** — in `WorktreeMode::Git` on a workspace board, `setup_task_worktree` refuses a `repo_root` that is the board root or not a git toplevel, before any git call (a missed call site would otherwise run git in the workspace dir, or a parent repo, and `create_initial_commit` there).
 - **Per-repo settings** — `RepoSettings::load`/`resolve`: a repo's own `.agtx/config.toml` overrides `base_branch`, `worktree_dir`, `branch_prefix`, `github_url`, `skip_worktree`, and — only when that repo is trusted (`TrustStore`, per canonical path; `agtx trust` run inside it) — `copy_files`/`init_script`/`cleanup_script`. Untrusted → those three are dropped (not inherited from the workspace). `--no-init-scripts` drops both scripts. Plugin and agents stay workspace-level. Untrusted repos are listed in one startup warning; per-repo trust never flips the global `no_init_scripts`. A single-repo task gets exactly the board's values.
 - **Tasks need a repo, epics may span.** Wizard **Repo** step (Title → Epic → Repo → Agent → Plugin → Prompt; offered on create and for a Backlog task with no session; "Workspace (no repo)" only for an epic; default: stored → parent epic's → sidebar filter → first). MCP `create_task`/`create_tasks_batch` (`repo`, batch default, falls back to the parent epic's) / `update_task` (`""` clears, epics only; refused once a session exists) validate through `resolve_task_repo`; `repo` on a non-workspace board is an error.
-- **Scratch epic** — an epic with no repo runs in `{workspace}/.agtx/epics/{slug}` (`WorktreeMode::Scratch`, plain dir, no git, no `initialize_worktree`) with `.agtx/repos.md` listing the repos; the research skill reads it. Cleanup archives `.agtx/` then `remove_dir_all` (`is_scratch_dir`, by location), never `delete_branch`.
+- **Scratch epic** — an epic with no repo runs in `{workspace}/.agtx/epics/{slug}` (`WorktreeMode::Scratch`, plain dir, no git, no `initialize_worktree`). Every workspace epic — scratch or repo epic — gets `.agtx/repos.md` (`SetupParams::epic_repos`, `repos_md`) naming the workspace root and its repos; the research skill reads it. `split_prompt` lists each existing child's repo and the workspace's repos. Cleanup archives `.agtx/` then `remove_dir_all` (`is_scratch_dir`, by location), never `delete_branch`.
 - **Board** — sidebar lists a workspace as a `◇` header row with indented repo rows (`ProjectKind::{Project, Workspace, Repo(rel)}`; repo rows are not in `index.db`). A repo row sets `AppState.repo_filter`; `refresh_tasks` narrows via `filter_tasks_by_repo` (keeps epics with a child in the repo) **before** `set_tasks`. Header shows `workspace › repo`; cards show the repo (dimmed) when unfiltered. Hidden tasks are not phase-polled while filtered.
 - **MCP** — `list_repos` (`name`, `path`, `root`, `base_branch`, `trusted`; empty off a workspace); `get_config` adds `workspace`, `repos`; `list_tasks`/`get_task` carry `repo`. Phone: `TaskCard.repo`, create takes `repo`.
+- **Joining a standalone project** (`src/join.rs`) — a repo that is its own agtx project stays independent until joined: `agtx join <workspace> [repo]` or `J` on its sidebar repo row (confirm with `y`). One-way. `join_repo` copies every task row from the repo's DB into the workspace's in one transaction (`Database::import_tasks`, aborts on any id already present), rewriting `repo_path`, `project_id` and the session part of `session_name` (`rewrite_for_workspace`; ids, epic links, dependencies, worktrees unchanged — worktrees already live under the repo). `transition_requests`/`task_runtime`/`notifications` are not carried. **Refused** while the repo's own TUI is live (`tui_is_live`), while any non-Done task has a live tmux window (its agent's MCP server is bound to the old DB), when the repo is not one of the workspace's discovered repos (agtx never edits `repos` — that would invalidate the workspace's trust), not indexed, or already joined. Unresolvable plugins only warn. Then `projects.joined_into` (index.db) is set; a failed mark undoes the import (`delete_tasks`). The repo's own DB is kept, never read again: **every entry point redirects** via `joined_redirect` — `App::new` (opens the workspace with `repo_filter` + banner), `switch_to_project_keep_sidebar`, `refresh_projects` (row hidden), `mcp-serve <repo>`, `serve <repo>`, MCP `list_projects`/`resolve_project_path`, web `visible_projects`/`project_path`. A marker whose workspace no longer lists the repo resolves to `None` (the repo's board opens again, with a log warning). Worktree configs follow via `.agtx/deployed-by` (binary + board root).
 
 ### Project Trust
 `init_script`, `cleanup_script`, `copy_files` are stripped from an untrusted project's config at startup (`App::new`) with a warning banner. Trust is a **canonical path → SHA-256 of `.agtx/config.toml`** map in `TrustStore` (`trusted_projects.toml`); editing the config invalidates trust. A project with no `.agtx/config.toml` is trusted by default. An untrusted project also forces `flags.no_init_scripts = true`. Approve via the in-TUI popup (any key) or `agtx trust`.
@@ -437,6 +442,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `W` | Serve the board to a phone: QR, pairing, paired devices |
 | `O` | Toggle orchestrator agent (experimental) |
 | `e` | Toggle project sidebar (a workspace lists its repos beneath it; a repo row narrows the board to that repo) |
+| `J` | Sidebar, on a workspace's repo row: join that repo's own board into the workspace (asks first) |
 | `q` | Quit |
 
 ### Dashboard Mode (`agtx -g`, or launched outside a git repo)
@@ -579,7 +585,7 @@ The formats are **not interchangeable**, and every mismatch fails silently (a va
 - **Writers merge where the file is shared** — `merge_claude_hooks()` keeps user entries, replaces only agtx's own (matched on `" hook --env"`); `write_hook_config` runs **after** `write_mcp_config`. The hook command is task-agnostic; the task comes from `AGTX_TASK_ID`/`AGTX_WORKTREE` set on the tmux **window** by `create_window` (tmux `-e`); exits silently when absent. `--event <Name>` supplies the event for an agent whose payload carries none (antigravity).
 - **`hook_events(kind)` and `map_hook_event(kind, …)` are two halves of one contract** (same file, both directions asserted). `src/agent/hook_status.rs` is pure (event mapping, atomic write-then-rename, staleness, `merge_event`'s guard against a late `PreToolUse` clearing a fresh `Blocked`). Claude's `Notification` is scoped to `permission_prompt` (unscoped a finished turn would report Blocked immediately).
 - **Precedence** in the refresh thread: fresh artifact with the turn over → `Ready` > window gone → `Exited` > hook status > pane-hash heuristic. **Purely additive** — no status file → the 15s pane-hash heuristic runs unchanged; a `working` record older than `HOOK_STALE_SECS` (300s) is distrusted. **Consumers**: an agent-reported `Blocked` fires the orchestrator stuck-task notification *immediately*, `Idle` keeps its 60s settle; a trust-blocked task is excluded. The merge-conflict trigger fires on `Ready`/`Idle` only.
-- **Binary-path drift**: the absolute `agtx` path is baked into the hook command + every MCP config. `write_skills_to_worktree` records the deploying binary in `.agtx/deployed-by`; `refresh_stale_worktree_configs` re-deploys mismatched worktrees at startup. **Not wired**: codex, opencode (TypeScript plugin API), copilot (support *unknown*).
+- **Binary-path drift**: the absolute `agtx` path is baked into the hook command + every MCP config. `write_skills_to_worktree` records the deploying binary and the board root (two lines) in `.agtx/deployed-by`; `refresh_stale_worktree_configs` re-deploys worktrees whose marker differs (`worktree_configs_stale`) at startup and after a join — a joined repo's worktrees then point `mcp-serve` at the workspace. A one-line marker from before the board line counts as stale (one redeploy after upgrade). **Not wired**: codex, opencode (TypeScript plugin API), copilot (support *unknown*).
 
 ### Epics and Swimlanes
 An **epic** is a task row with `kind = epic` (`TaskKind`); a child points at it with `parent_id`. Single repo only. `TaskStatus` keeps its five values — an epic's state is **derived** (`epic_state`: Backlog / Researching / Tracking / Done; `EpicProgress`, `ready_to_close`), never stored.

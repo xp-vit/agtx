@@ -263,6 +263,98 @@ pub(super) const AGTX_WRITTEN_PATHS: &[&str] = &[
     ".pi/skills/agtx-*/",
 ];
 
+/// True when `dir` is a linked worktree (`git worktree add`), not a main
+/// checkout: its git dir differs from the common dir. False on any doubt.
+fn is_linked_worktree(dir: &Path) -> bool {
+    let Ok(out) = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    match (lines.next(), lines.next()) {
+        (Some(git_dir), Some(common)) => {
+            let canon = |p: &str| Path::new(p).canonicalize().ok();
+            canon(git_dir).is_some() && canon(git_dir) != canon(common)
+        }
+        _ => false,
+    }
+}
+
+/// Hide agtx's rewrite of a file the project **tracks** (a `.mcp.json` checked
+/// in, say) from git in this worktree, by setting `skip-worktree` on it.
+///
+/// Exclude patterns cannot do this — they affect untracked files only. Without
+/// it the tracked file shows as modified, trips the Done guard, and the phase
+/// skills' `git add -A` commits agtx's absolute binary and board paths into the
+/// project's history.
+///
+/// `skip-worktree` is an index bit, and every worktree has its own index, so
+/// the user's main checkout and other worktrees are untouched; removing the
+/// worktree drops it. Only paths in `AGTX_WRITTEN_PATHS` are ever marked, and
+/// never under `.agtx/`: a project tracks its own `.agtx/config.toml` and
+/// plugins there, and agtx's writes in `.agtx/` are all untracked files.
+///
+/// Only in a **linked** worktree. With `skip_worktree` agtx writes into the
+/// user's own checkout, and marking a file there would hide the user's later
+/// edits to it in the checkout they keep. Best effort: outside a git
+/// repository, or on any git failure, nothing happens.
+pub(super) fn hide_agtx_edits_to_tracked_files(worktree: &Path) {
+    if !is_linked_worktree(worktree) {
+        return;
+    }
+    // As pathspecs: a wildcard pathspec with a trailing `/` matches nothing,
+    // and without it `*` also crosses `/`, so `agtx-*` covers the directory.
+    let pathspecs: Vec<&str> = AGTX_WRITTEN_PATHS
+        .iter()
+        .filter(|p| !p.starts_with(".agtx/"))
+        .map(|p| p.trim_end_matches('/'))
+        .collect();
+    let Ok(out) = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(["ls-files", "-z", "--"])
+        .args(&pathspecs)
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let tracked: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tracked.is_empty() {
+        return;
+    }
+    let ok = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(["update-index", "--skip-worktree", "--"])
+        .args(&tracked)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        tracing::warn!(
+            worktree = %worktree.display(),
+            files = ?tracked,
+            "Could not hide agtx's edits to tracked files from git"
+        );
+    }
+}
+
 /// Marks agtx's block in `info/exclude` so it is written once and is obvious to
 /// anyone who finds it.
 pub(super) const AGTX_EXCLUDE_MARKER: &str = "# agtx: files agtx writes into worktrees";
@@ -539,9 +631,9 @@ pub(super) enum WorktreeMode {
     /// `repo_root` itself, no worktree (`skip_worktree`).
     InPlace,
     /// A plain directory under the workspace, for an epic that spans its
-    /// repositories: `{board_root}/.agtx/epics/{slug}`, no git at all. Carries
-    /// the repositories so the directory can say what its codebase is.
-    Scratch(Vec<crate::workspace::RepoEntry>),
+    /// repositories: `{board_root}/.agtx/epics/{slug}`, no git at all. What its
+    /// codebase is comes from `SetupParams::epic_repos`.
+    Scratch,
 }
 
 /// Cut a git worktree; on failure, fall back to the path it would have had so
@@ -567,12 +659,16 @@ fn git_worktree(
     }
 }
 
-/// `.agtx/repos.md` in a scratch epic: what "the codebase" means there.
-pub(super) fn repos_md(repos: &[crate::workspace::RepoEntry]) -> String {
-    let mut out = String::from(
+/// `.agtx/repos.md` in a workspace epic's directory: what "the codebase" means
+/// there. Written for a scratch epic and for a repo epic alike — a repo epic's
+/// children may still land in the other repositories.
+pub(super) fn repos_md(board_root: &Path, repos: &[crate::workspace::RepoEntry]) -> String {
+    let mut out = format!(
         "# Workspace repositories\n\n\
-         This epic spans a workspace. Its codebase is these git repositories \
-         (read them in place; do not modify them here):\n\n",
+         This epic belongs to the workspace at `{}`. Its codebase is these git \
+         repositories (read them in place; do not modify them from here), and \
+         each child task it is split into names one of them:\n\n",
+        board_root.display()
     );
     for r in repos {
         out.push_str(&format!("- `{}` — {}\n", r.rel, r.root.display()));
@@ -607,6 +703,9 @@ pub(super) struct SetupParams {
     pub(super) init_script: Option<String>,
     pub(super) skip_init_scripts: bool,
     pub(super) mode: WorktreeMode,
+    /// The workspace's repositories, for an epic on a workspace board (written to
+    /// `.agtx/repos.md`); empty for every other task.
+    pub(super) epic_repos: Vec<crate::workspace::RepoEntry>,
     /// The board is a workspace: a git worktree must come from a repository
     /// beneath it, never from the board root itself.
     pub(super) workspace: bool,
@@ -646,6 +745,7 @@ pub(super) fn setup_task_worktree(
         init_script,
         skip_init_scripts,
         mode,
+        epic_repos,
         workspace,
         agent_hooks,
         plugin,
@@ -666,10 +766,9 @@ pub(super) fn setup_task_worktree(
         // `skip_worktree`: use the repository directly. Useful for isolated
         // environments (e.g. Docker) where the repo is already the working copy.
         WorktreeMode::InPlace => repo_root.to_string_lossy().to_string(),
-        WorktreeMode::Scratch(repos) => {
+        WorktreeMode::Scratch => {
             let dir = scratch_epic_dir(board_root, &unique_slug);
             std::fs::create_dir_all(dir.join(".agtx"))?;
-            std::fs::write(dir.join(".agtx").join("repos.md"), repos_md(repos))?;
             dir.to_string_lossy().to_string()
         }
         WorktreeMode::Git => {
@@ -690,7 +789,12 @@ pub(super) fn setup_task_worktree(
     // Initialize worktree: copy files and run init script
     // Merge plugin-level copy_files with project-level copy_files
     let worktree_path = Path::new(&worktree_path_str);
-    let scratch = matches!(mode, WorktreeMode::Scratch(_));
+    let scratch = matches!(mode, WorktreeMode::Scratch);
+    if !epic_repos.is_empty() {
+        let agtx_dir = worktree_path.join(".agtx");
+        std::fs::create_dir_all(&agtx_dir)?;
+        std::fs::write(agtx_dir.join("repos.md"), repos_md(board_root, epic_repos))?;
+    }
     let copy_dirs = plugin
         .as_ref()
         .map_or_else(Vec::new, |p| p.copy_dirs.clone());

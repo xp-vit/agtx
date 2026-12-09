@@ -271,6 +271,11 @@ pub struct Project {
     pub github_url: Option<String>,
     pub default_agent: Option<String>,
     pub last_opened: DateTime<Utc>,
+    /// The workspace this standalone project was joined into, by path. Its
+    /// tasks live on the workspace's board from then on; see `crate::join`.
+    /// `upsert_project` never writes it, so re-opening cannot clear it.
+    #[serde(default)]
+    pub joined_into: Option<String>,
 }
 
 impl Project {
@@ -282,6 +287,7 @@ impl Project {
             github_url: None,
             default_agent: None,
             last_opened: Utc::now(),
+            joined_into: None,
         }
     }
 }

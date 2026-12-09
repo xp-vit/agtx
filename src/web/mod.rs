@@ -118,7 +118,19 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
                     path.display()
                 );
             }
-            ServeMode::Project(path)
+            // A repository joined into a workspace is served as the workspace:
+            // its own board is a pre-join copy nothing else reads any more.
+            match crate::join::joined_redirect_from_index(&path) {
+                Some((workspace, _)) => {
+                    println!(
+                        "  {} was joined into {} — serving the workspace",
+                        path.display(),
+                        workspace.display()
+                    );
+                    ServeMode::Project(workspace)
+                }
+                None => ServeMode::Project(path),
+            }
         }
         None => ServeMode::Global,
     };

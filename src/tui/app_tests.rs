@@ -1936,6 +1936,7 @@ fn test_setup_task_worktree_success() {
             init_script: None,
             skip_init_scripts: false,
             mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
             workspace: false,
             agent_hooks: false,
             plugin: None,
@@ -2001,6 +2002,7 @@ fn test_setup_task_worktree_sets_task_fields() {
             init_script: Some("./init.sh".to_string()),
             skip_init_scripts: false,
             mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
             workspace: false,
             agent_hooks: false,
             plugin: None,
@@ -2081,6 +2083,7 @@ fn test_setup_task_worktree_worktree_creation_fails() {
             init_script: None,
             skip_init_scripts: false,
             mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
             workspace: false,
             agent_hooks: false,
             plugin: None,
@@ -2149,6 +2152,7 @@ fn test_setup_task_worktree_tmux_window_fails() {
             init_script: None,
             skip_init_scripts: false,
             mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
             workspace: false,
             agent_hooks: false,
             plugin: None,
@@ -2213,6 +2217,7 @@ fn test_setup_task_worktree_creates_session_when_missing() {
             init_script: None,
             skip_init_scripts: false,
             mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
             workspace: false,
             agent_hooks: false,
             plugin: None,
@@ -2280,6 +2285,7 @@ fn test_setup_task_worktree_passes_init_config() {
             init_script: Some("./setup.sh".to_string()),
             skip_init_scripts: false,
             mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
             workspace: false,
             agent_hooks: false,
             plugin: None,
@@ -5013,13 +5019,7 @@ fn redirect_agent_home() -> (std::path::PathBuf, std::sync::MutexGuard<'static, 
 ///
 /// Hold the returned guard for the duration of the test.
 fn redirect_data_dir() -> std::sync::MutexGuard<'static, ()> {
-    static DATA_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    // A panicking test poisons the lock; the data is unit, so recover and carry on.
-    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = DATA_DIR.get_or_init(|| tempfile::tempdir().unwrap());
-    std::env::set_var("AGTX_DATA_DIR", dir.path());
-    guard
+    crate::test_support::redirect_data_dir()
 }
 
 /// Point `TrustStore` at a throwaway config root.
@@ -14415,7 +14415,28 @@ fn test_deploy_writes_a_binary_marker() {
         .unwrap()
         .to_string_lossy()
         .to_string();
-    assert_eq!(marker, current);
+    assert_eq!(marker, format!("{}\n{}", current, dir.path().display()));
+    assert!(!worktree_configs_stale(dir.path(), &current, dir.path()));
+}
+
+/// A worktree deployed for one board is stale on another — the repository was
+/// joined into a workspace — and a marker from before the board line is stale
+/// too, so the first start after an upgrade redeploys once.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_worktree_deployed_for_another_board_is_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().to_string_lossy().to_string();
+    let repo = dir.path().join("repo");
+    write_skills_to_worktree(&wt, &repo, &None, &["claude"], false);
+    let bin = std::env::current_exe().unwrap().to_string_lossy().to_string();
+
+    assert!(!worktree_configs_stale(dir.path(), &bin, &repo));
+    assert!(worktree_configs_stale(dir.path(), &bin, dir.path()));
+    assert!(worktree_configs_stale(dir.path(), "/elsewhere/agtx", &repo));
+
+    std::fs::write(dir.path().join(DEPLOY_MARKER), &bin).unwrap();
+    assert!(worktree_configs_stale(dir.path(), &bin, &repo));
 }
 
 /// The regression this whole fix exists for: after the binary moves, agtx must
@@ -17375,6 +17396,74 @@ fn the_exclude_cannot_hide_a_file_the_project_tracks() {
     );
 }
 
+/// A project that tracks its own `.mcp.json` keeps its other servers, and
+/// agtx's rewrite of the file (absolute binary + board path) is invisible to
+/// git in the worktree — so `git add -A` in a phase skill cannot commit it, and
+/// the Done guard does not see it. The main checkout is untouched.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_tracked_mcp_json_is_merged_and_hidden_from_git_in_the_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    git(repo, &["init", "-q"]);
+    git(repo, &["config", "user.email", "t@t.com"]);
+    git(repo, &["config", "user.name", "T"]);
+    let shipped = r#"{"mcpServers":{"other":{"command":"other-server"},"agtx":{"command":"agtx","args":["mcp-serve"]}}}"#;
+    std::fs::write(repo.join(".mcp.json"), shipped).unwrap();
+    std::fs::create_dir_all(repo.join(".agtx")).unwrap();
+    std::fs::write(repo.join(".agtx/config.toml"), "default_agent = \"claude\"\n").unwrap();
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", "project tracks .mcp.json"]);
+    git(repo, &["worktree", "add", "-q", "wt", "-b", "feat"]);
+    let wt = repo.join("wt");
+
+    write_skills_to_worktree(&wt.to_string_lossy(), repo, &None, &["claude"], false);
+
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(wt.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(v["mcpServers"]["other"]["command"], "other-server");
+    assert_eq!(v["mcpServers"]["agtx"]["args"][0], "mcp-serve");
+    assert_eq!(
+        v["mcpServers"]["agtx"]["args"][1],
+        repo.to_string_lossy().as_ref(),
+        "agtx's entry is the project-scoped one"
+    );
+
+    let status = |p: &std::path::Path| {
+        String::from_utf8_lossy(&git(p, &["status", "--porcelain"]).stdout).to_string()
+    };
+    assert_eq!(status(&wt), "", "agtx's edit must not read as the agent's work");
+    git(&wt, &["add", "-A"]);
+    let staged = String::from_utf8_lossy(&git(&wt, &["diff", "--cached", "--name-only"]).stdout)
+        .to_string();
+    assert_eq!(staged, "", "`git add -A` must not stage agtx's edit");
+
+    // The project's own tracked `.agtx/` files stay visible to git.
+    std::fs::write(wt.join(".agtx/config.toml"), "default_agent = \"codex\"\n").unwrap();
+    assert!(status(&wt).contains(".agtx/config.toml"), "{:?}", status(&wt));
+
+    // The main checkout's index is its own.
+    std::fs::write(repo.join(".mcp.json"), "{}").unwrap();
+    assert!(status(repo).contains(".mcp.json"), "{:?}", status(repo));
+
+    // `skip_worktree` deploys into the main checkout itself: nothing is marked
+    // there, so the user's own edits to the file stay visible.
+    git(repo, &["checkout", "-q", "--", ".mcp.json"]);
+    write_skills_to_worktree(&repo.to_string_lossy(), repo, &None, &["claude"], false);
+    assert!(
+        status(repo).contains(".mcp.json"),
+        "the main checkout must not get skip-worktree: {:?}",
+        status(repo)
+    );
+}
+
 /// `ps` needs an explicit process selector. Without one it lists only the
 /// processes attached to the caller's own terminal — so a daemonized orphan,
 /// the entire reason `processes_for_task` exists, never appears. Verified
@@ -18005,15 +18094,39 @@ fn splitting_opens_a_fresh_session_running_the_split_skill() {
 fn the_split_prompt_lists_existing_children_so_a_rerun_adds_only_what_is_missing() {
     let mut epic = Task::new("Payments", "claude", "p");
     epic.kind = crate::db::TaskKind::Epic;
-    let fresh = split_prompt(&epic, &[]);
+    let fresh = split_prompt(&epic, &[], &[]);
     assert!(fresh.contains("Payments") && fresh.contains(&epic.id));
     assert!(fresh.contains("no children yet"));
 
     let mut child = Task::new("Card form", "claude", "p");
     child.status = TaskStatus::Running;
-    let rerun = split_prompt(&epic, &[child.clone()]);
+    let rerun = split_prompt(&epic, &[child.clone()], &[]);
     assert!(rerun.contains(&format!("- [running] Card form ({})", child.id)), "{rerun}");
     assert!(rerun.contains("only what is missing"));
+    assert!(!rerun.contains("workspace"), "{rerun}");
+}
+
+#[test]
+fn the_split_prompt_on_a_workspace_names_each_childs_repo_and_the_repo_list() {
+    let repo = |rel: &str| crate::workspace::RepoEntry {
+        rel: rel.to_string(),
+        name: rel.to_string(),
+        root: PathBuf::from("/ws").join(rel),
+    };
+    let repos = vec![repo("api"), repo("web")];
+    let mut epic = Task::new("Auth", "claude", "ws");
+    epic.kind = crate::db::TaskKind::Epic;
+    let mut child = Task::new("Login endpoint", "claude", "ws");
+    child.repo_path = Some("api".to_string());
+
+    let spanning = split_prompt(&epic, &[child.clone()], &repos);
+    assert!(spanning.contains(&format!("({}) — repo `api`", child.id)), "{spanning}");
+    assert!(spanning.contains("`api`, `web`"), "{spanning}");
+    assert!(spanning.contains("must name its repo"), "{spanning}");
+
+    epic.repo_path = Some("web".to_string());
+    let repo_epic = split_prompt(&epic, &[], &repos);
+    assert!(repo_epic.contains("epic's own, `web`"), "{repo_epic}");
 }
 
 /// An epic closes itself once its last child is Done.
@@ -18215,6 +18328,7 @@ fn ws_params(repo_root: &Path, board_root: &Path, mode: WorktreeMode) -> SetupPa
         init_script: None,
         skip_init_scripts: true,
         mode,
+        epic_repos: Vec::new(),
         workspace: true,
         agent_hooks: false,
         plugin: None,
@@ -18281,6 +18395,44 @@ fn a_workspace_task_cuts_its_worktree_from_its_own_repository() {
     assert!(task.worktree_path.as_deref().unwrap().starts_with(api.to_str().unwrap()));
 }
 
+/// A repo epic researches in its own repository's worktree, but its children
+/// may land in the others — so it is told about them too.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_repo_epic_on_a_workspace_is_told_the_workspace_repositories() {
+    let ws = ws_on_disk();
+    let api = ws.path().join("api");
+    let (mock_tmux, mock_agent) = ws_agent_and_tmux();
+    let mut mock_git = MockGitOperations::new();
+    let wt = api.join(".agtx/worktrees/epic");
+    std::fs::create_dir_all(&wt).unwrap();
+    let wt_str = wt.to_string_lossy().to_string();
+    mock_git
+        .expect_create_worktree()
+        .returning(move |_, _, _, _, _| Ok(wt_str.clone()));
+    mock_git
+        .expect_initialize_worktree()
+        .returning(|_, _, _, _, _| vec![]);
+
+    let mut epic = Task::new("Auth", "claude", "ws");
+    epic.kind = crate::db::TaskKind::Epic;
+    epic.repo_path = Some("api".to_string());
+    let repos = crate::workspace::Workspace::load(ws.path()).unwrap().repos;
+    setup_task_worktree(
+        &mut epic,
+        &SetupParams {
+            epic_repos: repos,
+            ..ws_params(&api, ws.path(), WorktreeMode::Git)
+        },
+        &mock_tmux,
+        &mock_git,
+        &mock_agent,
+    )
+    .unwrap();
+    let repos_md = std::fs::read_to_string(wt.join(".agtx/repos.md")).unwrap();
+    assert!(repos_md.contains("`api`") && repos_md.contains("`web`"), "{repos_md}");
+}
+
 /// The guard behind every missed call site: a workspace task whose repository
 /// is the board root, or not a repository at all, must never reach git.
 #[test]
@@ -18318,7 +18470,10 @@ fn a_workspace_epic_researches_in_a_scratch_directory_without_git() {
     epic.kind = crate::db::TaskKind::Epic;
     setup_task_worktree(
         &mut epic,
-        &ws_params(ws.path(), ws.path(), WorktreeMode::Scratch(repos)),
+        &SetupParams {
+            epic_repos: repos,
+            ..ws_params(ws.path(), ws.path(), WorktreeMode::Scratch)
+        },
         &mock_tmux,
         &mock_git,
         &mock_agent,
@@ -18330,6 +18485,7 @@ fn a_workspace_epic_researches_in_a_scratch_directory_without_git() {
     assert!(is_scratch_dir(ws.path(), dir.to_str().unwrap()));
     let repos_md = std::fs::read_to_string(dir.join(".agtx/repos.md")).unwrap();
     assert!(repos_md.contains("`api`") && repos_md.contains("`web`"), "{repos_md}");
+    assert!(repos_md.contains(&ws.path().display().to_string()), "{repos_md}");
 
     // Deleting it removes the directory and touches no git at all.
     epic.session_name = None;
@@ -18399,13 +18555,19 @@ fn setup_params_route_a_workspace_task_to_its_repo_and_an_epic_to_scratch() {
     let mut epic = Task::new("Spanning epic", "claude", "ws");
     epic.kind = crate::db::TaskKind::Epic;
     let p = app.setup_params(&epic, "claude", &None, ws.path(), String::new(), None);
-    assert!(matches!(p.mode, WorktreeMode::Scratch(ref r) if r.len() == 2));
+    assert_eq!(p.mode, WorktreeMode::Scratch);
+    assert_eq!(p.epic_repos.len(), 2);
 
-    // A repo epic gets an ordinary worktree in its repository.
+    // A repo epic gets an ordinary worktree in its repository — and still the
+    // repository list, since its children may land in the others.
     epic.repo_path = Some("web".to_string());
     let p = app.setup_params(&epic, "claude", &None, ws.path(), String::new(), None);
     assert_eq!(p.mode, WorktreeMode::Git);
     assert_eq!(p.repo_root, ws.path().join("web"));
+    assert_eq!(p.epic_repos.len(), 2);
+    // A plain task does not.
+    let p = app.setup_params(&task, "claude", &None, ws.path(), String::new(), None);
+    assert!(p.epic_repos.is_empty());
 }
 
 /// Editing a Backlog task never moves it to another repository behind the
@@ -18483,4 +18645,127 @@ fn setup_params_for_a_single_repo_project_are_unchanged() {
     );
     assert_eq!(p.base_branch, app.state.config.base_branch);
     assert_eq!(p.init_script, app.state.config.init_script);
+}
+
+// ── joining a standalone project into a workspace ────────────────────────────
+
+/// A joined repository's own sidebar row is gone — the workspace's repo row
+/// stands for it — and any route that still asks for it lands on the
+/// workspace, narrowed to the repository.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_joined_repository_is_listed_and_opened_as_its_workspace() {
+    let _data = redirect_data_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    let repo = root.join("api");
+    let mut tmux = MockTmuxOperations::new();
+    tmux.expect_has_session().returning(|_| true);
+    let mut app = App::new_for_test(
+        Some(root.clone()),
+        Arc::new(tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let global = &app.state.global_db;
+    global
+        .upsert_project(&crate::db::Project::new("ws", root.to_string_lossy()))
+        .unwrap();
+    global
+        .upsert_project(&crate::db::Project::new("api", repo.to_string_lossy()))
+        .unwrap();
+
+    app.refresh_projects().unwrap();
+    let own_row = |app: &App| {
+        app.state
+            .projects
+            .iter()
+            .any(|p| p.kind == ProjectKind::Project && Path::new(&p.path) == repo)
+    };
+    assert!(own_row(&app), "before the join the repository is its own project");
+
+    app.state
+        .global_db
+        .mark_project_joined(&repo.to_string_lossy(), &root.to_string_lossy())
+        .unwrap();
+    app.refresh_projects().unwrap();
+    assert!(!own_row(&app), "{:?}", app.state.projects);
+    assert!(app
+        .state
+        .projects
+        .iter()
+        .any(|p| p.kind == ProjectKind::Repo("api".to_string())));
+
+    let stale = ProjectInfo {
+        name: "api".to_string(),
+        path: repo.to_string_lossy().to_string(),
+        kind: ProjectKind::Project,
+    };
+    app.switch_to_project_keep_sidebar(&stale).unwrap();
+    assert_eq!(app.state.project_path.as_deref(), Some(root.as_path()));
+    assert_eq!(app.state.repo_filter.as_deref(), Some("api"));
+}
+
+/// `J` on a repo row asks first; `y` moves the repository's tasks onto the
+/// workspace board and shows it narrowed to the repository.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn j_then_y_on_a_repo_row_joins_its_board_into_the_workspace() {
+    let _data = redirect_data_dir();
+    let ws = ws_on_disk();
+    let root = ws.path().canonicalize().unwrap();
+    let repo = root.join("web");
+    let mut tmux = MockTmuxOperations::new();
+    tmux.expect_has_session().returning(|_| true);
+    tmux.expect_window_exists().returning(|_| Ok(false));
+    let mut app = App::new_for_test(
+        Some(root.clone()),
+        Arc::new(tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    for (name, path) in [("ws", &root), ("web", &repo)] {
+        app.state
+            .global_db
+            .upsert_project(&crate::db::Project::new(name, path.to_string_lossy()))
+            .unwrap();
+    }
+    let task = Task::new("Standalone work", "claude", "web");
+    Database::open_project(&repo).unwrap().create_task(&task).unwrap();
+
+    app.refresh_projects().unwrap();
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = app
+        .state
+        .projects
+        .iter()
+        .position(|p| p.kind == ProjectKind::Repo("web".to_string()))
+        .unwrap();
+
+    app.handle_normal_key(KeyCode::Char('J')).unwrap();
+    let popup = app.state.join_confirm_popup.clone().expect("asks first");
+    assert_eq!(popup.task_count, 1);
+    // Any other key leaves the question up.
+    app.handle_join_confirm_key(crossterm::event::KeyEvent::from(KeyCode::Char('x')))
+        .unwrap();
+    assert!(app.state.join_confirm_popup.is_some());
+
+    app.handle_join_confirm_key(crossterm::event::KeyEvent::from(KeyCode::Char('y')))
+        .unwrap();
+    assert!(app.state.join_confirm_popup.is_none());
+    let msg = &app.state.warning_message.as_ref().unwrap().0;
+    assert!(msg.contains("1 task(s) moved"), "{msg}");
+    assert_eq!(app.state.repo_filter.as_deref(), Some("web"));
+    let moved = Database::open_project(&root)
+        .unwrap()
+        .get_task(&task.id)
+        .unwrap()
+        .expect("on the workspace board");
+    assert_eq!(moved.repo_path.as_deref(), Some("web"));
+    assert!(crate::join::joined_redirect(&app.state.global_db, &repo).is_some());
 }

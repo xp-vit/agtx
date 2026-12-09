@@ -18,8 +18,9 @@ Use the `description` field as the task to work on.
 ## Instructions
 
 1. Fetch the task description via `get_task`. If `.agtx/repos.md` exists in the
-   current working directory, this task spans a workspace: the codebase is the
-   repositories it lists, read in place at their absolute paths.
+   current working directory, this task is an epic on a workspace: the codebase
+   is the repositories it lists, read in place at their absolute paths (an epic
+   with its own repo works in that repo, but its children may target the others).
 2. Explore the codebase to find relevant files, patterns, and architecture
 3. Identify dependencies, related code, and potential complexity
 4. Assess feasibility and estimate scope
