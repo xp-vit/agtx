@@ -32,12 +32,13 @@ install_dir="${AGTX_DEV_INSTALL_DIR:-$HOME/.local/bin}"
 target="$install_dir/agtx-dev"
 
 cd "$repo_root"
-cargo build --release "${features[@]}" "${cargo_args[@]}"
+# `${a[@]+"${a[@]}"}`: an empty array under `set -u` is an error in bash < 4.4.
+cargo build --release ${features[@]+"${features[@]}"} ${cargo_args[@]+"${cargo_args[@]}"}
 
 mkdir -p "$install_dir"
 staged="$install_dir/.agtx-dev.new.$$"
 trap 'rm -f "$staged"' EXIT
-cp target/release/agtx "$staged"
+cp "${CARGO_TARGET_DIR:-target}/release/agtx" "$staged"
 chmod +x "$staged"
 mv -f "$staged" "$target"
 
