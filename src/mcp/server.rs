@@ -581,6 +581,10 @@ struct TaskDetail {
     /// An epic's children, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     children: Vec<ChildTask>,
+    /// Archived: off the board, kept for references and history. Only present
+    /// when true — a task read by id is the one way to see an archived row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archived: bool,
     description: Option<String>,
     status: String,
     agent: String,
@@ -874,7 +878,7 @@ impl AgtxMcpServer {
         self.note_board_watched(project_id);
         let db = self.open_project_db_for(project_id)?;
         let tasks = db
-            .get_all_tasks()
+            .get_board_tasks()
             .map_err(|e| format!("Error listing tasks: {}", e))?;
         let snapshot = Self::board_snapshot(&db, tasks, false);
         let tui_connected = self.tui_connected(project_id);
@@ -1224,7 +1228,7 @@ impl AgtxMcpServer {
                         None => return format!("Invalid status: '{}'. Valid values: backlog, planning, running, review, done", status_str),
                     }
                 } else {
-                    db.get_all_tasks()
+                    db.get_board_tasks()
                 };
                 match tasks_result {
                     Ok(tasks) => {
@@ -1358,6 +1362,7 @@ impl AgtxMcpServer {
                         epic_state,
                         progress,
                         children,
+                        archived: t.is_archived(),
                         id: t.id,
                         title: t.title,
                         description: t.description,
@@ -2361,6 +2366,50 @@ mod epic_tests {
         std::fs::create_dir_all(ws.path().join(".agtx")).unwrap();
         std::fs::write(ws.path().join(".agtx/config.toml"), "workspace = true\n").unwrap();
         ws
+    }
+
+    /// An archived task is off every board read — `list_tasks`, filtered or
+    /// not, and the board poll behind `wait_for_board_change` — and still
+    /// readable by id, where it says it is archived.
+    #[test]
+    fn archived_tasks_leave_board_reads_but_not_get_task() {
+        let _data = crate::test_support::redirect_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = AgtxMcpServer::new(ServerMode::Project(root.clone()));
+
+        let mut db = Database::open_project(&root).unwrap();
+        let mut gone = Task::new("Archived one", "claude", "p");
+        db.create_task(&gone).unwrap();
+        gone.status = TaskStatus::Done;
+        db.update_task(&gone).unwrap();
+        let mut kept = Task::new("Still here", "claude", "p");
+        db.create_task(&kept).unwrap();
+        kept.status = TaskStatus::Done;
+        db.update_task(&kept).unwrap();
+        assert_eq!(db.archive_tasks(std::slice::from_ref(&gone.id)).unwrap(), 1);
+
+        let list = |status: Option<&str>| {
+            server.list_tasks(Parameters(
+                serde_json::from_value(serde_json::json!({ "status": status })).unwrap(),
+            ))
+        };
+        for out in [list(None), list(Some("done"))] {
+            assert!(out.contains(&kept.id), "{out}");
+            assert!(!out.contains(&gone.id), "{out}");
+        }
+
+        let poll = server.poll_board(None, "test").unwrap();
+        let ids: Vec<&str> = poll.snapshot.iter().map(|(t, _)| t.id.as_str()).collect();
+        assert_eq!(ids, vec![kept.id.as_str()]);
+
+        let get = |id: &str| {
+            server.get_task(Parameters(
+                serde_json::from_value(serde_json::json!({ "task_id": id })).unwrap(),
+            ))
+        };
+        assert!(get(&gone.id).contains("\"archived\": true"), "{}", get(&gone.id));
+        assert!(!get(&kept.id).contains("archived"), "{}", get(&kept.id));
     }
 
     fn batch(value: serde_json::Value) -> Parameters<CreateTasksBatchParams> {

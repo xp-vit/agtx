@@ -182,7 +182,7 @@ fn build_footer_text(
                         "[o] new  [Enter] open{fullscreen}  ·  [r] resume  [p] next phase  [m] done  ·  [?] help  [q] quit"
                     ),
                     3 => format!("[o] new  [Enter] open{fullscreen}  [d] diff  ·  [r] back  [m] move  ·  [?] help  [q] quit"),
-                    _ => "[o] new  [Enter] open  [x] delete  ·  [?] help  [q] quit".to_string(),
+                    _ => "[o] new  [Enter] open  [x] archive  [X] archive all  ·  [?] help  [q] quit".to_string(),
                 }
             };
             with_sync_hint(&text, workspace)
@@ -485,6 +485,8 @@ struct AppState {
     skip_move_confirm: bool,
     // Confirmation popup for deleting a task
     delete_confirm_popup: Option<DeleteConfirmPopup>,
+    // Confirmation popup for archiving Done tasks
+    archive_confirm_popup: Option<ArchiveConfirmPopup>,
     // Confirmation popup for asking if user wants to create PR when moving to Review
     review_confirm_popup: Option<ReviewConfirmPopup>,
     // Trust-on-first-use confirmation popup
@@ -805,8 +807,25 @@ struct DiffPopup {
 #[derive(Debug, Clone)]
 struct TaskSearchState {
     query: String,
-    matches: Vec<(String, String, TaskStatus)>, // (id, title, status)
+    matches: Vec<TaskMatch>,
     selected: usize,
+}
+
+/// Which part of a task a search query matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskMatchVia {
+    Title,
+    Description,
+    Id,
+}
+
+/// One task search result.
+#[derive(Debug, Clone)]
+struct TaskMatch {
+    id: String,
+    title: String,
+    status: TaskStatus,
+    via: TaskMatchVia,
 }
 
 /// State for PR creation confirmation popup
@@ -948,6 +967,15 @@ struct DeleteConfirmPopup {
     task_title: String,
     /// Children kept when the task is an epic; the confirmation says so.
     child_count: usize,
+}
+
+/// State for the archive confirmation: `x` on a Done card, or `X` in Done.
+#[derive(Debug, Clone)]
+struct ArchiveConfirmPopup {
+    /// Every row the archive takes, an epic's children included.
+    ids: Vec<String>,
+    /// What the popup names: the task's title, or "N Done tasks".
+    label: String,
 }
 
 /// Confirmation before joining a repository's own board into its workspace.
@@ -1259,6 +1287,7 @@ impl App {
                 move_confirm_popup: None,
                 skip_move_confirm: false,
                 delete_confirm_popup: None,
+                archive_confirm_popup: None,
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
@@ -1527,6 +1556,7 @@ impl App {
                 move_confirm_popup: None,
                 skip_move_confirm: false,
                 delete_confirm_popup: None,
+                archive_confirm_popup: None,
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
@@ -2243,7 +2273,11 @@ impl App {
             .and_then(|t| t.plugin.as_ref())
             .and_then(|name| WorkflowPlugin::load(name, state.project_path.as_deref()).ok())
             .is_some_and(|p| p.cyclic);
-        let epic_focused = state.board.selected_task().is_some_and(|t| t.is_epic());
+        // A Done epic only archives: it gets the Done column's footer.
+        let epic_focused = state
+            .board
+            .selected_task()
+            .is_some_and(|t| t.is_epic() && t.status != TaskStatus::Done);
         let board_footer =
             if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused {
                 with_sync_hint(EPIC_FOOTER, state.workspace.is_some())
@@ -2507,7 +2541,8 @@ impl App {
                 .matches
                 .iter()
                 .enumerate()
-                .map(|(i, (_, title, status))| {
+                .map(|(i, m)| {
+                    let (title, status) = (&m.title, &m.status);
                     let is_selected = i == search.selected;
                     let style = if is_selected {
                         Style::default().bg(selected_color).fg(Color::Black)
@@ -2523,7 +2558,23 @@ impl App {
                         TaskStatus::Done => "✅",
                     };
 
-                    ListItem::new(format!(" {} {} ", status_icon, title)).style(style)
+                    // A hit outside the title says where it came from, so a
+                    // result whose title looks unrelated is explained.
+                    let via = match m.via {
+                        TaskMatchVia::Title => "",
+                        TaskMatchVia::Description => "· in description ",
+                        TaskMatchVia::Id => "· id ",
+                    };
+                    let via_style = if is_selected {
+                        style
+                    } else {
+                        Style::default().fg(hex_to_color(&state.config.theme.color_dimmed))
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!(" {} {} ", status_icon, title), style),
+                        Span::styled(via, via_style),
+                    ]))
+                    .style(style)
                 })
                 .collect();
 
@@ -2840,6 +2891,32 @@ impl App {
             let text = format!(
                 "Are you sure you want to delete:\n\n\"{}\"\n\nThis will also remove the worktree and tmux session.{}\n\n[y] Yes, delete    [n/Esc] Cancel",
                 popup.task_title, children_note
+            );
+            let content = Paragraph::new(text)
+                .style(Style::default().fg(Color::White))
+                .alignment(ratatui::layout::Alignment::Center)
+                .wrap(Wrap { trim: false });
+            frame.render_widget(content, inner);
+        }
+
+        // Archive confirmation popup
+        if let Some(ref popup) = state.archive_confirm_popup {
+            let popup_area = centered_rect(50, 25, area);
+            frame.render_widget(Clear, popup_area);
+
+            let main_block = Block::default()
+                .title(" Archive? ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow));
+            frame.render_widget(main_block, popup_area);
+
+            let inner = popup_area.inner(ratatui::layout::Margin {
+                horizontal: 2,
+                vertical: 2,
+            });
+            let text = format!(
+                "Archive {}?\n\nArchived tasks leave the board; the rows are kept for references and history.\n\n[y] Yes, archive    [n/Esc] Cancel",
+                popup.label
             );
             let content = Paragraph::new(text)
                 .style(Style::default().fg(Color::White))
@@ -4358,6 +4435,11 @@ impl App {
             return self.handle_delete_confirm_key(key);
         }
 
+        // Handle Archive confirmation popup if open
+        if self.state.archive_confirm_popup.is_some() {
+            return self.handle_archive_confirm_key(key);
+        }
+
         // Handle Review confirmation popup if open
         if self.state.review_confirm_popup.is_some() {
             return self.handle_review_confirm_key(key);
@@ -4516,6 +4598,22 @@ impl App {
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     // Cancelled
                     self.state.delete_confirm_popup = None;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_archive_confirm_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        if let Some(popup) = self.state.archive_confirm_popup.clone() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.state.archive_confirm_popup = None;
+                    self.perform_archive(&popup.ids)?;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    self.state.archive_confirm_popup = None;
                 }
                 _ => {}
             }
@@ -5579,8 +5677,8 @@ impl App {
             KeyCode::Enter => {
                 // Jump to selected task and open it
                 if let Some(ref search) = self.state.task_search {
-                    if let Some((task_id, _, _)) = search.matches.get(search.selected).cloned() {
-                        self.state.board.select_task_by_id(&task_id);
+                    if let Some(m) = search.matches.get(search.selected).cloned() {
+                        self.state.board.select_task_by_id(&m.id);
                     }
                 }
                 self.state.task_search = None;
@@ -5634,7 +5732,7 @@ impl App {
                     .as_ref()
                     .map(|s| s.query.clone())
                     .unwrap_or_default();
-                let matches = self.get_all_task_matches(&query);
+                let matches = self.task_matches(&query);
                 if let Some(ref mut search) = self.state.task_search {
                     search.matches = matches;
                     search.selected = 0;
@@ -5651,7 +5749,7 @@ impl App {
                     .as_ref()
                     .map(|s| s.query.clone())
                     .unwrap_or_default();
-                let matches = self.get_all_task_matches(&query);
+                let matches = self.task_matches(&query);
                 if let Some(ref mut search) = self.state.task_search {
                     search.matches = matches;
                     search.selected = 0;
@@ -5668,37 +5766,38 @@ impl App {
         Ok(())
     }
 
-    fn get_all_task_matches(&self, query: &str) -> Vec<(String, String, TaskStatus)> {
-        let query_lower = query.to_lowercase();
-
-        let mut matches: Vec<(String, String, TaskStatus, i32)> = self
+    /// The board tasks `query` matches — by title, description or id — best
+    /// first, at most ten.
+    fn task_matches(&self, query: &str) -> Vec<TaskMatch> {
+        let mut scored: Vec<(i32, TaskMatch)> = self
             .state
             .board
             .tasks
             .iter()
             .filter_map(|task| {
-                let title_lower = task.title.to_lowercase();
-                let score = if query.is_empty() {
-                    1
-                } else {
-                    fuzzy_score(&title_lower, &query_lower)
-                };
-
-                if score > 0 {
-                    Some((task.id.clone(), task.title.clone(), task.status, score))
-                } else {
-                    None
-                }
+                task_match_score(task, query).map(|(score, via)| {
+                    (
+                        score,
+                        TaskMatch {
+                            id: task.id.clone(),
+                            title: task.title.clone(),
+                            status: task.status,
+                            via,
+                        },
+                    )
+                })
             })
             .collect();
 
-        // Sort by score (higher is better)
-        matches.sort_by_key(|a| std::cmp::Reverse(a.3));
+        // Stable: equal scores keep board order.
+        scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        scored.into_iter().take(10).map(|(_, m)| m).collect()
+    }
 
-        matches
+    fn get_all_task_matches(&self, query: &str) -> Vec<(String, String, TaskStatus)> {
+        self.task_matches(query)
             .into_iter()
-            .take(10)
-            .map(|(id, title, status, _)| (id, title, status))
+            .map(|m| (m.id, m.title, m.status))
             .collect()
     }
 
@@ -6098,6 +6197,7 @@ impl App {
                 }
             }
             KeyCode::Char('x') => self.delete_selected_task()?,
+            KeyCode::Char('X') => self.archive_all_done()?,
             KeyCode::Char('d') => self.show_task_diff()?,
             KeyCode::Char('D') => self.show_dependency_graph()?,
             KeyCode::Char('b') => self.open_file_browser(),
@@ -6153,7 +6253,7 @@ impl App {
                 // Open task search
                 self.state.task_search = Some(TaskSearchState {
                     query: String::new(),
-                    matches: self.get_all_task_matches(""),
+                    matches: self.task_matches(""),
                     selected: 0,
                 });
             }
@@ -7522,8 +7622,95 @@ impl App {
         self.state.file_search = None;
     }
 
+    /// The whole board, archived rows excluded and no repo filter applied —
+    /// what archiving reads to find an epic's children or a child's epic.
+    fn unfiltered_board_tasks(&self) -> Vec<Task> {
+        self.state
+            .db
+            .as_ref()
+            .and_then(|db| db.get_board_tasks().ok())
+            .unwrap_or_else(|| self.state.board.tasks.clone())
+    }
+
+    /// `x` on a Done card: archive it (an epic with its children), after a
+    /// confirmation. A Done child of an open epic is refused with the reason.
+    fn archive_selected_task(&mut self, task: &Task) {
+        let board = self.unfiltered_board_tasks();
+        match crate::db::archive_selection(&board, &task.id) {
+            Ok(ids) => {
+                let label = match ids.len() - 1 {
+                    0 => format!("\"{}\"", task.title),
+                    1 => format!("\"{}\" and its 1 child task", task.title),
+                    n => format!("\"{}\" and its {n} child tasks", task.title),
+                };
+                self.state.archive_confirm_popup = Some(ArchiveConfirmPopup { ids, label });
+            }
+            Err(reason) => {
+                self.state.warning_message = Some((reason, Instant::now()));
+            }
+        }
+    }
+
+    /// `X` in the Done column: archive every Done card shown (all lanes),
+    /// skipping Done children of open epics. Elsewhere it does nothing.
+    fn archive_all_done(&mut self) -> Result<()> {
+        let done_column = TaskStatus::columns()
+            .iter()
+            .position(|s| *s == TaskStatus::Done);
+        if Some(self.state.board.selected_column) != done_column {
+            return Ok(());
+        }
+        let board = self.unfiltered_board_tasks();
+        let candidates: Vec<String> = self
+            .state
+            .board
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .map(|t| t.id.clone())
+            .collect();
+        let ids = crate::db::archive_all(&board, candidates.iter().map(String::as_str));
+        if ids.is_empty() {
+            self.state.warning_message =
+                Some(("Nothing to archive".to_string(), Instant::now()));
+            return Ok(());
+        }
+        let label = match ids.len() {
+            1 => "1 Done task".to_string(),
+            n => format!("{n} Done tasks"),
+        };
+        self.state.archive_confirm_popup = Some(ArchiveConfirmPopup { ids, label });
+        Ok(())
+    }
+
+    /// Archive rows: a DB flag only. A Done task's worktree and window are
+    /// already gone, so nothing on disk is touched.
+    fn perform_archive(&mut self, ids: &[String]) -> Result<()> {
+        let Some(db) = self.state.db.as_mut() else {
+            return Ok(());
+        };
+        let archived = db.archive_tasks(ids)?;
+        for id in ids {
+            self.state.stuck_task_notified.remove(id);
+            self.state.stuck_task_idle_since.remove(id);
+            self.state.phase_status_cache.remove(id);
+            self.state.pane_content_hashes.remove(id);
+            self.state.merge_conflict_checked.remove(id);
+        }
+        let message = match archived {
+            1 => "Archived 1 task".to_string(),
+            n => format!("Archived {n} tasks"),
+        };
+        self.state.warning_message = Some((message, Instant::now()));
+        self.refresh_tasks()
+    }
+
     fn delete_selected_task(&mut self) -> Result<()> {
         if let Some(task) = self.state.board.selected_task().cloned() {
+            if task.status == TaskStatus::Done {
+                self.archive_selected_task(&task);
+                return Ok(());
+            }
             // Show confirmation popup
             let child_count = self
                 .state
@@ -8691,7 +8878,7 @@ impl App {
         let Some(db) = self.state.db.as_ref() else {
             return Ok(());
         };
-        let tasks = db.get_all_tasks().unwrap_or_default();
+        let tasks = db.get_board_tasks().unwrap_or_default();
         if tasks.is_empty() {
             self.state.warning_message = Some((
                 "No tasks to show in the dependency view".to_string(),
@@ -10841,7 +11028,7 @@ impl App {
             tracing::warn!(error = %e, "Failed to close finished epics");
         }
         if let Some(db) = &self.state.db {
-            let mut tasks = db.get_all_tasks()?;
+            let mut tasks = db.get_board_tasks()?;
             // Narrowing happens before `set_tasks`, so lanes, columns and the
             // cursor are derived from what is shown and need no filter of their
             // own.
@@ -13617,6 +13804,42 @@ fn fuzzy_find_files(
         .take(max_results)
         .map(|(path, _)| path)
         .collect()
+}
+
+/// The shortest query that is matched as an id prefix. Shorter, almost any
+/// query would match some id's first characters.
+const MIN_ID_PREFIX: usize = 4;
+
+/// How well `query` matches `task`, and which part matched; `None` when
+/// nothing does. Higher is better, ranked in tiers:
+///
+/// 1. an id prefix (at least `MIN_ID_PREFIX` characters) — an id pasted from
+///    MCP output or a log names one task exactly;
+/// 2. the title, by `fuzzy_score`;
+/// 3. a substring of the description. Not fuzzy: a subsequence across a long
+///    description matches almost any query.
+///
+/// An empty query matches every task equally.
+fn task_match_score(task: &Task, query: &str) -> Option<(i32, TaskMatchVia)> {
+    const ID_TIER: i32 = 2_000_000;
+    const TITLE_TIER: i32 = 1_000_000;
+    const DESCRIPTION_SCORE: i32 = 1;
+
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Some((1, TaskMatchVia::Title));
+    }
+    if query.chars().count() >= MIN_ID_PREFIX && task.id.to_lowercase().starts_with(&query) {
+        return Some((ID_TIER, TaskMatchVia::Id));
+    }
+    let title = fuzzy_score(&task.title.to_lowercase(), &query);
+    if title > 0 {
+        return Some((TITLE_TIER + title, TaskMatchVia::Title));
+    }
+    task.description
+        .as_deref()
+        .filter(|d| d.to_lowercase().contains(&query))
+        .map(|_| (DESCRIPTION_SCORE, TaskMatchVia::Description))
 }
 
 /// Calculate fuzzy match score (higher is better, 0 means no match)

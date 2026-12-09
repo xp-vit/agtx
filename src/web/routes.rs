@@ -342,7 +342,7 @@ async fn tasks(
         state.note_board_watched(&path.to_string_lossy());
     }
     let all = db
-        .get_all_tasks()
+        .get_board_tasks()
         .map_err(|e| ApiError::Internal(format!("listing tasks: {e}")))?;
 
     // One query for the whole board rather than one per card: the board is the
