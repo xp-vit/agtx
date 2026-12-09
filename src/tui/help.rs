@@ -45,6 +45,14 @@ pub const HELP: &[HelpSection] = &[
         ],
     },
     HelpSection {
+        title: "Epics",
+        entries: &[
+            e("R", "Research an epic, in place"),
+            e("s", "Split an epic into child tasks"),
+            e("z", "Collapse or expand an epic's lane"),
+        ],
+    },
+    HelpSection {
         title: "Project",
         entries: &[
             e(",", "Configuration"),
@@ -78,6 +86,11 @@ pub const HELP: &[HelpSection] = &[
             e("#  @", "Insert a file path"),
             e("/", "Insert a skill command"),
             e("!", "Reference another task, creating a dependency"),
+            e(
+                "hold Space",
+                "Dictate into the title or prompt (voice.enabled)",
+            ),
+            e("C-r", "Start / stop dictation without holding Space"),
         ],
     },
     HelpSection {

@@ -3,8 +3,8 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 
 use super::models::{
-    MobileDevice, Notification, NotificationKind, PhaseStatus, Project, Task, TaskRuntime,
-    TaskStatus, TransitionRequest,
+    MobileDevice, Notification, NotificationKind, PhaseStatus, Project, Task, TaskKind,
+    TaskRuntime, TaskStatus, TransitionRequest,
 };
 
 /// Database wrapper for SQLite operations
@@ -51,9 +51,7 @@ impl Database {
         // Migration: if the new-hash DB doesn't exist, check for an old-hash DB and rename it
         if !db_path.exists() {
             let old_hash = Self::hash_path_legacy(&path_str);
-            let old_db_path = config_dir
-                .join("projects")
-                .join(format!("{}.db", old_hash));
+            let old_db_path = config_dir.join("projects").join(format!("{}.db", old_hash));
             if old_db_path.exists() {
                 let _ = std::fs::rename(&old_db_path, &db_path);
             }
@@ -212,6 +210,20 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE tasks ADD COLUMN base_agent TEXT", []);
+        let _ = self.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'",
+            [],
+        );
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN parent_id TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN repo_path TEXT", []);
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)",
+            [],
+        );
         // A task that has never had a session has never been switched, so its
         // `agent` is still the pick it was created with. Any other row's `agent`
         // may be a per-phase override's, and is left to the configured default.
@@ -364,8 +376,8 @@ impl Database {
     pub fn create_task(&self, task: &Task) -> Result<()> {
         self.conn.execute(
             r#"
-            INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             "#,
             params![
                 task.id,
@@ -388,6 +400,9 @@ impl Database {
                 task.updated_at.to_rfc3339(),
                 task.phase_entered_at.map(|t| t.to_rfc3339()),
                 task.base_agent,
+                task.kind.as_str(),
+                task.parent_id,
+                task.repo_path,
             ],
         )?;
         Ok(())
@@ -398,8 +413,8 @@ impl Database {
         for task in tasks {
             tx.execute(
                 r#"
-                INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                 "#,
                 params![
                     task.id,
@@ -422,6 +437,9 @@ impl Database {
                     task.updated_at.to_rfc3339(),
                     task.phase_entered_at.map(|t| t.to_rfc3339()),
                     task.base_agent,
+                    task.kind.as_str(),
+                    task.parent_id,
+                    task.repo_path,
                 ],
             )?;
         }
@@ -457,7 +475,10 @@ impl Database {
                 base_branch = ?15,
                 updated_at = ?16,
                 phase_entered_at = CASE WHEN status != ?4 THEN ?17 ELSE phase_entered_at END,
-                base_agent = ?18
+                base_agent = ?18,
+                kind = ?19,
+                parent_id = ?20,
+                repo_path = ?21
             WHERE id = ?1
             "#,
             params![
@@ -479,6 +500,9 @@ impl Database {
                 task.updated_at.to_rfc3339(),
                 chrono::Utc::now().to_rfc3339(),
                 task.base_agent,
+                task.kind.as_str(),
+                task.parent_id,
+                task.repo_path,
             ],
         )?;
         Ok(())
@@ -516,6 +540,14 @@ impl Database {
                 .flatten()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&chrono::Utc)),
+            kind: row
+                .get::<_, Option<String>>("kind")
+                .ok()
+                .flatten()
+                .map(|k| TaskKind::from_str(&k))
+                .unwrap_or_default(),
+            parent_id: row.get("parent_id").ok().flatten(),
+            repo_path: row.get("repo_path").ok().flatten(),
             created_at: chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>("created_at")?)
                 .map(|dt| dt.with_timezone(&chrono::Utc))
                 .unwrap_or_else(|_| chrono::Utc::now()),
@@ -537,9 +569,13 @@ impl Database {
     /// `agtx hook --worktree` identity form (opencode), which knows the worktree
     /// but not the task.
     pub fn get_task_by_worktree(&self, worktree_path: &str) -> Result<Option<Task>> {
-        let mut stmt = self.conn.prepare("SELECT * FROM tasks WHERE worktree_path = ?1")?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM tasks WHERE worktree_path = ?1")?;
 
-        let task = stmt.query_row(params![worktree_path], Self::task_from_row).ok();
+        let task = stmt
+            .query_row(params![worktree_path], Self::task_from_row)
+            .ok();
 
         Ok(task)
     }
@@ -570,7 +606,32 @@ impl Database {
         Ok(tasks)
     }
 
+    /// An epic's children, oldest first.
+    pub fn get_children(&self, epic_id: &str) -> Result<Vec<Task>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM tasks WHERE parent_id = ?1 ORDER BY created_at")?;
+
+        let tasks = stmt
+            .query_map(params![epic_id], Self::task_from_row)?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        Ok(tasks)
+    }
+
+    /// Detaches every child from `epic_id`, so deleting the epic keeps them as
+    /// plain tasks rather than leaving them pointing at a missing parent.
+    pub fn detach_children(&self, epic_id: &str) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET parent_id = NULL WHERE parent_id = ?1",
+            params![epic_id],
+        )?;
+        Ok(n)
+    }
+
     /// Check whether all referenced_tasks (dependencies) are in Review or Done.
+    /// Reads `referenced_tasks` only: a task's parent epic is not a dependency.
     /// Returns true if the task has no dependencies or all deps are satisfied.
     pub fn deps_satisfied(&self, task: &Task) -> bool {
         let refs_str = match &task.referenced_tasks {

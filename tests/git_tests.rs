@@ -1030,7 +1030,10 @@ fn a_repo_with_no_commits_gets_one_so_a_worktree_can_be_cut() {
 
     let branch = git::detect_main_branch(repo).expect("should recover, not fail");
     assert!(!branch.is_empty());
-    assert_ne!(branch, "HEAD", "the literal rev-parse output is not a branch");
+    assert_ne!(
+        branch, "HEAD",
+        "the literal rev-parse output is not a branch"
+    );
 
     // The repo now has exactly one commit, and a worktree can be cut from it.
     let log = Command::new("git")

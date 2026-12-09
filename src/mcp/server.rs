@@ -15,7 +15,7 @@ use super::board_watch::{BoardView, TaskMark};
 use crate::agent::hook_status::{AgentHookStatus, HookState};
 use crate::config::{GlobalConfig, ProjectConfig};
 use crate::core::actions::CallerKind;
-use crate::db::{Database, Task, TaskStatus, TransitionRequest};
+use crate::db::{Database, Task, TaskKind, TaskStatus, TransitionRequest};
 
 /// Whether the MCP server is bound to a specific project or serves all projects globally.
 #[derive(Debug, Clone)]
@@ -191,6 +191,21 @@ pub struct CreateTaskParams {
         description = "Base branch to create the worktree from (e.g. another task's branch for stacked PRs). Defaults to project's main branch."
     )]
     pub base_branch: Option<String>,
+    /// `task` (default) or `epic`.
+    #[schemars(
+        description = "\"task\" (default) or \"epic\". An epic is researched and then split into child tasks; it never enters Planning/Running/Review and closes itself once every child is Done."
+    )]
+    pub kind: Option<String>,
+    /// The epic this task belongs to.
+    #[schemars(
+        description = "ID of the epic this task belongs to (an open epic). Not a dependency — use referenced_tasks for ordering. An epic cannot have a parent."
+    )]
+    pub parent_id: Option<String>,
+    /// The workspace repository the task runs in.
+    #[schemars(
+        description = "Workspace boards only: the repository this task runs in (a path or name from list_repos). Required for a task, optional for an epic; must be omitted on a single-repo project."
+    )]
+    pub repo: Option<String>,
     /// Project ID (required in global mode — call list_projects first to get IDs).
     #[schemars(
         description = "Project ID. Required in global mode. Call list_projects first to get project IDs."
@@ -219,6 +234,21 @@ pub struct BatchTask {
         description = "Base branch to create the worktree from (e.g. another task's branch for stacked PRs). Defaults to project's main branch."
     )]
     pub base_branch: Option<String>,
+    /// IDs of existing tasks this task depends on
+    #[schemars(
+        description = "IDs of existing tasks this task depends on (e.g. an epic's existing children). Combined with depends_on."
+    )]
+    pub depends_on_ids: Option<Vec<String>>,
+    /// The epic this task belongs to (overrides the batch-level parent_id)
+    #[schemars(
+        description = "ID of the epic this task belongs to. Overrides the batch-level parent_id."
+    )]
+    pub parent_id: Option<String>,
+    /// The workspace repository the task runs in (overrides the batch-level repo).
+    #[schemars(
+        description = "Workspace boards only: the repository this task runs in (from list_repos). Overrides the batch-level repo; defaults to the parent epic's repo."
+    )]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -228,6 +258,16 @@ pub struct CreateTasksBatchParams {
         description = "Array of tasks to create. Use depends_on with 0-based indices to wire dependencies between them."
     )]
     pub tasks: Vec<BatchTask>,
+    /// The epic every task in the batch belongs to
+    #[schemars(
+        description = "ID of the epic every task in this batch belongs to (an open epic). Used by an epic split."
+    )]
+    pub parent_id: Option<String>,
+    /// Default repository for every task in the batch.
+    #[schemars(
+        description = "Workspace boards only: the repository for every task in the batch that does not name its own."
+    )]
+    pub repo: Option<String>,
     /// Project ID (required in global mode — call list_projects first to get IDs).
     #[schemars(
         description = "Project ID. Required in global mode. Call list_projects first to get project IDs."
@@ -259,6 +299,16 @@ pub struct UpdateTaskParams {
         description = "Base branch to create the worktree from (e.g. another task's branch for stacked PRs)"
     )]
     pub base_branch: Option<String>,
+    /// New parent epic (if provided); an empty string detaches the task
+    #[schemars(
+        description = "ID of the epic this task belongs to (an open epic); an empty string detaches it from its epic"
+    )]
+    pub parent_id: Option<String>,
+    /// New repository (workspace boards only); an empty string clears it (epics only).
+    #[schemars(
+        description = "Workspace boards only: the repository this task runs in (from list_repos). An empty string clears it, which only an epic may do. Not once the task has a worktree."
+    )]
+    pub repo: Option<String>,
     /// Project ID (required in global mode — call list_projects first to get IDs).
     #[schemars(
         description = "Project ID. Required in global mode. Call list_projects first to get project IDs."
@@ -276,6 +326,36 @@ pub struct DeleteTaskParams {
         description = "Project ID. Required in global mode. Call list_projects first to get project IDs."
     )]
     pub project_id: Option<String>,
+}
+
+/// Checks that `parent_id` names an epic a task may be filed under: one that
+/// exists, is an epic, and is not Done.
+fn validate_parent_epic(db: &Database, parent_id: &str) -> Result<(), String> {
+    match db.get_task(parent_id) {
+        Ok(Some(p)) if !p.is_epic() => Err(format!(
+            "Error: parent {} is not an epic ('{}')",
+            parent_id, p.title
+        )),
+        Ok(Some(p)) if p.status == TaskStatus::Done => Err(format!(
+            "Error: epic '{}' is closed — every child is Done",
+            p.title
+        )),
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(format!("Error: parent epic not found: {}", parent_id)),
+        Err(e) => Err(format!("Error checking parent epic: {}", e)),
+    }
+}
+
+/// Parses a `kind` parameter: `task` (the default) or `epic`.
+fn parse_kind(kind: Option<&str>) -> Result<TaskKind, String> {
+    match kind.map(str::trim) {
+        None | Some("") | Some("task") => Ok(TaskKind::Task),
+        Some("epic") => Ok(TaskKind::Epic),
+        Some(other) => Err(format!(
+            "Error: unknown kind {:?}; use \"task\" or \"epic\"",
+            other
+        )),
+    }
 }
 
 // === Response types ===
@@ -298,6 +378,20 @@ struct ProjectSummary {
 struct TaskSummary {
     id: String,
     title: String,
+    /// `task` or `epic`.
+    kind: String,
+    /// The epic this task belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
+    /// The workspace repository the task runs in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    /// An epic's derived state: backlog, researching, tracking or done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epic_state: Option<String>,
+    /// An epic's children: how many are Done of how many.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<crate::db::EpicProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     status: String,
@@ -359,6 +453,26 @@ struct EffectiveConfig {
     workflow_plugin: Option<String>,
     agent_hooks: bool,
     github_url: Option<String>,
+    /// This board is a workspace: each task runs in one of `repos`.
+    workspace: bool,
+    /// A workspace's repositories, as paths relative to it. Empty otherwise.
+    repos: Vec<String>,
+}
+
+/// One repository of a workspace, as `list_repos` reports it.
+#[derive(Serialize)]
+struct RepoSummary {
+    /// Display name — the directory's own name.
+    name: String,
+    /// Path relative to the workspace: what `repo` takes and a task stores.
+    path: String,
+    /// Absolute path.
+    root: String,
+    /// Base branch worktrees are cut from; empty means auto-detect.
+    base_branch: String,
+    /// Whether the repository's own `.agtx/config.toml` is trusted (its
+    /// scripts and `copy_files` run).
+    trusted: bool,
 }
 
 /// The board, plus the one fact that says whether any of it is live.
@@ -450,6 +564,23 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 struct TaskDetail {
     id: String,
     title: String,
+    /// `task` or `epic`.
+    kind: String,
+    /// The epic this task belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
+    /// The workspace repository the task runs in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    /// An epic's derived state: backlog, researching, tracking or done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epic_state: Option<String>,
+    /// An epic's progress: children Done of children total.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<crate::db::EpicProgress>,
+    /// An epic's children, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<ChildTask>,
     description: Option<String>,
     status: String,
     agent: String,
@@ -494,6 +625,13 @@ struct TaskDetail {
     /// Whether a TUI is running for this project. When false, `phase_status` is
     /// frozen rather than current, and no queued transition will execute.
     tui_connected: bool,
+}
+
+#[derive(Serialize)]
+struct ChildTask {
+    id: String,
+    title: String,
+    status: String,
 }
 
 #[derive(Serialize)]
@@ -651,10 +789,31 @@ impl AgtxMcpServer {
     ) -> Vec<(TaskSummary, TaskMark)> {
         let runtime = db.list_task_runtime().unwrap_or_default();
         let now = chrono::Utc::now().timestamp();
+        let epic_info: std::collections::HashMap<String, (String, crate::db::EpicProgress)> =
+            tasks
+                .iter()
+                .filter(|t| t.is_epic())
+                .map(|e| {
+                    let children: Vec<&Task> = tasks
+                        .iter()
+                        .filter(|c| c.parent_id.as_deref() == Some(e.id.as_str()))
+                        .collect();
+                    let state =
+                        crate::db::epic_state(e, &children, e.session_name.is_some());
+                    (
+                        e.id.clone(),
+                        (state.as_str().to_string(), crate::db::EpicProgress::of(&children)),
+                    )
+                })
+                .collect();
         tasks
             .into_iter()
             .map(|t| {
                 let deps_satisfied = db.deps_satisfied(&t);
+                let (epic_state, children) = match epic_info.get(&t.id) {
+                    Some((state, progress)) => (Some(state.clone()), Some(*progress)),
+                    None => (None, None),
+                };
                 let (phase_status, phase_age_secs) =
                     Self::runtime_fields(runtime.iter().find(|r| r.task_id == t.id), t.status);
                 let hook = t.worktree_path.as_ref().and_then(|wt| {
@@ -666,10 +825,16 @@ impl AgtxMcpServer {
                     turn_ts: Self::turn_ts(hook.as_ref()),
                     deps_satisfied,
                     escalation_note: t.escalation_note.clone(),
+                    epic: t.is_epic(),
                 };
                 let summary = TaskSummary {
                     phase_status,
                     phase_age_secs,
+                    kind: t.kind.as_str().to_string(),
+                    parent_id: t.parent_id,
+                    repo: t.repo_path,
+                    epic_state,
+                    children,
                     id: t.id,
                     title: t.title,
                     description: t.description.filter(|_| include_description),
@@ -804,7 +969,10 @@ impl AgtxMcpServer {
         let key = path.to_string_lossy().to_string();
         {
             let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
-            if watched.get(&key).is_some_and(|at| at.elapsed() < NOTE_INTERVAL) {
+            if watched
+                .get(&key)
+                .is_some_and(|at| at.elapsed() < NOTE_INTERVAL)
+            {
                 return;
             }
             watched.insert(key.clone(), Instant::now());
@@ -869,6 +1037,12 @@ impl AgtxMcpServer {
                 }
             }
         }
+    }
+
+    /// The workspace the project is, or `None` for a single-repo project.
+    fn workspace_for(&self, project_id: Option<&str>) -> Option<crate::workspace::Workspace> {
+        let path = self.resolve_project_path(project_id).ok()?;
+        crate::workspace::Workspace::load(&path)
     }
 
     /// Open a project DB, resolving the path via `resolve_project_path`.
@@ -958,6 +1132,7 @@ impl AgtxMcpServer {
         let global = GlobalConfig::load().unwrap_or_default();
         let project = ProjectConfig::load(&project_path).unwrap_or_default();
         let merged = crate::config::MergedConfig::merge(&global, &project);
+        let workspace = crate::workspace::Workspace::load(&project_path);
 
         let project_config_path = project_path.join(".agtx").join("config.toml");
         let cfg = EffectiveConfig {
@@ -983,8 +1158,50 @@ impl AgtxMcpServer {
             workflow_plugin: merged.workflow_plugin,
             agent_hooks: merged.agent_hooks,
             github_url: merged.github_url,
+            workspace: workspace.is_some(),
+            repos: workspace
+                .map(|w| w.repos.into_iter().map(|r| r.rel).collect())
+                .unwrap_or_default(),
         };
-        serde_json::to_string_pretty(&cfg)
+        serde_json::to_string_pretty(&cfg).unwrap_or_else(|e| format!("Error serializing: {}", e))
+    }
+
+    #[tool(
+        description = "List a workspace board's git repositories — what create_task / create_tasks_batch / update_task take as repo. A workspace is one board over several repositories; on a single-repo project this returns an empty list. In global mode, project_id is required — call list_projects first."
+    )]
+    fn list_repos(&self, Parameters(params): Parameters<GetConfigParams>) -> String {
+        tracing::info!(tool = "list_repos", project_id = ?params.project_id, "MCP tool called");
+        let project_path = match self.resolve_project_path(params.project_id.as_deref()) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let repos: Vec<RepoSummary> = match crate::workspace::Workspace::load(&project_path) {
+            None => Vec::new(),
+            Some(ws) => {
+                let global = GlobalConfig::load().unwrap_or_default();
+                let project = ProjectConfig::load(&project_path).unwrap_or_default();
+                let merged = crate::config::MergedConfig::merge(&global, &project);
+                ws.repos
+                    .into_iter()
+                    .map(|r| {
+                        let settings = crate::workspace::RepoSettings::load(
+                            &project_path,
+                            Some(&r.rel),
+                            &merged,
+                            false,
+                        );
+                        RepoSummary {
+                            name: r.name,
+                            root: r.root.to_string_lossy().to_string(),
+                            path: r.rel,
+                            base_branch: settings.base_branch,
+                            trusted: settings.trusted,
+                        }
+                    })
+                    .collect()
+            }
+        };
+        serde_json::to_string_pretty(&repos)
             .unwrap_or_else(|e| format!("Error serializing: {}", e))
     }
 
@@ -1083,7 +1300,8 @@ impl AgtxMcpServer {
                     });
                     let blocked_reason = hook.as_ref().and_then(|h| h.message.clone());
                     let runtime = db.get_task_runtime(&params.task_id).ok().flatten();
-                    let (phase_status, phase_age_secs) = Self::runtime_fields(runtime.as_ref(), t.status);
+                    let (phase_status, phase_age_secs) =
+                        Self::runtime_fields(runtime.as_ref(), t.status);
                     let tui_connected = self.tui_connected(params.project_id.as_deref());
                     let mark = TaskMark {
                         status: t.status,
@@ -1091,6 +1309,7 @@ impl AgtxMcpServer {
                         turn_ts: Self::turn_ts(hook.as_ref()),
                         deps_satisfied: deps_ok,
                         escalation_note: t.escalation_note.clone(),
+                        epic: t.is_epic(),
                     };
                     self.remember_seen(
                         params.project_id.as_deref(),
@@ -1098,10 +1317,42 @@ impl AgtxMcpServer {
                         tui_connected,
                     );
 
+                    let child_tasks = if t.is_epic() {
+                        db.get_children(&t.id).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let (epic_state, progress) = if t.is_epic() {
+                        let refs: Vec<&Task> = child_tasks.iter().collect();
+                        (
+                            Some(
+                                crate::db::epic_state(&t, &refs, t.session_name.is_some())
+                                    .as_str()
+                                    .to_string(),
+                            ),
+                            Some(crate::db::EpicProgress::of(&refs)),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let children = child_tasks
+                        .into_iter()
+                        .map(|c| ChildTask {
+                            id: c.id,
+                            title: c.title,
+                            status: c.status.as_str().to_string(),
+                        })
+                        .collect();
                     let detail = TaskDetail {
                         phase_status,
                         phase_age_secs,
                         tui_connected,
+                        kind: t.kind.as_str().to_string(),
+                        parent_id: t.parent_id.clone(),
+                        repo: t.repo_path.clone(),
+                        epic_state,
+                        progress,
+                        children,
                         id: t.id,
                         title: t.title,
                         description: t.description,
@@ -1284,8 +1535,12 @@ impl AgtxMcpServer {
             Ok(p) => p,
             Err(e) => return e,
         };
+        // A workspace board is not a repository: each task's branch is checked
+        // against the main branch of its own repository instead.
+        let workspace = crate::workspace::Workspace::load(&project_path);
         let main_branch = match crate::git::detect_main_branch(&project_path) {
             Ok(b) => b,
+            Err(_) if workspace.is_some() => String::new(),
             Err(e) => return format!("Failed to detect main branch: {}", e),
         };
 
@@ -1324,7 +1579,28 @@ impl AgtxMcpServer {
                     }
                 };
 
-                match crate::git::check_merge_conflicts(&project_path, &main_branch, &branch) {
+                let repo_root = crate::workspace::task_repo_root(
+                    &project_path,
+                    t.repo_path.as_deref().filter(|_| workspace.is_some()),
+                );
+                let main_branch = if repo_root == project_path {
+                    main_branch.clone()
+                } else {
+                    match crate::git::detect_main_branch(&repo_root) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            return ConflictCheckResult {
+                                task_id: t.id,
+                                title: t.title,
+                                branch_name: Some(branch),
+                                has_conflicts: false,
+                                conflicting_files: vec![],
+                                error: Some(format!("Failed to detect main branch: {}", e)),
+                            }
+                        }
+                    }
+                };
+                match crate::git::check_merge_conflicts(&repo_root, &main_branch, &branch) {
                     Ok((has_conflicts, files)) => ConflictCheckResult {
                         task_id: t.id,
                         title: t.title,
@@ -1504,7 +1780,7 @@ impl AgtxMcpServer {
     }
 
     #[tool(
-        description = "Create a new task in the Backlog column. Returns the created task's ID. Use create_tasks_batch for multiple tasks with dependencies. In global mode, project_id is required — call list_projects first."
+        description = "Create a new task in the Backlog column. Returns the created task's ID. Set kind: \"epic\" to create an epic (researched, then split into child tasks with create_tasks_batch parent_id), or parent_id to file a task under an existing epic. Use create_tasks_batch for multiple tasks with dependencies. In global mode, project_id is required — call list_projects first."
     )]
     fn create_task(&self, Parameters(params): Parameters<CreateTaskParams>) -> String {
         tracing::info!(tool = "create_task", title = %params.title, "MCP tool called");
@@ -1528,9 +1804,49 @@ impl AgtxMcpServer {
             }
         }
 
+        let kind = match parse_kind(params.kind.as_deref()) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
+        let parent_id = params.parent_id.filter(|p| !p.trim().is_empty());
+        if let Some(ref parent) = parent_id {
+            if kind == TaskKind::Epic {
+                return "Error: an epic cannot have a parent epic".to_string();
+            }
+            if let Err(e) = validate_parent_epic(&db, parent) {
+                return e;
+            }
+        }
+
+        let workspace = self.workspace_for(params.project_id.as_deref());
+        // A task filed under an epic defaults to the epic's repository.
+        let repo_given = params.repo.clone().or_else(|| {
+            parent_id
+                .as_deref()
+                .and_then(|p| db.get_task(p).ok().flatten())
+                .and_then(|epic| epic.repo_path)
+                .filter(|_| workspace.is_some())
+        });
+        let repo_path = match crate::workspace::resolve_task_repo(
+            workspace.as_ref(),
+            repo_given.as_deref(),
+            kind == TaskKind::Epic,
+        ) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+
         let mut task = Task::new(&params.title, &default_agent, &project_name);
         task.description = params.description;
-        task.plugin = params.plugin.or(default_plugin);
+        task.kind = kind;
+        task.parent_id = parent_id;
+        task.repo_path = repo_path;
+        // An epic always runs the built-in flow.
+        task.plugin = if kind == TaskKind::Epic {
+            Some(crate::core::actions::EPIC_PLUGIN.to_string())
+        } else {
+            params.plugin.or(default_plugin)
+        };
         task.referenced_tasks = params.referenced_tasks;
         task.base_branch = params.base_branch;
 
@@ -1549,7 +1865,7 @@ impl AgtxMcpServer {
     }
 
     #[tool(
-        description = "Create multiple tasks at once with index-based dependency wiring. Each task's depends_on field uses 0-based indices into the tasks array (no forward references). Returns all created task IDs. In global mode, project_id is required — call list_projects first."
+        description = "Create multiple tasks at once with index-based dependency wiring. Each task's depends_on field uses 0-based indices into the tasks array (no forward references); depends_on_ids names existing tasks. parent_id (batch-level, or per task) files the tasks under an epic — this is how an epic is split. Returns all created task IDs. In global mode, project_id is required — call list_projects first."
     )]
     fn create_tasks_batch(&self, Parameters(params): Parameters<CreateTasksBatchParams>) -> String {
         tracing::info!(
@@ -1590,27 +1906,94 @@ impl AgtxMcpServer {
             Err(e) => return e,
         };
 
+        // Validate parent epics and ids of existing dependencies
+        let batch_parent = params.parent_id.clone().filter(|p| !p.trim().is_empty());
+        for (i, batch_task) in params.tasks.iter().enumerate() {
+            let parent = batch_task
+                .parent_id
+                .clone()
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| batch_parent.clone());
+            if let Some(ref parent) = parent {
+                if let Err(e) = validate_parent_epic(&db, parent) {
+                    return format!("task[{}] '{}': {}", i, batch_task.title, e);
+                }
+            }
+            for dep_id in batch_task.depends_on_ids.iter().flatten() {
+                match db.get_task(dep_id) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return format!(
+                            "Error: task[{}] '{}' depends on a task that does not exist: {}",
+                            i, batch_task.title, dep_id
+                        )
+                    }
+                    Err(e) => return format!("Error checking depends_on_ids: {}", e),
+                }
+            }
+        }
+
+        // Each task's repository: its own, else the batch's, else its epic's.
+        let workspace = self.workspace_for(params.project_id.as_deref());
+        let mut repos: Vec<Option<String>> = Vec::with_capacity(params.tasks.len());
+        for (i, batch_task) in params.tasks.iter().enumerate() {
+            let parent = batch_task
+                .parent_id
+                .clone()
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| batch_parent.clone());
+            let given = batch_task
+                .repo
+                .clone()
+                .or_else(|| params.repo.clone())
+                .or_else(|| {
+                    parent
+                        .as_deref()
+                        .and_then(|p| db.get_task(p).ok().flatten())
+                        .and_then(|epic| epic.repo_path)
+                        .filter(|_| workspace.is_some())
+                });
+            match crate::workspace::resolve_task_repo(workspace.as_ref(), given.as_deref(), false)
+            {
+                Ok(r) => repos.push(r),
+                Err(e) => return format!("task[{}] '{}': {}", i, batch_task.title, e),
+            }
+        }
+
         let (default_agent, default_plugin) =
             self.config_defaults_for(params.project_id.as_deref());
         let project_name = self.project_name_for(params.project_id.as_deref());
 
         // Pass 2: Create all tasks, collect IDs
         let mut created_tasks: Vec<Task> = Vec::with_capacity(params.tasks.len());
-        for batch_task in &params.tasks {
+        for (batch_task, repo_path) in params.tasks.iter().zip(repos) {
             let mut task = Task::new(&batch_task.title, &default_agent, &project_name);
+            task.repo_path = repo_path;
             task.description = batch_task.description.clone();
             task.plugin = batch_task.plugin.clone().or_else(|| default_plugin.clone());
             task.base_branch = batch_task.base_branch.clone();
+            task.parent_id = batch_task
+                .parent_id
+                .clone()
+                .filter(|p| !p.trim().is_empty())
+                .or_else(|| batch_parent.clone());
             created_tasks.push(task);
         }
 
         // Pass 3: Resolve index-based deps to real task IDs
         for (i, batch_task) in params.tasks.iter().enumerate() {
-            if let Some(ref deps) = batch_task.depends_on {
-                let dep_ids: Vec<String> = deps
-                    .iter()
-                    .map(|&idx| created_tasks[idx].id.clone())
-                    .collect();
+            let mut dep_ids: Vec<String> = batch_task
+                .depends_on
+                .iter()
+                .flatten()
+                .map(|&idx| created_tasks[idx].id.clone())
+                .collect();
+            for id in batch_task.depends_on_ids.iter().flatten() {
+                if !dep_ids.contains(id) {
+                    dep_ids.push(id.clone());
+                }
+            }
+            if !dep_ids.is_empty() {
                 created_tasks[i].referenced_tasks = Some(dep_ids.join(","));
             }
         }
@@ -1692,6 +2075,43 @@ impl AgtxMcpServer {
             task.base_branch = Some(base_branch);
             updated_fields.push("base_branch".to_string());
         }
+        if let Some(parent) = params.parent_id {
+            let parent = parent.trim().to_string();
+            if parent.is_empty() {
+                task.parent_id = None;
+            } else {
+                if task.is_epic() {
+                    return "Error: an epic cannot have a parent epic".to_string();
+                }
+                if parent == task.id {
+                    return "Error: a task cannot be its own parent".to_string();
+                }
+                if let Err(e) = validate_parent_epic(&db, &parent) {
+                    return e;
+                }
+                task.parent_id = Some(parent);
+            }
+            updated_fields.push("parent_id".to_string());
+        }
+        if let Some(repo) = params.repo {
+            // A worktree already cut from one repository cannot move to another.
+            if task.worktree_path.is_some() || task.session_name.is_some() {
+                return format!(
+                    "Error: task '{}' already has a session; its repo can no longer change",
+                    task.title
+                );
+            }
+            let workspace = self.workspace_for(params.project_id.as_deref());
+            match crate::workspace::resolve_task_repo(
+                workspace.as_ref(),
+                Some(&repo),
+                task.is_epic(),
+            ) {
+                Ok(r) => task.repo_path = r,
+                Err(e) => return e,
+            }
+            updated_fields.push("repo".to_string());
+        }
 
         if updated_fields.is_empty() {
             return "No fields to update".to_string();
@@ -1735,6 +2155,12 @@ impl AgtxMcpServer {
             );
         }
 
+        // An epic's children outlive it, as plain tasks.
+        if task.is_epic() {
+            if let Err(e) = db.detach_children(&task.id) {
+                return format!("Error detaching the epic's children: {}", e);
+            }
+        }
         match db.delete_task(&params.task_id) {
             Ok(()) => {
                 let response = DeleteTaskResponse {
@@ -1874,4 +2300,43 @@ fn filtered_stdio() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
     });
 
     (rmcp_reader, rmcp_writer)
+}
+
+#[cfg(test)]
+mod epic_tests {
+    use super::*;
+
+    #[test]
+    fn kind_parses_task_and_epic_and_refuses_anything_else() {
+        assert_eq!(parse_kind(None).unwrap(), TaskKind::Task);
+        assert_eq!(parse_kind(Some("task")).unwrap(), TaskKind::Task);
+        assert_eq!(parse_kind(Some("epic")).unwrap(), TaskKind::Epic);
+        assert!(parse_kind(Some("story")).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "test-mocks")]
+    fn a_parent_must_be_an_open_epic() {
+        let db = Database::open_in_memory_project().unwrap();
+        let mut epic = Task::new("E", "claude", "p");
+        epic.kind = TaskKind::Epic;
+        let plain = Task::new("plain", "claude", "p");
+        let mut closed = Task::new("closed", "claude", "p");
+        closed.kind = TaskKind::Epic;
+        closed.status = TaskStatus::Done;
+        for t in [&epic, &plain, &closed] {
+            db.create_task(t).unwrap();
+        }
+
+        assert!(validate_parent_epic(&db, &epic.id).is_ok());
+        assert!(validate_parent_epic(&db, &plain.id)
+            .unwrap_err()
+            .contains("not an epic"));
+        assert!(validate_parent_epic(&db, &closed.id)
+            .unwrap_err()
+            .contains("closed"));
+        assert!(validate_parent_epic(&db, "missing")
+            .unwrap_err()
+            .contains("not found"));
+    }
 }

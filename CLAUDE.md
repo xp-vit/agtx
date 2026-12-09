@@ -57,6 +57,7 @@ src/
 │   ├── input.rs      # InputMode enum
 │   ├── serve_control.rs # The `W` overlay: run `agtx serve` as a child, manage devices
 │   ├── shell_popup.rs # Shell popup state, rendering, content trimming
+│   ├── task_resources.rs # Task lifecycle: worktree/window setup (SetupParams), cleanup, PR git work
 │   ├── text_input.rs # Shared line editor: buffer + byte caret, motion, deletion
 │   ├── wizard.rs     # Task create/edit wizard state
 │   └── *_tests.rs    # Unit tests included via #[path]
@@ -78,6 +79,8 @@ src/
 ├── web/              # `agtx serve` — the board over HTTP (feature = "serve")
 │   └── mod.rs, routes.rs, writes.rs, ws.rs, state.rs, auth.rs, assets.rs, qr.rs, tunnel.rs
 ├── update/{mod.rs, version.rs, check.rs, github.rs, release.rs, install.rs}
+├── voice/            # Wizard dictation: hold.rs (pure hold detector), recorder.rs, transcribe.rs
+├── workspace.rs      # Workspaces: one board over a folder of repos (discovery, RepoSettings)
 └── config/mod.rs     # GlobalConfig, ProjectConfig, MergedConfig, WorkflowPlugin, TrustStore
 
 web/                   # The mobile PWA — plain ES modules, no build step
@@ -89,7 +92,7 @@ skills/                # Plugin skill files — /agtx:* (Claude) or @agtx:* (Cod
 .claude-plugin/, .codex-plugin/, .mcp.json   # Plugin manifests + shared MCP config
 
 plugins/               # Bundled plugin configs (embedded at compile time)
-├── agtx/ (plugin.toml + skills: research, plan, execute, review, orchestrate, merge-conflicts)
+├── agtx/ (plugin.toml + skills: research, plan, execute, review, orchestrate, merge-conflicts, split)
 └── agtx-terse/, gsd/, spec-kit/, openspec/, bmad/, superpowers/,
     oh-my-claudecode/, agent-skills/, void/  (each plugin.toml)
 
@@ -273,10 +276,10 @@ Orchestrator → TUI: transition_requests table.  TUI → Orchestrator: notifica
 - MCP registered per-session and cleaned up on exit, selected by `McpConfigKind` in `build_orchestrator_command()` (src/agent/operations.rs): Claude via `claude mcp add-json --scope local` as **`agtx-orchestrator`** (not `agtx`, avoids config conflict); file-based agents (opencode, codex, gemini, cursor, grok, antigravity, pi) by merging the entry into their config file at the project root (e.g. `opencode.json`), backed up first and restored — or removed, if created — when the orchestrator exits (src/agent/mcp.rs); agents with no MCP (copilot) launch bare. Manages Planning/Running; the user triages Backlog/Research and handles merging. A coordinator, not a reviewer. Only "completed phase" notifications sent; on startup an existing session is reconnected with catch-up notifications (deduped via `peek_notifications`).
 
 **MCP tools**:
-- Discovery: `list_projects` (global mode only), `get_config` (global + project merged — the only way a caller learns `auto_trust`; carries both file paths).
+- Discovery: `list_projects` (global mode only), `get_config` (global + project merged — the only way a caller learns `auto_trust`; carries both file paths, `workspace`, `repos`), `list_repos` (a workspace's repos).
 - Read: `list_tasks`, `get_task` (includes `allowed_actions`), `wait_for_board_change`, `get_transition_status`, `check_conflicts`, `get_notifications`, `read_pane_content`. `list_tasks`/`get_task` carry `phase_status` + `phase_age_secs` + `tui_connected`. `list_tasks` returns `{tui_connected, tasks: [...]}`, omits descriptions unless `include_description` is set. `read_pane_content` returns a real tail (`pane_tail`) via `capture-pane -S -N`.
 - Write: `move_task` (queues a transition request; actions `research`, `move_forward`, `move_to_planning`, `move_to_running`, `move_to_review`, `move_to_done`, `move_to_done_and_merge`, `resume`, `escalate_to_user`), `send_to_task` (Planning/Running/Review, 4096-byte cap; bracketed paste + watched submit). `resume` runs the task round a whole execute cycle.
-- CRUD (Backlog only for update/delete): `create_task`, `create_tasks_batch` (max 50, index-based `depends_on`), `update_task`, `delete_task`.
+- CRUD (Backlog only for update/delete): `create_task` (`kind`, `parent_id`), `create_tasks_batch` (max 50, index-based `depends_on`, `depends_on_ids` for existing tasks, batch or per-task `parent_id`), `update_task` (`parent_id`, `""` detaches), `delete_task` (an epic's children are detached, not deleted). `list_tasks`/`get_task` carry `kind`, `parent_id`, and for an epic `epic_state` + progress (`get_task`: `children`). An epic never wakes `wait_for_board_change` except on reaching Done (`TaskMark::epic`).
 
 **Phase status (`task_runtime`)** — how a non-TUI process learns a phase's status; published only while someone is reading (`board_watch`, 10-min window), marked by the web server on a board request and the MCP server on `list_tasks`/`get_task` (throttled 30s). Not gated on `serve`. Read `phase_status` against `phase_age_secs`, never alone (large age = nothing watching). `phase_status` is the TUI's verdict (all agents, the only signal that can say `ready`/`exited`); `agent_state` is the agent's own report (hooks, 5 of 8). `tui_connected` reads `tui_heartbeat` via `Database::tui_is_live` (6s window) — without it a frozen row reads as live.
 
@@ -312,6 +315,15 @@ agent_hooks = true           # Write agent lifecycle-hook configs into worktrees
 auto_trust = false           # Answer agents' trust / bypass-permission prompts by reading the pane
 update_check = true          # Daily GitHub release check + header notice
 
+[voice]                      # VoiceConfig — global only, never in ProjectConfig
+enabled = false              # Hold Space / C-r in the wizard's title and prompt
+backend = "command"          # "command" (local program) | "http" (OpenAI-compatible)
+recorder = ""                # empty = first of pw-record, parecord, arecord, ffmpeg
+command = "whisper {wav} --model small.en --output_format txt --output_dir {dir} --verbose False"
+url = ""                     # http: /v1/audio/transcriptions endpoint
+model = ""                   # http: `model` form field
+api_key_env = ""             # http: NAME of the env var holding the bearer token
+
 [agents]                     # Per-phase agent overrides (PhaseAgentsConfig)
 research = "claude"
 planning = "claude"
@@ -340,6 +352,21 @@ Per-project overrides at `{project}/.agtx/config.toml` (`ProjectConfig`), merged
 | `workflow_plugin` | Active plugin for new tasks |
 | `branch_prefix` | Branch name prefix |
 | `skip_worktree` | Work directly in the project root |
+| `workspace` | `true`: this directory is a workspace board over the repos beneath it (see Workspaces) |
+| `repos` | A workspace's repos as relative paths (nesting allowed); unset = every direct child with a `.git` |
+
+### Workspaces
+A **workspace** is a directory whose `.agtx/config.toml` says `workspace = true`: one board (one DB, one tmux session, one plugin, one MCP server) over several git repos beneath it. `src/workspace.rs`.
+
+- **Declared, not inferred.** `is_workspace` reads the config; `is_board_root` = workspace **or** git repo, workspace checked first (a workspace may sit inside a repo). `agtx`, `mcp-serve <p>`, `serve`, dashboard `n` accept either.
+- **Discovery** — `discover_repos`: `repos = [...]` in listed order, each must resolve inside the workspace and be a git *toplevel* (`git::is_git_toplevel`) else skipped with a warning; unset → direct children with `.git`, sorted, hidden dirs skipped. Run at `App::new` / project switch / `refresh_projects` (`reload_workspace`), per request in MCP/web — never per tick.
+- **Two roots.** `Task::repo_path` (relative, `None` in a single-repo project) → `task_repo_root`. **Repo root**: `create_worktree`, `initialize_worktree`/`copy_files`, `remove_worktree`, `delete_branch`, merge (`merge_then_done`), PR create/state, `check_conflicts`, web diff/conflict base, `copy_back`, wizard `#`/`@` file search, a referenced task's `git diff`. **Board root**: DB, tmux session, plugin, `mcp-serve` target in every worktree, epic archive (`.agtx/archive/`). `App::task_repo_rel` honours `repo_path` only on a workspace board. `SetupParams { repo_root, board_root, mode: WorktreeMode, workspace }`.
+- **Guard** — in `WorktreeMode::Git` on a workspace board, `setup_task_worktree` refuses a `repo_root` that is the board root or not a git toplevel, before any git call (a missed call site would otherwise run git in the workspace dir, or a parent repo, and `create_initial_commit` there).
+- **Per-repo settings** — `RepoSettings::load`/`resolve`: a repo's own `.agtx/config.toml` overrides `base_branch`, `worktree_dir`, `branch_prefix`, `github_url`, `skip_worktree`, and — only when that repo is trusted (`TrustStore`, per canonical path; `agtx trust` run inside it) — `copy_files`/`init_script`/`cleanup_script`. Untrusted → those three are dropped (not inherited from the workspace). `--no-init-scripts` drops both scripts. Plugin and agents stay workspace-level. Untrusted repos are listed in one startup warning; per-repo trust never flips the global `no_init_scripts`. A single-repo task gets exactly the board's values.
+- **Tasks need a repo, epics may span.** Wizard **Repo** step (Title → Epic → Repo → Agent → Plugin → Prompt; offered on create and for a Backlog task with no session; "Workspace (no repo)" only for an epic; default: stored → parent epic's → sidebar filter → first). MCP `create_task`/`create_tasks_batch` (`repo`, batch default, falls back to the parent epic's) / `update_task` (`""` clears, epics only; refused once a session exists) validate through `resolve_task_repo`; `repo` on a non-workspace board is an error.
+- **Scratch epic** — an epic with no repo runs in `{workspace}/.agtx/epics/{slug}` (`WorktreeMode::Scratch`, plain dir, no git, no `initialize_worktree`) with `.agtx/repos.md` listing the repos; the research skill reads it. Cleanup archives `.agtx/` then `remove_dir_all` (`is_scratch_dir`, by location), never `delete_branch`.
+- **Board** — sidebar lists a workspace as a `◇` header row with indented repo rows (`ProjectKind::{Project, Workspace, Repo(rel)}`; repo rows are not in `index.db`). A repo row sets `AppState.repo_filter`; `refresh_tasks` narrows via `filter_tasks_by_repo` (keeps epics with a child in the repo) **before** `set_tasks`. Header shows `workspace › repo`; cards show the repo (dimmed) when unfiltered. Hidden tasks are not phase-polled while filtered.
+- **MCP** — `list_repos` (`name`, `path`, `root`, `base_branch`, `trusted`; empty off a workspace); `get_config` adds `workspace`, `repos`; `list_tasks`/`get_task` carry `repo`. Phone: `TaskCard.repo`, create takes `repo`.
 
 ### Project Trust
 `init_script`, `cleanup_script`, `copy_files` are stripped from an untrusted project's config at startup (`App::new`) with a warning banner. Trust is a **canonical path → SHA-256 of `.agtx/config.toml`** map in `TrustStore` (`trusted_projects.toml`); editing the config invalidates trust. A project with no `.agtx/config.toml` is trusted by default. An untrusted project also forces `flags.no_init_scripts = true`. Approve via the in-TUI popup (any key) or `agtx trust`.
@@ -400,6 +427,8 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `m` | Move task forward (advance workflow) |
 | `M` | Move Backlog task straight to Running |
 | `R` | Start research for a Backlog task (in place) |
+| `s` | Split a researched epic into child tasks (fresh session) |
+| `z` | Collapse / expand the selected epic's lane |
 | `r` | Resume: Review → Running, or Running → Planning |
 | `p` | Cyclic plugins only: Review → Planning (next phase) |
 | `/` | Search tasks (jumps to and opens task) |
@@ -409,7 +438,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `u` | Update agtx (only bound when a newer release was found) |
 | `W` | Serve the board to a phone: QR, pairing, paired devices |
 | `O` | Toggle orchestrator agent (experimental) |
-| `e` | Toggle project sidebar |
+| `e` | Toggle project sidebar (a workspace lists its repos beneath it; a repo row narrows the board to that repo) |
 | `q` | Quit |
 
 ### Dashboard Mode (`agtx -g`, or launched outside a git repo)
@@ -453,7 +482,7 @@ All three scroll rows are delegated to the agent when the pane has no tmux scrol
 | `Esc` | Cancel |
 
 ### Task Creation Wizard
-Flow: **Title → Agent → Plugin → Prompt**. Both middle steps are optional and drop out when there is nothing to choose (one installed agent, or one compatible plugin), so `steps()` is derived.
+Flow: **Title → Epic → Repo → Agent → Plugin → Prompt**. Repo appears only on a workspace board (see Workspaces). Agent and Plugin are optional and drop out when there is nothing to choose (one installed agent, or one compatible plugin), so `steps()` is derived. The **Epic** step (`No epic` / `This task is an epic` / an open epic) is offered on create, and on edit only for a Backlog task with no session that is not an epic with children; `o` inside an epic's lane preselects that epic. Choosing "This task is an epic" drops the Plugin step (epics run `agtx`).
 
 | Key | Action |
 |-----|--------|
@@ -465,6 +494,8 @@ Flow: **Title → Agent → Plugin → Prompt**. Both middle steps are optional 
 | `S-Tab` / `C-b` | Step back one step |
 | `C-s` | Save from any step |
 | `\` + Enter (or `C-j`, `Alt+Enter`) | Newline in the prompt |
+| hold `Space` | Dictate into the title / prompt (`voice.enabled`) |
+| `C-r` | Start / stop dictation without holding Space |
 
 `WizardState` (`src/tui/wizard.rs`) is the whole flow as one value (step, both text fields, both list picks, edited task id) — holding every field makes back-navigation work.
 
@@ -474,6 +505,15 @@ Flow: **Title → Agent → Plugin → Prompt**. Both middle steps are optional 
 - **`Enter` saves; a newline needs an escape**: `\`+Enter (documented), `Ctrl+J` (crossterm parses `0x0A` as `Ctrl+J` in raw mode), `Alt+Enter`. **`Shift+Enter` is deliberately not bound and agtx does not request the Kitty protocol** (a terminal sends bare CR for both unless negotiated; `supports_keyboard_enhancement()` blocks up to 2s). `Ctrl+J` overlaps the pickers' down-arrow and collides with `vim-tmux-navigator`.
 - **A chord is not text** — `TextInput::handle_edit_key` and all three dropdowns guard `Char(c)` on `!ctrl && !alt`. Under the Kitty protocol `Shift+Tab` arrives as `Tab`+`SHIFT`, not `BackTab` (both accepted).
 - `AppState.wizard: Option<WizardState>` **is** the input mode; `wizard_step()` is the one accessor. A refusal is never silent — `title_problem()` is the single source for `Enter` on the title step and `C-s` (empty / too long / duplicate); a failure walks back to the title step and renders the reason in the wizard body. The renderer is a real `Layout` (`draw_wizard`). The prompt step's `#`/`@`, `/`, `!` dropdowns are each their own handler (`handle_file_search_key`/`handle_skill_search_key`/`handle_task_ref_search_key`), each takes its state out, all commit/cancel through `splice_search_region`.
+
+### Voice Dictation
+`src/voice/` + thin glue in `app.rs` (`handle_voice_key`, `start_voice`/`finish_voice`/`cancel_voice`, `poll_voice_release`, `pump_voice_result`, `insert_dictation`). Off by default (`voice.enabled`).
+
+- **A hold is detected from autorepeat** — agtx gets no key-release events (no Kitty protocol, tmux strips them). Every Space is typed at once; `HOLD_PRESSES` (3) within `HOLD_MAX_GAP` (120 ms) is a hold, which takes back the spaces its run typed (`STREAK_MAX_GAP` spans the OS initial repeat delay). Release = no Space for `RELEASE_GAP` (300 ms), polled on the housekeeping tick. `C-r` toggles without the heuristic.
+- **While recording every key but `Esc`/`C-r` is swallowed** — the transcript lands at the caret. `Esc` cancels the dictation, not the wizard; `cancel_wizard` cancels too. A cancelled or failed hold leaves the detector recording so the still-held key's repeats type nothing.
+- **Recorder is a child process** (no audio crate), stopped with SIGINT so it finalises the WAV header, then SIGKILL after `STOP_GRACE`. Scratch dir is `0700`; `Recording`/`Clip` delete it on drop. Stop + transcribe run on a thread; the result comes back over `mpsc` and is dropped if the wizard left that step.
+- **Backends**: `command` (template, `{wav}`/`{dir}` single-quoted, transcript from `<wav>.txt` else stdout) and `http` (`curl` multipart, token on stdin via `-H @-`, never argv). No Claude backend: Claude Code's dictation is private to its TUI and the API has no STT endpoint. Transcripts are normalised to one line (`[BLANK_AUDIO]` etc. dropped) and never logged.
+- **Global config only** — the commands are the user's; `ProjectConfig` has no `voice`, so no trust-boundary change. `VoiceEngine` is injectable (`AppState::voice_engine`) for tests.
 
 ### Task Edit (Description)
 | Key | Action |
@@ -542,6 +582,17 @@ The formats are **not interchangeable**, and every mismatch fails silently (a va
 - **`hook_events(kind)` and `map_hook_event(kind, …)` are two halves of one contract** (same file, both directions asserted). `src/agent/hook_status.rs` is pure (event mapping, atomic write-then-rename, staleness, `merge_event`'s guard against a late `PreToolUse` clearing a fresh `Blocked`). Claude's `Notification` is scoped to `permission_prompt` (unscoped a finished turn would report Blocked immediately).
 - **Precedence** in the refresh thread: fresh artifact with the turn over → `Ready` > window gone → `Exited` > hook status > pane-hash heuristic. **Purely additive** — no status file → the 15s pane-hash heuristic runs unchanged; a `working` record older than `HOOK_STALE_SECS` (300s) is distrusted. **Consumers**: an agent-reported `Blocked` fires the orchestrator stuck-task notification *immediately*, `Idle` keeps its 60s settle; a trust-blocked task is excluded. The merge-conflict trigger fires on `Ready`/`Idle` only.
 - **Binary-path drift**: the absolute `agtx` path is baked into the hook command + every MCP config. `write_skills_to_worktree` records the deploying binary in `.agtx/deployed-by`; `refresh_stale_worktree_configs` re-deploys mismatched worktrees at startup. **Not wired**: codex, opencode (TypeScript plugin API), copilot (support *unknown*).
+
+### Epics and Swimlanes
+An **epic** is a task row with `kind = epic` (`TaskKind`); a child points at it with `parent_id`. Single repo only. `TaskStatus` keeps its five values — an epic's state is **derived** (`epic_state`: Backlog / Researching / Tracking / Done; `EpicProgress`, `ready_to_close`), never stored.
+
+- **Fixed flow** — an epic always runs the bundled `agtx` plugin (`EPIC_PLUGIN`; `load_task_plugin` overrides whatever was stamped). It only researches (`R`) and splits (`s`); `allowed_actions` offers a person `research` from Backlog and the orchestrator nothing, and every TUI route into Planning/Running refuses it (`refuse_epic_transition`). Excluded from the dep-graph's batch moves and from orchestrator phase notifications.
+- **Split** — `start_epic_split` needs `.agtx/research.md` in the epic's worktree, kills any live epic window (reaping first) and opens a **fresh** session running `/agtx:split <epic id>` with `split_prompt` (existing children, "add only what is missing"). The `agtx-split` builtin skill proposes children, waits for the user to confirm, then calls `create_tasks_batch(parent_id=…)`. Skills are redeployed first, so a worktree researched by an older binary gets the skill.
+- **References via parent** — `reference_infos` adds the parent epic to a child's `.agtx/references/` at every setup (research, planning, Backlog→Running): `copy_epic_research` copies its `research.md` from the worktree, or from `.agtx/archive/{slug}/` once that is gone. No diff (the epic branch carries no deliverable). The plan skill reads `.agtx/references/*/research.md`.
+- **The parent is not a dependency** — `deps_satisfied` reads `referenced_tasks` only (an epic never reaches Review).
+- **Auto-Done** — `complete_finished_epics` runs at the start of `refresh_tasks`: an epic whose children are non-empty and all Done is persisted Done first (no re-entry), then cleaned up on a thread (`cleanup_task_resources` archives `.agtx/`, removes the worktree) and its branch deleted (`git branch -D`; never pushed or merged). No PR or uncommitted-changes prompt — the epic branch holds research scaffolding only.
+- **Delete** — deleting an epic detaches its children (`Database::detach_children`); the confirmation says so.
+- **Lanes** — `BoardState` derives lanes from `tasks` on every read (`lanes()`): each epic that is not Done and has ≥1 child heads a lane (creation order), the default lane is last. The epic itself is the lane header, not a card (`LaneSlot::Header`); a Done epic's children are hidden; an unsplit epic is a card with a `◆` badge. `selected_lane` is an epic id (stable across reloads; `set_tasks` falls back to the default lane), `header_focused` puts the cursor on the epic, `collapsed` folds a lane to its header. `tasks_in_column` means the *selected lane's* cell, so a board with no epic lanes behaves exactly as before and draws through the old path. `draw_lanes` draws column headers once, then each lane (header line + cards), scrolled to keep the cursor visible. The PWA groups each column's cards under a heading per epic (`epicLanes`/`groupedCards` in `web/app.js`); no split from the phone.
 
 ### Task References & Dependencies
 - Type `!` in description input (start of line or after space) to search tasks; selecting inserts `![task-title]` and tracks the ID (stored comma-separated in `task.referenced_tasks`). References double as **dependencies** — `Database::deps_satisfied` returns true only when every referenced task is in Review or Done; starting research or moving a Backlog task forward is blocked until then.

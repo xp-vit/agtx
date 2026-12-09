@@ -112,8 +112,11 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
             let path = path
                 .canonicalize()
                 .with_context(|| format!("resolving {}", path.display()))?;
-            if !crate::git::is_git_repo(&path) {
-                bail!("serve requires a git project directory: {}", path.display());
+            if !crate::workspace::is_board_root(&path) {
+                bail!(
+                    "serve requires a git project or workspace directory: {}",
+                    path.display()
+                );
             }
             ServeMode::Project(path)
         }
