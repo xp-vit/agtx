@@ -1389,6 +1389,16 @@ mod archive_rules {
     }
 
     #[test]
+    fn done_epic_leaves_an_open_child_behind() {
+        let tasks = vec![
+            task("e", TaskStatus::Done, None, true),
+            task("c1", TaskStatus::Done, Some("e"), false),
+            task("c2", TaskStatus::Running, Some("e"), false),
+        ];
+        assert_eq!(archive_selection(&tasks, "e").unwrap(), vec!["e", "c1"]);
+    }
+
+    #[test]
     fn done_child_of_done_epic_is_archivable() {
         let tasks = vec![
             task("e", TaskStatus::Done, None, true),

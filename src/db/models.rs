@@ -159,8 +159,9 @@ pub fn ready_to_close(children: &[&Task]) -> bool {
 /// - Only a Done task that is not archived yet.
 /// - A Done child of an epic that is not Done is refused: the epic's lane
 ///   counts it, and it is archived together with its epic once that closes.
-/// - An epic takes its children with it — a Done epic's lane is hidden, so
-///   children left behind would surface in the default lane.
+/// - An epic takes its Done children with it — a Done epic's lane is hidden,
+///   so children left behind would surface in the default lane. A child that
+///   is not Done stays: it is open work, and surfaces in the default lane.
 pub fn archive_selection(tasks: &[Task], id: &str) -> Result<Vec<String>, String> {
     let task = tasks
         .iter()
@@ -189,7 +190,11 @@ pub fn archive_selection(tasks: &[Task], id: &str) -> Result<Vec<String>, String
         ids.extend(
             tasks
                 .iter()
-                .filter(|t| t.parent_id.as_deref() == Some(id) && !t.is_archived())
+                .filter(|t| {
+                    t.parent_id.as_deref() == Some(id)
+                        && t.status == TaskStatus::Done
+                        && !t.is_archived()
+                })
                 .map(|t| t.id.clone()),
         );
     }
