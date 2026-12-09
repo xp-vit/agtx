@@ -393,6 +393,115 @@ fn focus_active_task_finds_a_card_inside_an_epic_lane() {
     assert_eq!(board.selected_task().unwrap().id, running.id);
 }
 
+// === Page / jump keys ===
+
+fn copy_board(b: &BoardState) -> BoardState {
+    let mut c = board_with(b.tasks.clone());
+    c.collapsed = b.collapsed.clone();
+    c.selected_column = b.selected_column;
+    c.selected_lane = b.selected_lane.clone();
+    c.header_focused = b.header_focused;
+    c.selected_row = b.selected_row;
+    c
+}
+
+fn cursor(b: &BoardState) -> (Option<String>, bool, usize) {
+    (b.selected_lane.clone(), b.header_focused, b.selected_row)
+}
+
+/// Where repeated `move_down` settles, on a copy of the board.
+fn bottom_by_arrows(b: &BoardState) -> (Option<String>, bool, usize) {
+    let mut b = copy_board(b);
+    for _ in 0..100 {
+        b.move_down();
+    }
+    cursor(&b)
+}
+
+fn top_by_arrows(b: &BoardState) -> (Option<String>, bool, usize) {
+    let mut b = copy_board(b);
+    for _ in 0..100 {
+        b.move_up();
+    }
+    cursor(&b)
+}
+
+#[test]
+fn page_and_jump_keys_on_a_plain_column() {
+    let tasks = (0..6)
+        .map(|i| create_test_task(&format!("t{i}"), TaskStatus::Backlog))
+        .collect();
+    let mut board = board_with(tasks);
+
+    board.move_last();
+    assert_eq!(board.selected_row, 5);
+    board.move_first();
+    assert_eq!(board.selected_row, 0);
+
+    board.page_down(4);
+    assert_eq!(board.selected_row, 4);
+    board.page_down(4);
+    assert_eq!(board.selected_row, 5, "clamps at the last card");
+    board.page_up(4);
+    assert_eq!(board.selected_row, 1);
+    board.page_up(4);
+    assert_eq!(board.selected_row, 0);
+}
+
+#[test]
+fn jump_keys_cross_lanes_like_the_arrows() {
+    let e = epic("E");
+    let c1 = child("c1", &e, TaskStatus::Backlog);
+    let c2 = child("c2", &e, TaskStatus::Backlog);
+    let l1 = create_test_task("l1", TaskStatus::Backlog);
+    let l2 = create_test_task("l2", TaskStatus::Backlog);
+    let mut board = board_with(vec![e.clone(), c1, c2, l1, l2]);
+    assert!(board.has_epic_lanes());
+
+    let bottom = bottom_by_arrows(&board);
+    board.move_last();
+    assert_eq!(cursor(&board), bottom);
+    assert_eq!(board.selected_lane, None);
+    assert_eq!(board.selected_task().map(|t| t.title.as_str()), Some("l2"));
+
+    board.move_first();
+    assert_eq!(cursor(&board), top_by_arrows(&board));
+    assert_eq!(board.selected_lane, Some(e.id.clone()));
+    assert!(board.header_focused, "first stop is the epic header");
+
+    // Header → c1 → c2 → l1: three stops.
+    board.page_down(3);
+    assert_eq!(board.selected_task().map(|t| t.title.as_str()), Some("l1"));
+}
+
+#[test]
+fn jump_keys_treat_a_collapsed_lane_as_its_header() {
+    let e = epic("E");
+    let c1 = child("c1", &e, TaskStatus::Backlog);
+    let c2 = child("c2", &e, TaskStatus::Backlog);
+    let l1 = create_test_task("l1", TaskStatus::Backlog);
+    let mut board = board_with(vec![e.clone(), c1, c2, l1]);
+    board.collapsed.insert(e.id.clone());
+
+    board.move_last();
+    assert_eq!(cursor(&board), bottom_by_arrows(&board));
+    board.move_first();
+    assert_eq!(cursor(&board), top_by_arrows(&board));
+    board.page_down(1);
+    assert_eq!(board.selected_task().map(|t| t.title.as_str()), Some("l1"));
+}
+
+#[test]
+fn page_and_jump_keys_on_an_empty_column_do_nothing() {
+    let mut board = BoardState::new();
+    board.page_down(5);
+    board.page_up(5);
+    board.move_last();
+    board.move_first();
+    assert_eq!(board.selected_row, 0);
+    assert!(board.selected_task().is_none());
+}
+
 // === Reorder within a cell ===
 
 mod reorder {

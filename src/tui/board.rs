@@ -387,6 +387,54 @@ impl BoardState {
         self.selected_row = 0;
     }
 
+    fn cursor(&self) -> (Option<String>, bool, usize) {
+        (
+            self.selected_lane.clone(),
+            self.header_focused,
+            self.selected_row,
+        )
+    }
+
+    /// Move down by up to `n` stops — the same stops as the arrows, so
+    /// collapsed lanes and empty cells behave identically. Stops early at the
+    /// last stop.
+    pub fn page_down(&mut self, n: usize) {
+        for _ in 0..n.max(1) {
+            let before = self.cursor();
+            self.move_down();
+            if self.cursor() == before {
+                break;
+            }
+        }
+    }
+
+    /// Move up by up to `n` stops (same stops as the arrows).
+    pub fn page_up(&mut self, n: usize) {
+        for _ in 0..n.max(1) {
+            let before = self.cursor();
+            self.move_up();
+            if self.cursor() == before {
+                break;
+            }
+        }
+    }
+
+    /// Upper bound on the stops in one column: every stop is a card or a lane
+    /// header.
+    fn stop_bound(&self) -> usize {
+        self.tasks.len() + self.lanes().len() + 1
+    }
+
+    /// Jump to the first stop of the column (same stops as the arrows).
+    pub fn move_first(&mut self) {
+        self.page_up(self.stop_bound());
+    }
+
+    /// Jump to the last stop of the column (same stops as the arrows).
+    pub fn move_last(&mut self) {
+        self.page_down(self.stop_bound());
+    }
+
     /// Ensure selected_row is valid for current column
     fn clamp_row(&mut self) {
         let column_count = self.tasks_in_column(self.selected_column).len();

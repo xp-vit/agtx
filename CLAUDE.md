@@ -435,6 +435,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 |-----|--------|
 | `h/l` or arrows | Move between columns |
 | `j/k` or arrows | Move between tasks |
+| `PgUp/PgDn`, `Home/End` or `g/G` | Page / first / last task in the column |
 | `J/K` | Move the card down/up within its cell and priority level (board focused; `J` in the sidebar is join) |
 | `+`/`=` / `-` | Raise / lower the selected task's priority (`P0` urgent … `P3` low) |
 | `o` | Create new task |

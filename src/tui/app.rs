@@ -469,6 +469,9 @@ struct AppState {
     /// parks the offset far past the last screenful and the next `C-u` moves
     /// nothing — which reads exactly like a broken scroll.
     help_max_scroll: Cell<usize>,
+    /// Cards that fit in the board viewport, written by `draw_board` because
+    /// only it knows the height; read by PageUp/PageDown on the board.
+    board_page_rows: Cell<usize>,
     /// Scroll offset of the project list (board sidebar, dashboard list),
     /// written back by the renderer because only it knows how many rows fit.
     ///
@@ -1321,6 +1324,7 @@ impl App {
                 config_editor: None,
                 help_scroll: None,
                 help_max_scroll: Cell::new(0),
+                board_page_rows: Cell::new(4),
                 project_list_offset: Cell::new(0),
                 plugins_filtered_for: None,
                 db,
@@ -1589,6 +1593,7 @@ impl App {
                 config_editor: None,
                 help_scroll: None,
                 help_max_scroll: Cell::new(0),
+                board_page_rows: Cell::new(4),
                 project_list_offset: Cell::new(0),
                 plugins_filtered_for: None,
                 db,
@@ -2208,6 +2213,10 @@ impl App {
             constraints.push(Constraint::Ratio(1, visible_range.len() as u32));
         }
         let board_areas = Layout::horizontal(constraints).split(chunks[1]);
+        state.board_page_rows.set(
+            (chunks[1].height.saturating_sub(2) / card_height_for_width(board_areas[0].width).max(1))
+                .max(1) as usize,
+        );
 
         let statuses = TaskStatus::columns();
         if state.board.has_epic_lanes() {
@@ -6381,6 +6390,13 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => self.state.board.move_right(),
             KeyCode::Char('j') | KeyCode::Down => self.state.board.move_down(),
             KeyCode::Char('k') | KeyCode::Up => self.state.board.move_up(),
+            KeyCode::PageDown => self
+                .state
+                .board
+                .page_down(self.state.board_page_rows.get()),
+            KeyCode::PageUp => self.state.board.page_up(self.state.board_page_rows.get()),
+            KeyCode::Home | KeyCode::Char('g') => self.state.board.move_first(),
+            KeyCode::End | KeyCode::Char('G') => self.state.board.move_last(),
             KeyCode::Char('J') => self.shift_selected_task(crate::tui::board::Shift::Down)?,
             KeyCode::Char('K') => self.shift_selected_task(crate::tui::board::Shift::Up)?,
             // `=` is `+` without Shift on most layouts.

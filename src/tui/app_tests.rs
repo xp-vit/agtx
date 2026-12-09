@@ -20399,3 +20399,28 @@ fn scrolling_to_the_last_card_of_a_lane_leaves_no_gap_and_keeps_the_epic_named()
     // under the header either.
     assert!(!lines[header + 1].contains('\u{2514}'), "{text}");
 }
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn board_page_and_jump_keys_move_the_selection() {
+    let mut app = make_test_app();
+    app.state.board.tasks = (0..6)
+        .map(|i| Task::new(format!("t{i}"), "test-agent", "project"))
+        .collect();
+
+    app.handle_normal_key(KeyCode::End).unwrap();
+    assert_eq!(app.state.board.selected_row, 5);
+    app.handle_normal_key(KeyCode::Home).unwrap();
+    assert_eq!(app.state.board.selected_row, 0);
+
+    app.state.board_page_rows.set(2);
+    app.handle_normal_key(KeyCode::PageDown).unwrap();
+    assert_eq!(app.state.board.selected_row, 2);
+    app.handle_normal_key(KeyCode::PageUp).unwrap();
+    assert_eq!(app.state.board.selected_row, 0);
+
+    app.handle_normal_key(KeyCode::Char('G')).unwrap();
+    assert_eq!(app.state.board.selected_row, 5);
+    app.handle_normal_key(KeyCode::Char('g')).unwrap();
+    assert_eq!(app.state.board.selected_row, 0);
+}
