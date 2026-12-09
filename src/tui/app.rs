@@ -1005,6 +1005,18 @@ impl AppState {
     }
 }
 
+/// A phase status as the board words it: a task card's footer and an epic's
+/// lane header use the same label.
+fn phase_label(status: PhaseStatus) -> &'static str {
+    match status {
+        PhaseStatus::Ready => "✓ Ready",
+        PhaseStatus::Working => "● Working",
+        PhaseStatus::Blocked => "? Blocked",
+        PhaseStatus::Idle => "Ⅱ Idle",
+        PhaseStatus::Exited => "× Exited",
+    }
+}
+
 pub struct App {
     terminal: Terminal,
     state: AppState,
@@ -3655,19 +3667,27 @@ impl App {
                             .filter(|t| t.parent_id.as_deref() == Some(id))
                             .collect();
                         let progress = crate::db::EpicProgress::of(&children);
+                        // The epic is a header, not a card, so its research or
+                        // split session's phase status is drawn here; before the
+                        // first poll lands, only that a session exists is known.
                         let session = epic.is_some_and(|e| e.session_name.is_some());
+                        let suffix = match state.phase_status_cache.get(id) {
+                            Some((status, _)) => format!("  \u{00b7} {}", phase_label(*status)),
+                            None if session => "  \u{00b7} session open".to_string(),
+                            None => String::new(),
+                        };
                         format!(
                             " {} \u{25c6} {}  {}/{} done{}",
                             if open { "\u{25be}" } else { "\u{25b8}" },
                             epic.map_or("", |e| e.title.as_str()),
                             progress.done,
                             progress.total,
-                            if session { "  \u{00b7} session open" } else { "" },
+                            suffix,
                         )
                     }
                     None => " no epic".to_string(),
                 };
-                let used = label.chars().count() + 1;
+                let used = Span::raw(label.as_str()).width() + 1;
                 let rule = "\u{2500}".repeat((viewport.width as usize).saturating_sub(used));
                 frame.render_widget(
                     Paragraph::new(Line::from(vec![
@@ -3950,13 +3970,7 @@ impl App {
                 }
                 None => Style::default().fg(Color::White),
             };
-            let phase_label = phase_status.map(|(status, _)| match status {
-                PhaseStatus::Ready => "✓ Ready",
-                PhaseStatus::Working => "● Working",
-                PhaseStatus::Blocked => "? Blocked",
-                PhaseStatus::Idle => "Ⅱ Idle",
-                PhaseStatus::Exited => "× Exited",
-            });
+            let phase_label = phase_status.map(|(status, _)| phase_label(*status));
             let mut spans = Vec::new();
             if let Some(label) = phase_label {
                 spans.push(Span::styled(label, styles.muted()));
