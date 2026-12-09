@@ -263,6 +263,62 @@ pub(super) const AGTX_WRITTEN_PATHS: &[&str] = &[
     ".pi/skills/agtx-*/",
 ];
 
+/// Hide agtx's rewrite of a file the project **tracks** (a `.mcp.json` checked
+/// in, say) from git in this worktree, by setting `skip-worktree` on it.
+///
+/// Exclude patterns cannot do this — they affect untracked files only. Without
+/// it the tracked file shows as modified, trips the Done guard, and the phase
+/// skills' `git add -A` commits agtx's absolute binary and board paths into the
+/// project's history.
+///
+/// `skip-worktree` is an index bit, and every worktree has its own index, so
+/// the user's main checkout and other worktrees are untouched; removing the
+/// worktree drops it. Only paths in `AGTX_WRITTEN_PATHS` are ever marked, and
+/// never under `.agtx/`: a project tracks its own `.agtx/config.toml` and
+/// plugins there, and agtx's writes in `.agtx/` are all untracked files. Best
+/// effort: outside a git repository, or on any git failure, nothing happens.
+pub(super) fn hide_agtx_edits_to_tracked_files(worktree: &Path) {
+    // As pathspecs: a wildcard pathspec with a trailing `/` matches nothing,
+    // and without it `*` also crosses `/`, so `agtx-*` covers the directory.
+    let pathspecs: Vec<&str> = AGTX_WRITTEN_PATHS
+        .iter()
+        .filter(|p| !p.starts_with(".agtx/"))
+        .map(|p| p.trim_end_matches('/'))
+        .collect();
+    let Ok(out) = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(["ls-files", "-z", "--"])
+        .args(&pathspecs)
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let tracked: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    if tracked.is_empty() {
+        return;
+    }
+    let ok = std::process::Command::new("git")
+        .current_dir(worktree)
+        .args(["update-index", "--skip-worktree", "--"])
+        .args(&tracked)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        tracing::warn!(
+            worktree = %worktree.display(),
+            files = ?tracked,
+            "Could not hide agtx's edits to tracked files from git"
+        );
+    }
+}
+
 /// Marks agtx's block in `info/exclude` so it is written once and is obvious to
 /// anyone who finds it.
 pub(super) const AGTX_EXCLUDE_MARKER: &str = "# agtx: files agtx writes into worktrees";

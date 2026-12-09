@@ -17313,6 +17313,64 @@ fn the_exclude_cannot_hide_a_file_the_project_tracks() {
     );
 }
 
+/// A project that tracks its own `.mcp.json` keeps its other servers, and
+/// agtx's rewrite of the file (absolute binary + board path) is invisible to
+/// git in the worktree — so `git add -A` in a phase skill cannot commit it, and
+/// the Done guard does not see it. The main checkout is untouched.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_tracked_mcp_json_is_merged_and_hidden_from_git_in_the_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    git(repo, &["init", "-q"]);
+    git(repo, &["config", "user.email", "t@t.com"]);
+    git(repo, &["config", "user.name", "T"]);
+    let shipped = r#"{"mcpServers":{"other":{"command":"other-server"},"agtx":{"command":"agtx","args":["mcp-serve"]}}}"#;
+    std::fs::write(repo.join(".mcp.json"), shipped).unwrap();
+    std::fs::create_dir_all(repo.join(".agtx")).unwrap();
+    std::fs::write(repo.join(".agtx/config.toml"), "default_agent = \"claude\"\n").unwrap();
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-q", "-m", "project tracks .mcp.json"]);
+    git(repo, &["worktree", "add", "-q", "wt", "-b", "feat"]);
+    let wt = repo.join("wt");
+
+    write_skills_to_worktree(&wt.to_string_lossy(), repo, &None, &["claude"], false);
+
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(wt.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(v["mcpServers"]["other"]["command"], "other-server");
+    assert_eq!(v["mcpServers"]["agtx"]["args"][0], "mcp-serve");
+    assert_eq!(
+        v["mcpServers"]["agtx"]["args"][1],
+        repo.to_string_lossy().as_ref(),
+        "agtx's entry is the project-scoped one"
+    );
+
+    let status = |p: &std::path::Path| {
+        String::from_utf8_lossy(&git(p, &["status", "--porcelain"]).stdout).to_string()
+    };
+    assert_eq!(status(&wt), "", "agtx's edit must not read as the agent's work");
+    git(&wt, &["add", "-A"]);
+    let staged = String::from_utf8_lossy(&git(&wt, &["diff", "--cached", "--name-only"]).stdout)
+        .to_string();
+    assert_eq!(staged, "", "`git add -A` must not stage agtx's edit");
+
+    // The project's own tracked `.agtx/` files stay visible to git.
+    std::fs::write(wt.join(".agtx/config.toml"), "default_agent = \"codex\"\n").unwrap();
+    assert!(status(&wt).contains(".agtx/config.toml"), "{:?}", status(&wt));
+
+    // The main checkout's index is its own.
+    std::fs::write(repo.join(".mcp.json"), "{}").unwrap();
+    assert!(status(repo).contains(".mcp.json"), "{:?}", status(repo));
+}
+
 /// `ps` needs an explicit process selector. Without one it lists only the
 /// processes attached to the caller's own terminal — so a daemonized orphan,
 /// the entire reason `processes_for_task` exists, never appears. Verified

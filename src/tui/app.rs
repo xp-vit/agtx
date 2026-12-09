@@ -14298,6 +14298,9 @@ fn write_skills_to_worktree(
             write_hook_config(spec, worktree_path, &agtx_bin, agent_hooks);
         }
     }
+    // After every writer: a tracked file agtx just rewrote must not read as the
+    // agent's work, nor be committed by the phase skills' `git add -A`.
+    task_resources::hide_agtx_edits_to_tracked_files(Path::new(worktree_path));
 
     // Write to agent-native discovery paths (e.g. .claude/commands/agtx/)
     // Deploy for all configured agents so skills are available across phase transitions
@@ -14677,15 +14680,25 @@ fn write_mcp_config(
     };
     match kind {
         agent::McpConfigKind::ClaudeJson => {
-            let cfg = serde_json::json!({
-                "mcpServers": {
-                    "agtx": { "command": agtx_bin, "args": ["mcp-serve", &project_path_str] }
-                }
-            });
-            let _ = std::fs::write(
-                Path::new(worktree_path).join(".mcp.json"),
-                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            // Merge, don't overwrite: a project may track its own `.mcp.json`
+            // with servers besides agtx. Only the `agtx` entry is agtx's; the
+            // tracked file's local edit is hidden from git by
+            // `hide_agtx_edits_to_tracked_files`.
+            let path = Path::new(worktree_path).join(".mcp.json");
+            let mut root = read_json_object(&path);
+            let mut servers = root
+                .get("mcpServers")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            servers.insert(
+                "agtx".to_string(),
+                serde_json::json!({ "command": agtx_bin, "args": ["mcp-serve", &project_path_str] }),
             );
+            root.insert(
+                "mcpServers".to_string(),
+                serde_json::Value::Object(servers),
+            );
+            write_json(&path, &serde_json::Value::Object(root));
             // Merge into any existing settings rather than replacing them:
             // `.claude` is in AGENT_CONFIG_DIRS, so a project that ships its own
             // settings.local.json has it copied into every worktree, and a plain

@@ -126,7 +126,7 @@ Backlog → Planning → Running → Review → Done
 
 **Reaping spawned processes** — `kill-window` misses processes backgrounded into their own group. `reap_task_processes` finds them by environment (`AGTX_TASK_ID` set on the window by `create_window`, inherited by children — catches daemons) and by descent from the pane (backstop, runs before `kill_window`). `processes_for_task` reads `/proc/<pid>/environ` else `ps`. A root pid (0/1) or agtx's own pid is refused. Children signalled before parents (TERM then KILL) via the `kill` command.
 
-**agtx's own files excluded from git** — `exclude_agtx_files_from_git` writes `AGTX_WRITTEN_PATHS` into `$GIT_COMMON_DIR/info/exclude` at worktree setup (per-worktree `info/exclude` is ignored by git). Exclude patterns affect untracked files only. Makes `git add -A` safe in the phase skills.
+**agtx's own files excluded from git** — `exclude_agtx_files_from_git` writes `AGTX_WRITTEN_PATHS` into `$GIT_COMMON_DIR/info/exclude` at worktree setup (per-worktree `info/exclude` is ignored by git). Exclude patterns affect untracked files only, so a file the project **tracks** (e.g. its own `.mcp.json`) gets `git update-index --skip-worktree` instead — `hide_agtx_edits_to_tracked_files`, run after every writer in `write_skills_to_worktree`; per-worktree index, never under `.agtx/`. Makes `git add -A` safe in the phase skills.
 
 **The phase skills commit** — `execute.md` and `review.md` end by committing (Done requires a clean tree; merging requires commits).
 
@@ -166,7 +166,7 @@ Skills are markdown with YAML frontmatter deployed to agent-native paths in work
 | opencode | opencode config | JSON, `mcp` |
 | pi | `.pi/mcp.json` | JSON, `mcpServers` |
 
-Four writers (grok, antigravity, gemini, pi) **merge** instead of overwriting (their file may already exist — tracked, or copied from the project root by `AGENT_CONFIG_DIRS`). Claude's `settings.local.json` side-effect merges too and gets `enableAllProjectMcpServers: true` + `skipDangerousModePermissionPrompt: true` (avoids a first-open dialog). `write_skills_to_worktree` also seeds antigravity's `trustedWorkspaces` when the project root is trusted (`agent::trust`; home lookups via `agent_trust_home()` honouring `AGTX_AGENT_HOME`).
+Five writers (claude `.mcp.json`, grok, antigravity, gemini, pi) **merge** instead of overwriting (their file may already exist — tracked, or copied from the project root by `AGENT_CONFIG_DIRS`). Claude's `settings.local.json` side-effect merges too and gets `enableAllProjectMcpServers: true` + `skipDangerousModePermissionPrompt: true` (avoids a first-open dialog). `write_skills_to_worktree` also seeds antigravity's `trustedWorkspaces` when the project root is trusted (`agent::trust`; home lookups via `agent_trust_home()` honouring `AGTX_AGENT_HOME`).
 
 Commands are written once canonical (`/ns:command`) and auto-translated: Claude/Gemini `/ns:command`; OpenCode/Cursor/Grok/Antigravity `/ns-command`; Codex `$ns-command`; Copilot prompt-only.
 
