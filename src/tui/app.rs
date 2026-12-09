@@ -54,6 +54,18 @@ fn hex_to_color(hex: &str) -> Color {
 const EPIC_FOOTER: &str =
     "[o] new  [Enter] open  ·  [R] research  [s] split  [z] collapse  ·  [x] delete  [?] help  [q] quit";
 
+/// On a workspace board, advertise `F` (sync the repos) beside `[?] help`.
+///
+/// Only there: a workspace is where repos drift apart one by one, and a
+/// single-repo footer has no width to spare for a key used once a day.
+fn with_sync_hint(text: &str, workspace: bool) -> String {
+    if workspace {
+        text.replacen("[?] help", "[F] sync  [?] help", 1)
+    } else {
+        text.to_string()
+    }
+}
+
 /// The kind of sidebar row the cursor is on, as far as the footer cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarRow {
@@ -79,14 +91,64 @@ impl SidebarRow {
 fn sidebar_footer_text(row: SidebarRow) -> &'static str {
     match row {
         SidebarRow::Project => {
-            "[j/k] navigate  [Enter] board  [E] active task  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [E] active task  [L] log  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Workspace => {
-            "[j/k] navigate  [Enter] board  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Repo => {
-            "[j/k] navigate  [Enter] board  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
         }
+    }
+}
+
+/// How many commits `L` shows for a repository.
+const REPO_HISTORY_COMMITS: usize = 20;
+
+/// A piece of one `git log --oneline --decorate` line, for colouring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryPart {
+    Hash,
+    Refs,
+    Subject,
+}
+
+/// Split `abc1234 (HEAD -> main, tag: v1) subject` into hash, ref names and
+/// subject. The ref group is only recognised directly after the hash, so a
+/// subject that merely contains parentheses stays one piece. Concatenating the
+/// parts gives back the line.
+fn history_line_parts(line: &str) -> Vec<(HistoryPart, &str)> {
+    let Some(space) = line.find(' ') else {
+        return vec![(HistoryPart::Hash, line)];
+    };
+    let (hash, rest) = line.split_at(space);
+    let mut parts = vec![(HistoryPart::Hash, hash)];
+    if rest.starts_with(" (") {
+        if let Some(close) = rest.find(") ").map(|i| i + 1).or_else(|| {
+            rest.ends_with(')').then_some(rest.len())
+        }) {
+            let (refs, subject) = rest.split_at(close);
+            parts.push((HistoryPart::Refs, refs));
+            if !subject.is_empty() {
+                parts.push((HistoryPart::Subject, subject));
+            }
+            return parts;
+        }
+    }
+    parts.push((HistoryPart::Subject, rest));
+    parts
+}
+
+/// The repository whose history `L` shows for a project-list row: the
+/// project itself, a workspace repo beneath its workspace, or a workspace
+/// directory only when it is itself the top of a git repository (not merely
+/// inside one, which would show an unrelated parent's history).
+fn history_repo_dir(project: &ProjectInfo) -> Option<PathBuf> {
+    let root = PathBuf::from(&project.path);
+    match &project.kind {
+        ProjectKind::Project => Some(root),
+        ProjectKind::Repo(rel) => Some(root.join(rel)),
+        ProjectKind::Workspace => crate::git::is_git_toplevel(&root).then_some(root),
     }
 }
 
@@ -97,13 +159,14 @@ fn build_footer_text(
     selected_column: usize,
     has_cyclic_plugin: bool,
     fullscreen_on_enter: bool,
+    workspace: bool,
 ) -> String {
     // Only the column-specific actions plus the two universal ones; the `?`
     // overlay carries the full list. One line has to survive a narrow terminal,
     // and a truncated footer silently hides whatever comes last.
     match wizard_step {
         None => {
-            if sidebar_focused {
+            let text = if sidebar_focused {
                 sidebar_footer_text(SidebarRow::Project).to_string()
             } else {
                 let fullscreen = if fullscreen_on_enter {
@@ -121,7 +184,8 @@ fn build_footer_text(
                     3 => format!("[o] new  [Enter] open{fullscreen}  [d] diff  ·  [r] back  [m] move  ·  [?] help  [q] quit"),
                     _ => "[o] new  [Enter] open  [x] delete  ·  [?] help  [q] quit".to_string(),
                 }
-            }
+            };
+            with_sync_hint(&text, workspace)
         }
         // Every step advertises how to leave it in both directions. `Esc` is
         // the back key now, and only cancels from the first step — which is
@@ -399,7 +463,7 @@ struct AppState {
     pr_confirm_popup: Option<PrConfirmPopup>,
     // Git diff popup
     diff_popup: Option<DiffPopup>,
-    // `F`: the repo's files, read-only
+    // `b`: the repo's files, read-only
     file_browser: Option<FileBrowser>,
     // Channel for receiving PR description generation results
     pr_generation_rx: Option<mpsc::Receiver<(String, String)>>,
@@ -484,6 +548,9 @@ struct AppState {
     dep_graph_popup: Option<DepGraphPopup>,
     /// The `W` overlay: serve the board to a phone, and manage paired devices.
     mobile_popup: Option<crate::tui::serve_control::MobilePopup>,
+    /// The `F` overlay: fetch the board's repos and fast-forward their base
+    /// branches. Kept while hidden so a run closed mid-way still completes.
+    sync_popup: Option<crate::tui::sync::SyncPopup>,
     /// The child `agtx serve`, if one is running.
     ///
     /// Held here and **not on the popup**, because the popup is a view that is
@@ -716,10 +783,20 @@ enum PrCreationStatus {
     Error,
 }
 
-/// State for git diff popup
+/// What a `DiffPopup` shows: it sets the title and how lines are coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextPopupKind {
+    /// A task's diff (`d`).
+    Diff,
+    /// A repository's recent commits (`L` on a project list).
+    History,
+}
+
+/// A read-only, scrollable text popup: a task's diff or a repo's history.
 #[derive(Debug, Clone)]
 struct DiffPopup {
-    task_title: String,
+    kind: TextPopupKind,
+    title: String,
     diff_content: String,
     scroll_offset: usize,
 }
@@ -1212,6 +1289,7 @@ impl App {
                 deps_satisfied_cache: HashMap::new(),
                 dep_graph_popup: None,
                 mobile_popup: None,
+                sync_popup: None,
                 serve_session: None,
                 setup_queue: VecDeque::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
@@ -1479,6 +1557,7 @@ impl App {
                 deps_satisfied_cache: HashMap::new(),
                 dep_graph_popup: None,
                 mobile_popup: None,
+                sync_popup: None,
                 serve_session: None,
                 setup_queue: VecDeque::new(),
                 instance_id: uuid::Uuid::new_v4().to_string(),
@@ -1645,6 +1724,18 @@ impl App {
     /// any of it changed what is on screen.
     fn pump_background_results(&mut self) -> Result<bool> {
         let mut changed = false;
+
+        // Repo sync results. A run that finishes with its overlay hidden says
+        // so in the header, since nothing else would.
+        if let Some(popup) = self.state.sync_popup.as_mut() {
+            let was_running = !popup.finished();
+            if popup.pump() {
+                changed = true;
+                if was_running && popup.finished() && !popup.visible {
+                    self.state.warning_message = Some((popup.summary(), Instant::now()));
+                }
+            }
+        }
 
         // Check for PR generation completion
         if let Some(ref rx) = self.state.pr_generation_rx {
@@ -2155,10 +2246,13 @@ impl App {
         let epic_focused = state.board.selected_task().is_some_and(|t| t.is_epic());
         let board_footer =
             if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused {
-                EPIC_FOOTER.to_string()
+                with_sync_hint(EPIC_FOOTER, state.workspace.is_some())
             } else if state.wizard_step().is_none() && state.sidebar_focused {
                 let kind = state.projects.get(state.selected_project).map(|p| &p.kind);
-                sidebar_footer_text(SidebarRow::of(kind)).to_string()
+                with_sync_hint(
+                    sidebar_footer_text(SidebarRow::of(kind)),
+                    state.workspace.is_some(),
+                )
             } else {
                 build_footer_text(
                     state.wizard_step(),
@@ -2166,6 +2260,7 @@ impl App {
                     state.board.selected_column,
                     has_cyclic_plugin,
                     state.config.fullscreen_on_enter,
+                    state.workspace.is_some(),
                 )
             };
         let (footer_text, footer_style) = if let Some((ref msg, created)) = state.warning_message {
@@ -3142,70 +3237,9 @@ impl App {
             draw_config_editor(state, editor, frame, area);
         }
 
-        // Git diff popup
+        // Git diff / history popup
         if let Some(ref popup) = state.diff_popup {
-            let popup_area = centered_rect(80, 80, area);
-            frame.render_widget(Clear, popup_area);
-
-            let popup_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1), // Title bar
-                    Constraint::Min(0),    // Diff content
-                    Constraint::Length(1), // Footer
-                ])
-                .split(popup_area);
-
-            // Title bar
-            let title = format!(" Diff: {} ", popup.task_title);
-            let title_bar = Paragraph::new(title).style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(hex_to_color(&state.config.theme.color_popup_header)),
-            );
-            frame.render_widget(title_bar, popup_chunks[0]);
-
-            // Diff content with syntax highlighting
-            let lines: Vec<Line> = popup
-                .diff_content
-                .lines()
-                .skip(popup.scroll_offset)
-                .take(popup_chunks[1].height.saturating_sub(2) as usize)
-                .map(|line| {
-                    let style = if line.starts_with('+') && !line.starts_with("+++") {
-                        Style::default().fg(Color::Green)
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        Style::default().fg(Color::Red)
-                    } else if line.starts_with("@@") {
-                        Style::default().fg(Color::Cyan)
-                    } else if line.starts_with("diff ") || line.starts_with("index ") {
-                        Style::default().fg(hex_to_color(&state.config.theme.color_selected))
-                    } else {
-                        Style::default().fg(Color::White)
-                    };
-                    Line::from(Span::styled(line, style))
-                })
-                .collect();
-
-            let diff_content =
-                Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(
-                    Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
-                ));
-            frame.render_widget(diff_content, popup_chunks[1]);
-
-            // Footer with scroll info
-            let total_lines = popup.diff_content.lines().count();
-            let footer_text = format!(
-                " [j/k] scroll  [d/u] page  [g/G] top/bottom  [q/Esc] close  ({}/{}) ",
-                popup.scroll_offset + 1,
-                total_lines
-            );
-            let footer = Paragraph::new(footer_text).style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(hex_to_color(&state.config.theme.color_dimmed)),
-            );
-            frame.render_widget(footer, popup_chunks[2]);
+            Self::draw_diff_popup(state, popup, frame, area);
         }
 
         if let Some(ref browser) = state.file_browser {
@@ -3215,6 +3249,11 @@ impl App {
         // Dependency-graph overlay
         if let Some(ref popup) = state.dep_graph_popup {
             Self::draw_dependency_graph(popup, frame, area, &state.config.theme);
+        }
+
+        // Repo-sync overlay
+        if let Some(popup) = state.sync_popup.as_ref().filter(|p| p.visible) {
+            Self::draw_sync_popup(popup, frame, area, &state.config.theme);
         }
 
         // Mobile overlay
@@ -4068,6 +4107,90 @@ impl App {
         );
     }
 
+    /// Draw the diff / history popup. Called from both the board and the
+    /// dashboard, since `L` opens it from either project list.
+    fn draw_diff_popup(state: &AppState, popup: &DiffPopup, frame: &mut Frame, area: Rect) {
+        let popup_area = centered_rect(80, 80, area);
+        frame.render_widget(Clear, popup_area);
+
+        let popup_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // Title bar
+                Constraint::Min(0),    // Content
+                Constraint::Length(1), // Footer
+            ])
+            .split(popup_area);
+
+        let label = match popup.kind {
+            TextPopupKind::Diff => "Diff",
+            TextPopupKind::History => "History",
+        };
+        let title = format!(" {}: {} ", label, popup.title);
+        let title_bar = Paragraph::new(title).style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(hex_to_color(&state.config.theme.color_popup_header)),
+        );
+        frame.render_widget(title_bar, popup_chunks[0]);
+
+        let selected = hex_to_color(&state.config.theme.color_selected);
+        let lines: Vec<Line> = popup
+            .diff_content
+            .lines()
+            .skip(popup.scroll_offset)
+            .take(popup_chunks[1].height.saturating_sub(2) as usize)
+            .map(|line| match popup.kind {
+                TextPopupKind::Diff => {
+                    let style = if line.starts_with('+') && !line.starts_with("+++") {
+                        Style::default().fg(Color::Green)
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        Style::default().fg(Color::Red)
+                    } else if line.starts_with("@@") {
+                        Style::default().fg(Color::Cyan)
+                    } else if line.starts_with("diff ") || line.starts_with("index ") {
+                        Style::default().fg(selected)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    Line::from(Span::styled(line, style))
+                }
+                TextPopupKind::History => Line::from(
+                    history_line_parts(line)
+                        .into_iter()
+                        .map(|(part, text)| {
+                            let style = match part {
+                                HistoryPart::Hash => Style::default().fg(selected),
+                                HistoryPart::Refs => Style::default().fg(Color::Cyan),
+                                HistoryPart::Subject => Style::default().fg(Color::White),
+                            };
+                            Span::styled(text, style)
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            })
+            .collect();
+
+        let content =
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(
+                Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
+            ));
+        frame.render_widget(content, popup_chunks[1]);
+
+        let total_lines = popup.diff_content.lines().count();
+        let footer_text = format!(
+            " [j/k] scroll  [d/u] page  [g/G] top/bottom  [q/Esc] close  ({}/{}) ",
+            popup.scroll_offset + 1,
+            total_lines
+        );
+        let footer = Paragraph::new(footer_text).style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(hex_to_color(&state.config.theme.color_dimmed)),
+        );
+        frame.render_widget(footer, popup_chunks[2]);
+    }
+
     fn draw_dashboard(state: &AppState, frame: &mut Frame, area: Rect) {
         let dimmed_color = hex_to_color(&state.config.theme.color_dimmed);
         let selected_color = hex_to_color(&state.config.theme.color_selected);
@@ -4149,7 +4272,7 @@ impl App {
 
             let list = List::new(items).block(
                 Block::default()
-                    .title(" Projects [j/k] navigate [Enter] open [Esc] back ")
+                    .title(" Projects [j/k] navigate [Enter] open [L] log [Esc] back ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(selected_color)),
             );
@@ -4181,16 +4304,30 @@ impl App {
             frame.render_widget(options, chunks[1]);
         }
 
-        // Footer
-        let footer_text = if state.update_available.is_some() {
-            " [p] projects  [n] new project  [u] update  [q] quit "
+        // Footer: a warning takes the line while it lasts, as on the board.
+        let warning = state
+            .warning_message
+            .as_ref()
+            .filter(|(_, created)| created.elapsed() < std::time::Duration::from_secs(5));
+        let footer = if let Some((msg, _)) = warning {
+            Paragraph::new(format!(" {} ", msg))
+                .style(Style::default().fg(Color::Yellow))
+                .block(Block::default().borders(Borders::ALL))
         } else {
-            " [p] projects  [n] new project  [q] quit "
+            let footer_text = if state.update_available.is_some() {
+                " [p] projects  [n] new project  [u] update  [q] quit "
+            } else {
+                " [p] projects  [n] new project  [q] quit "
+            };
+            Paragraph::new(footer_text)
+                .style(Style::default().fg(dimmed_color))
+                .block(Block::default().borders(Borders::ALL))
         };
-        let footer = Paragraph::new(footer_text)
-            .style(Style::default().fg(dimmed_color))
-            .block(Block::default().borders(Borders::ALL));
         frame.render_widget(footer, chunks[2]);
+
+        if let Some(ref popup) = state.diff_popup {
+            Self::draw_diff_popup(state, popup, frame, area);
+        }
     }
 
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
@@ -4260,6 +4397,11 @@ impl App {
         // Handle dependency-graph overlay if open
         if self.state.dep_graph_popup.is_some() {
             return self.handle_dep_graph_key(key);
+        }
+
+        // Handle the repo-sync overlay if shown
+        if self.state.sync_popup.as_ref().is_some_and(|p| p.visible) {
+            return self.handle_sync_popup_key(key);
         }
 
         // Handle the mobile overlay if open
@@ -4707,6 +4849,29 @@ impl App {
             ));
         }
         None
+    }
+
+    /// `L` on a project list (sidebar or dashboard): show the row's recent
+    /// commits in the read-only text popup.
+    fn open_repo_history(&mut self, project: &ProjectInfo) {
+        let Some(dir) = history_repo_dir(project) else {
+            self.state.warning_message = Some((
+                "History works on a repository row".to_string(),
+                Instant::now(),
+            ));
+            return;
+        };
+        let content = self.state.git_ops.log(&dir, REPO_HISTORY_COMMITS);
+        let title = match &project.kind {
+            ProjectKind::Repo(rel) => rel.clone(),
+            _ => project.name.clone(),
+        };
+        self.state.diff_popup = Some(DiffPopup {
+            kind: TextPopupKind::History,
+            title,
+            diff_content: content,
+            scroll_offset: 0,
+        });
     }
 
     /// `x` on a sidebar repo row: offer to take that repository off the
@@ -5737,6 +5902,13 @@ impl App {
                         self.state.sidebar_visible = false;
                     }
                 }
+                KeyCode::Char('L') => {
+                    if let Some(project) =
+                        self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.open_repo_history(&project);
+                    }
+                }
                 KeyCode::Esc => {
                     self.state.show_project_list = false;
                 }
@@ -5856,8 +6028,15 @@ impl App {
                         self.open_repo_add(&project);
                     }
                 }
+                KeyCode::Char('L') => {
+                    if let Some(project) =
+                        self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.open_repo_history(&project);
+                    }
+                }
                 // The sidebar cursor already chose the repo (`repo_filter`).
-                KeyCode::Char('F') => self.open_file_browser(),
+                KeyCode::Char('b') => self.open_file_browser(),
                 _ => {}
             }
             return Ok(());
@@ -5917,11 +6096,12 @@ impl App {
             KeyCode::Char('x') => self.delete_selected_task()?,
             KeyCode::Char('d') => self.show_task_diff()?,
             KeyCode::Char('D') => self.show_dependency_graph()?,
-            KeyCode::Char('F') => self.open_file_browser(),
+            KeyCode::Char('b') => self.open_file_browser(),
             KeyCode::Char('W') => {
                 // `W` and not `R`/`r`: those are start-research and resume.
                 self.state.mobile_popup = Some(crate::tui::serve_control::MobilePopup::new());
             }
+            KeyCode::Char('F') => self.start_repo_sync(),
             KeyCode::Char('m') => self.move_task_right()?,
             KeyCode::Char('M') => self.move_backlog_to_running()?,
             KeyCode::Char('s') => {
@@ -7416,7 +7596,8 @@ impl App {
             };
 
             self.state.diff_popup = Some(DiffPopup {
-                task_title: task.title.clone(),
+                kind: TextPopupKind::Diff,
+                title: task.title.clone(),
                 diff_content,
                 scroll_offset: 0,
             });
@@ -7424,7 +7605,7 @@ impl App {
         Ok(())
     }
 
-    /// The repository `F` browses: the sidebar's repo row on a workspace
+    /// The repository `b` browses: the sidebar's repo row on a workspace
     /// board, else the workspace's first repo; the project itself otherwise.
     /// A workspace root is not a git toplevel, so it is never listed.
     fn file_browser_root(&self) -> std::result::Result<(PathBuf, String), String> {
@@ -7449,7 +7630,7 @@ impl App {
         ))
     }
 
-    /// `F`: open the file browser on the current repository.
+    /// `b`: open the file browser on the current repository.
     fn open_file_browser(&mut self) {
         let (root, label) = match self.file_browser_root() {
             Ok(found) => found,
@@ -8564,6 +8745,158 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The repositories `F` syncs: every repo of a workspace board (only the
+    /// one the sidebar narrowed to, when it did), else the project itself.
+    /// Each with the base branch its worktrees are cut from.
+    fn sync_targets(&self) -> Vec<crate::tui::sync::SyncTarget> {
+        let Some(board_root) = self.state.project_path.clone() else {
+            return Vec::new();
+        };
+        let base_for = |rel: Option<&str>| {
+            let settings = crate::workspace::RepoSettings::load(
+                &board_root,
+                rel,
+                &self.state.config,
+                self.state.flags.no_init_scripts,
+            );
+            if settings.base_branch.is_empty() {
+                git::detect_main_branch(&settings.root).unwrap_or_else(|_| "main".to_string())
+            } else {
+                settings.base_branch
+            }
+        };
+        match self.state.workspace.as_ref() {
+            Some(ws) => ws
+                .repos
+                .iter()
+                .filter(|r| self.state.repo_filter.as_ref().is_none_or(|f| *f == r.rel))
+                .map(|r| crate::tui::sync::SyncTarget {
+                    name: r.rel.clone(),
+                    root: r.root.clone(),
+                    base: base_for(Some(&r.rel)),
+                })
+                .collect(),
+            None => {
+                let name = board_root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| board_root.display().to_string());
+                vec![crate::tui::sync::SyncTarget {
+                    name,
+                    base: base_for(None),
+                    root: board_root,
+                }]
+            }
+        }
+    }
+
+    /// `F`: show the hidden sync (running, or finished and not yet looked at),
+    /// or start one. Never two at once — a second `git fetch` on the same repo
+    /// would only contend for its lock. A popup closed after finishing is
+    /// dropped, so a kept one is always one the user has not seen out.
+    fn start_repo_sync(&mut self) {
+        if let Some(popup) = self.state.sync_popup.as_mut() {
+            popup.visible = true;
+            return;
+        }
+        let targets = self.sync_targets();
+        if targets.is_empty() {
+            self.state.warning_message =
+                Some(("No repositories to sync".to_string(), Instant::now()));
+            return;
+        }
+        self.state.sync_popup = Some(crate::tui::sync::SyncPopup::start(targets));
+    }
+
+    /// Keys for the `F` overlay. Closing a running sync hides it; the run
+    /// carries on and reports when done.
+    fn handle_sync_popup_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        if let KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('F') | KeyCode::Enter = key.code
+        {
+            match self.state.sync_popup.as_mut() {
+                Some(popup) if !popup.finished() => popup.visible = false,
+                _ => self.state.sync_popup = None,
+            }
+        }
+        // Everything else is swallowed rather than reaching the board.
+        Ok(())
+    }
+
+    /// The `F` overlay: one row per repository — name, base, what happened.
+    fn draw_sync_popup(
+        popup: &crate::tui::sync::SyncPopup,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &crate::config::ThemeConfig,
+    ) {
+        use crate::tui::sync::{row_label, LabelTone};
+        use ratatui::widgets::Clear;
+
+        let text = hex_to_color(&theme.color_text);
+        let dim = hex_to_color(&theme.color_dimmed);
+        let selected = hex_to_color(&theme.color_selected);
+        let accent = hex_to_color(&theme.color_accent);
+
+        let name_width = popup
+            .rows
+            .iter()
+            .map(|r| r.name.chars().count() + r.base.chars().count() + 3)
+            .max()
+            .unwrap_or(0);
+
+        let mut lines: Vec<Line> = Vec::new();
+        for row in &popup.rows {
+            let (label, tone) = row_label(&row.state);
+            let colour = match tone {
+                LabelTone::Pending => dim,
+                LabelTone::Updated => selected,
+                LabelTone::Quiet => dim,
+                LabelTone::Attention => accent,
+                LabelTone::Error => Color::Red,
+            };
+            let head = format!("{} ({})", row.name, row.base);
+            let pad = name_width.saturating_sub(head.chars().count());
+            lines.push(Line::from(vec![
+                Span::styled(head, Style::default().fg(text)),
+                Span::raw(" ".repeat(pad + 2)),
+                Span::styled(label, Style::default().fg(colour)),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            if popup.finished() {
+                "Esc close"
+            } else {
+                "Esc hide (keeps running)"
+            },
+            Style::default().fg(dim),
+        )));
+
+        let widest = lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
+        let width = (widest + 4).clamp(40, area.width.saturating_sub(4).max(1));
+        let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2).max(1));
+        let popup_area = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y: area.y + area.height.saturating_sub(height) / 2,
+            width,
+            height,
+        };
+        frame.render_widget(Clear, popup_area);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(hex_to_color(&theme.color_popup_border)))
+            .title(Span::styled(
+                " Sync repos ",
+                Style::default().fg(hex_to_color(&theme.color_popup_header)),
+            ));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .wrap(ratatui::widgets::Wrap { trim: false }),
+            popup_area,
+        );
     }
 
     /// The `W` overlay: a QR to scan, and the devices already paired.
@@ -16356,7 +16689,7 @@ fn config_editor_area(editor: &super::config_editor::ConfigEditor, area: Rect) -
 /// height — in one column the whole reference is a tall thin strip that has to
 /// be scrolled even in a large window. Falls back to one column on a narrow
 /// terminal, where two would not fit side by side at all.
-/// The `F` overlay: the tree (with the filter line when one is open), or the
+/// The `b` overlay: the tree (with the filter line when one is open), or the
 /// open file with line numbers. Writes the heights it had room for back into
 /// the browser so paging and clamping match what is on screen.
 fn draw_file_browser(state: &AppState, browser: &FileBrowser, frame: &mut Frame, area: Rect) {

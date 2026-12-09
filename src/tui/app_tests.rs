@@ -71,7 +71,7 @@ fn styled_footer_emphasizes_shortcuts_without_changing_text() {
 
 #[test]
 fn footer_groups_related_shortcuts() {
-    let text = build_footer_text(None, false, 1, false, false);
+    let text = build_footer_text(None, false, 1, false, false, false);
     assert!(text.contains("[d] diff  ·  [m] run"), "{text}");
     assert!(text.contains("·  [?] help  [q] quit"), "{text}");
 }
@@ -81,18 +81,45 @@ fn footer_groups_related_shortcuts() {
 /// happened to be last.
 #[test]
 fn every_footer_fits_a_narrow_terminal() {
-    for cyclic in [false, true] {
-        for fullscreen in [false, true] {
-            for column in 0..=4 {
-                let text = build_footer_text(None, false, column, cyclic, fullscreen);
-                assert!(
-                    text.chars().count() <= 120,
-                    "column {column} is {} chars: {text}",
-                    text.chars().count()
-                );
+    for workspace in [false, true] {
+        for cyclic in [false, true] {
+            for fullscreen in [false, true] {
+                for column in 0..=4 {
+                    let text =
+                        build_footer_text(None, false, column, cyclic, fullscreen, workspace);
+                    assert!(
+                        text.chars().count() <= 120,
+                        "column {column} is {} chars: {text}",
+                        text.chars().count()
+                    );
+                }
             }
         }
+        let text = build_footer_text(None, true, 0, false, false, workspace);
+        assert!(text.chars().count() <= 120, "sidebar: {text}");
     }
+    for row in [SidebarRow::Project, SidebarRow::Workspace, SidebarRow::Repo] {
+        let text = with_sync_hint(sidebar_footer_text(row), true);
+        assert!(text.chars().count() <= 120, "sidebar {row:?}: {text}");
+        assert!(text.contains("[F] sync"), "sidebar {row:?}: {text}");
+    }
+    let epic = with_sync_hint(EPIC_FOOTER, true);
+    assert!(epic.chars().count() <= 120, "epic: {epic}");
+}
+
+/// `F` is advertised on a workspace board, beside help, and nowhere else.
+#[test]
+fn workspace_footers_advertise_sync() {
+    for sidebar in [false, true] {
+        for column in 0..=4 {
+            let ws = build_footer_text(None, sidebar, column, false, false, true);
+            assert!(ws.contains("[F] sync  [?] help"), "column {column}: {ws}");
+            let single = build_footer_text(None, sidebar, column, false, false, false);
+            assert!(!single.contains("[F]"), "column {column}: {single}");
+        }
+    }
+    assert!(with_sync_hint(EPIC_FOOTER, true).contains("[F] sync"));
+    assert!(!build_footer_text(Some(WizardStep::Title), false, 0, false, false, true).contains("[F]"));
 }
 
 /// Whatever else it drops, it always says how to find the rest.
@@ -100,11 +127,11 @@ fn every_footer_fits_a_narrow_terminal() {
 fn every_footer_points_at_the_help_overlay() {
     for cyclic in [false, true] {
         for column in 0..=4 {
-            let text = build_footer_text(None, false, column, cyclic, false);
+            let text = build_footer_text(None, false, column, cyclic, false, false);
             assert!(text.contains("[?] help"), "column {column}: {text}");
         }
     }
-    assert!(build_footer_text(None, true, 0, false, false).contains("[?] help"));
+    assert!(build_footer_text(None, true, 0, false, false, false).contains("[?] help"));
 }
 
 const SIDEBAR_ROWS: [SidebarRow; 3] =
@@ -129,7 +156,7 @@ fn every_sidebar_footer_fits_and_points_at_help() {
 fn sidebar_footer_offers_the_repo_list_keys_per_row() {
     let project = sidebar_footer_text(SidebarRow::Project);
     assert!(!project.contains("[a]") && !project.contains("[x]") && !project.contains("[J]"));
-    assert_eq!(project, build_footer_text(None, true, 0, false, false));
+    assert_eq!(project, build_footer_text(None, true, 0, false, false, false));
 
     let workspace = sidebar_footer_text(SidebarRow::Workspace);
     assert!(workspace.contains("[a] add repo"), "{workspace}");
@@ -1843,7 +1870,7 @@ fn test_build_highlighted_text_path_is_entire_line() {
 
 #[test]
 fn test_footer_text_sidebar_focused() {
-    let text = build_footer_text(None, true, 0, false, false);
+    let text = build_footer_text(None, true, 0, false, false, false);
     assert!(text.contains("[j/k] navigate"));
     assert!(text.contains("[e] hide"));
     assert!(text.contains("[E] active task"));
@@ -1852,7 +1879,7 @@ fn test_footer_text_sidebar_focused() {
 
 #[test]
 fn test_footer_text_backlog_column() {
-    let text = build_footer_text(None, false, 0, false, false);
+    let text = build_footer_text(None, false, 0, false, false, false);
     assert!(text.contains("[M] run"));
     assert!(text.contains("[m] plan"));
     assert!(!text.contains("[r] move left"));
@@ -1860,7 +1887,7 @@ fn test_footer_text_backlog_column() {
 
 #[test]
 fn test_footer_text_planning_column() {
-    let text = build_footer_text(None, false, 1, false, false);
+    let text = build_footer_text(None, false, 1, false, false, false);
     assert!(text.contains("[m] run"));
     assert!(!text.contains("[M] run"));
     assert!(!text.contains("[r] move left"));
@@ -1868,7 +1895,7 @@ fn test_footer_text_planning_column() {
 
 #[test]
 fn test_footer_text_running_column() {
-    let text = build_footer_text(None, false, 2, false, false);
+    let text = build_footer_text(None, false, 2, false, false, false);
     assert!(text.contains("[r] back"));
     assert!(text.contains("[m] move"));
 }
@@ -1877,7 +1904,7 @@ fn test_footer_text_running_column() {
 fn test_footer_text_fullscreen_on_enter_hides_ctrl_f() {
     // Columns 1-3 should hide [C-f] when fullscreen_on_enter is true
     for col in 1..=3 {
-        let text = build_footer_text(None, false, col, false, true);
+        let text = build_footer_text(None, false, col, false, true, false);
         assert!(
             !text.contains("[C-f]"),
             "Column {} should hide [C-f] when fullscreen_on_enter=true",
@@ -1886,7 +1913,7 @@ fn test_footer_text_fullscreen_on_enter_hides_ctrl_f() {
     }
     // And show it when false
     for col in 1..=3 {
-        let text = build_footer_text(None, false, col, false, false);
+        let text = build_footer_text(None, false, col, false, false, false);
         assert!(
             text.contains("[C-f]"),
             "Column {} should show [C-f] when fullscreen_on_enter=false",
@@ -1897,14 +1924,14 @@ fn test_footer_text_fullscreen_on_enter_hides_ctrl_f() {
 
 #[test]
 fn test_footer_text_review_column() {
-    let text = build_footer_text(None, false, 3, false, false);
+    let text = build_footer_text(None, false, 3, false, false, false);
     assert!(text.contains("[r] back"));
     assert!(text.contains("[m] move"));
 }
 
 #[test]
 fn test_footer_text_review_column_cyclic() {
-    let text = build_footer_text(None, false, 3, true, false);
+    let text = build_footer_text(None, false, 3, true, false, false);
     assert!(text.contains("[p] next phase"));
     assert!(text.contains("[r] resume"));
     assert!(text.contains("[m] done"));
@@ -1912,7 +1939,7 @@ fn test_footer_text_review_column_cyclic() {
 
 #[test]
 fn test_footer_text_done_column() {
-    let text = build_footer_text(None, false, 4, false, false);
+    let text = build_footer_text(None, false, 4, false, false, false);
     assert!(!text.contains("[m] move"));
     assert!(!text.contains("[r]"));
     assert!(!text.contains("[d] diff"));
@@ -1920,14 +1947,14 @@ fn test_footer_text_done_column() {
 
 #[test]
 fn test_footer_text_input_title() {
-    let text = build_footer_text(Some(WizardStep::Title), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Title), false, 0, false, false, false);
     assert!(text.contains("Enter task title"));
     assert!(text.contains("[Esc] cancel"));
 }
 
 #[test]
 fn test_footer_text_input_description() {
-    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false, false);
     assert!(text.contains("[#] files"));
     assert!(text.contains("[/] skills"));
     assert!(text.contains("[!] tasks"));
@@ -3068,7 +3095,7 @@ fn test_install_plugin_none_clears_config() {
 
 #[test]
 fn test_footer_text_backlog_includes_research() {
-    let text = build_footer_text(None, false, 0, false, false);
+    let text = build_footer_text(None, false, 0, false, false, false);
     assert!(text.contains("[R] research"));
 }
 
@@ -4105,7 +4132,7 @@ fn test_determine_phase_variant_review_passthrough() {
 
 #[test]
 fn test_footer_text_review_non_cyclic_no_next_phase() {
-    let text = build_footer_text(None, false, 3, false, false);
+    let text = build_footer_text(None, false, 3, false, false, false);
     assert!(!text.contains("[p] next phase"));
     assert!(text.contains("[m] move"));
 }
@@ -7986,7 +8013,7 @@ fn test_invariant_long_buffer_with_prefix() {
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_footer_text_select_plugin() {
-    let text = build_footer_text(Some(WizardStep::Plugin), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Plugin), false, 0, false, false, false);
     assert!(text.contains("[j/k] select"));
     assert!(text.contains("[/] filter"));
     assert!(text.contains("Tab"));
@@ -7997,7 +8024,7 @@ fn test_footer_text_select_plugin() {
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_footer_text_description_shows_all_triggers() {
-    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false);
+    let text = build_footer_text(Some(WizardStep::Prompt), false, 0, false, false, false);
     assert!(
         text.contains("[#] files"),
         "Missing files trigger: {}",
@@ -19387,7 +19414,194 @@ fn removing_the_first_repo_lands_on_the_workspace_header() {
     assert_eq!(app.state.repo_filter, None);
 }
 
-// ── the `F` file browser ─────────────────────────────────────────────────────
+// --- Repository history (`L`) ---
+
+#[test]
+fn history_line_parts_split_hash_refs_and_subject() {
+    let line = "abc1234 (HEAD -> main, origin/main) Fix the thing (again)";
+    let parts = history_line_parts(line);
+    assert_eq!(
+        parts,
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Refs, " (HEAD -> main, origin/main)"),
+            (HistoryPart::Subject, " Fix the thing (again)"),
+        ]
+    );
+    assert_eq!(parts.iter().map(|(_, t)| *t).collect::<String>(), line);
+
+    assert_eq!(
+        history_line_parts("abc1234 Plain subject (x)"),
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Subject, " Plain subject (x)"),
+        ]
+    );
+    assert_eq!(
+        history_line_parts("abc1234 (tag: v1)"),
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Refs, " (tag: v1)"),
+        ]
+    );
+    assert_eq!(
+        history_line_parts("(no commits)")[0].0,
+        HistoryPart::Hash
+    );
+    assert!(history_line_parts("").iter().all(|(_, t)| t.is_empty()));
+}
+
+#[test]
+fn every_sidebar_row_offers_the_history_key() {
+    for row in SIDEBAR_ROWS {
+        assert!(sidebar_footer_text(row).contains("[L] log"), "{row:?}");
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+fn app_with_history_mock(rows: Vec<ProjectInfo>, expected: PathBuf) -> App {
+    let mut app = make_test_app();
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_log()
+        .withf(move |p, n| p == expected.as_path() && *n == REPO_HISTORY_COMMITS)
+        .times(1)
+        .returning(|_, _| "abc1234 (HEAD -> main) Initial commit".to_string());
+    app.state.git_ops = Arc::new(mock_git);
+    app.state.projects = rows;
+    app
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn sidebar_history_key_opens_the_project_log() {
+    let mut app = app_with_history_mock(
+        vec![ProjectInfo {
+            name: "proj".into(),
+            path: "/tmp/proj".into(),
+            kind: ProjectKind::Project,
+        }],
+        PathBuf::from("/tmp/proj"),
+    );
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 0;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    let popup = app.state.diff_popup.as_ref().expect("history popup");
+    assert_eq!(popup.kind, TextPopupKind::History);
+    assert_eq!(popup.title, "proj");
+    assert!(popup.diff_content.contains("Initial commit"));
+
+    // Keys go to the popup; Esc closes it and leaves the sidebar focused.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.diff_popup.is_none());
+    assert!(app.state.sidebar_focused);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn sidebar_history_key_on_a_repo_row_reads_the_repo_beneath_the_workspace() {
+    let mut app = app_with_history_mock(
+        vec![
+            ProjectInfo {
+                name: "ws".into(),
+                path: "/tmp/ws".into(),
+                kind: ProjectKind::Workspace,
+            },
+            ProjectInfo {
+                name: "api".into(),
+                path: "/tmp/ws".into(),
+                kind: ProjectKind::Repo("services/api".into()),
+            },
+        ],
+        PathBuf::from("/tmp/ws/services/api"),
+    );
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 1;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    let popup = app.state.diff_popup.as_ref().expect("history popup");
+    assert_eq!(popup.title, "services/api");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn history_key_on_a_workspace_that_is_not_a_repo_warns() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut app = make_test_app();
+    // A strict mock: any `log` call panics.
+    app.state.git_ops = Arc::new(MockGitOperations::new());
+    app.state.projects = vec![ProjectInfo {
+        name: "ws".into(),
+        path: dir.path().to_string_lossy().to_string(),
+        kind: ProjectKind::Workspace,
+    }];
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 0;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    assert!(app.state.diff_popup.is_none());
+    let (msg, _) = app.state.warning_message.as_ref().expect("warning");
+    assert!(msg.contains("repository row"), "{msg}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_history_key_opens_and_draws_the_log() {
+    let mut app = App::new_for_test(
+        None,
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_log()
+        .withf(|p, _| p == std::path::Path::new("/tmp/proj-b"))
+        .times(1)
+        .returning(|_, _| "abc1234 (HEAD -> main) Initial commit".to_string());
+    app.state.git_ops = Arc::new(mock_git);
+    app.state.projects = ["proj-a", "proj-b"]
+        .iter()
+        .map(|n| ProjectInfo {
+            name: n.to_string(),
+            path: format!("/tmp/{n}"),
+            kind: ProjectKind::Project,
+        })
+        .collect();
+    app.state.show_project_list = true;
+    app.state.selected_project = 1;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    assert!(app.state.diff_popup.is_some());
+
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("History: proj-b"), "{screen}");
+    assert!(screen.contains("Initial commit"), "{screen}");
+
+    // Esc closes the popup only; the project list stays open.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.diff_popup.is_none());
+    assert!(app.state.show_project_list);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_footer_shows_a_warning() {
+    let mut app = app_with_projects(1);
+    app.state.show_project_list = true;
+    app.state.warning_message = Some(("History works on a repository row".into(), Instant::now()));
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("History works on a repository row"), "{screen}");
+}
+
+
+// ── the `b` file browser ─────────────────────────────────────────────────────
 
 /// An app on `project` whose `list_files` returns `paths` and records the
 /// directory it was asked to list.
@@ -19434,7 +19648,7 @@ fn test_workspace(root: &Path, rels: &[&str]) -> crate::workspace::Workspace {
     }
 }
 
-/// `F` lists the project, `Enter` on a file shows it, `Esc` goes back to the
+/// `b` lists the project, `Enter` on a file shows it, `Esc` goes back to the
 /// tree with the cursor where it was, `q` closes.
 #[test]
 #[cfg(feature = "test-mocks")]
@@ -19443,7 +19657,7 @@ fn f_opens_the_project_files_and_enter_views_one() {
     std::fs::write(dir.path().join("notes.txt"), "first line\nsecond line\n").unwrap();
     let (mut app, listed) = file_browser_app(dir.path(), &["src/main.rs", "notes.txt"]);
 
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     assert_eq!(*listed.lock().unwrap(), [dir.path().to_path_buf()]);
     app.draw().unwrap();
     let screen = rendered_text(&app);
@@ -19473,7 +19687,7 @@ fn f_opens_the_project_files_and_enter_views_one() {
 fn the_filter_takes_letters_that_the_tree_binds() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = file_browser_app(dir.path(), &["jq.rs", "other.rs"]);
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     app.handle_key(key(KeyCode::Char('/'))).unwrap();
     app.handle_key(key(KeyCode::Char('j'))).unwrap();
     app.handle_key(key(KeyCode::Char('q'))).unwrap();
@@ -19496,7 +19710,7 @@ fn a_listed_path_that_is_not_a_regular_file_shows_a_note() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     let (mut app, _) = file_browser_app(dir.path(), &["sub"]);
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     app.handle_key(key(KeyCode::Enter)).unwrap();
     let view = app.state.file_browser.as_ref().unwrap().viewer.as_ref().unwrap();
     assert_eq!(view.note.as_deref(), Some("not a regular file — not shown"));
@@ -19509,7 +19723,7 @@ fn a_listed_path_that_is_not_a_regular_file_shows_a_note() {
 fn a_listed_file_missing_on_disk_shows_a_note() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = file_browser_app(dir.path(), &["gone.rs"]);
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     app.handle_key(key(KeyCode::Enter)).unwrap();
     let view = app.state.file_browser.as_ref().unwrap().viewer.as_ref().unwrap();
     assert!(view.note.as_deref().unwrap().starts_with("cannot read"));
@@ -19520,7 +19734,7 @@ fn a_listed_file_missing_on_disk_shows_a_note() {
 fn an_empty_listing_warns_instead_of_opening() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = file_browser_app(dir.path(), &[]);
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     assert!(app.state.file_browser.is_none());
     let (msg, _) = app.state.warning_message.as_ref().expect("a warning");
     assert!(msg.contains("no files"), "{msg}");
@@ -19536,7 +19750,7 @@ fn on_a_workspace_f_browses_the_selected_repo() {
     app.state.workspace = Some(test_workspace(dir.path(), &["api", "libs/web"]));
     app.state.repo_filter = Some("libs/web".to_string());
 
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     assert_eq!(*listed.lock().unwrap(), [dir.path().join("libs/web")]);
     assert_eq!(app.state.file_browser.as_ref().unwrap().label, "libs/web");
 }
@@ -19549,7 +19763,7 @@ fn on_a_workspace_with_no_repo_selected_f_browses_the_first_repo() {
     app.state.workspace = Some(test_workspace(dir.path(), &["api", "web"]));
     app.state.repo_filter = None;
 
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     assert_eq!(*listed.lock().unwrap(), [dir.path().join("api")]);
 }
 
@@ -19560,13 +19774,13 @@ fn a_workspace_with_no_repos_warns_and_lists_nothing() {
     let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
     app.state.workspace = Some(test_workspace(dir.path(), &[]));
 
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     assert!(app.state.file_browser.is_none());
     assert!(listed.lock().unwrap().is_empty());
     assert!(app.state.warning_message.is_some());
 }
 
-/// `F` works with the sidebar focused, on the repo its cursor is on.
+/// `b` works with the sidebar focused, on the repo its cursor is on.
 #[test]
 #[cfg(feature = "test-mocks")]
 fn f_works_from_the_sidebar() {
@@ -19574,7 +19788,7 @@ fn f_works_from_the_sidebar() {
     let (mut app, listed) = file_browser_app(dir.path(), &["a.rs"]);
     app.state.sidebar_visible = true;
     app.state.sidebar_focused = true;
-    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Char('b'))).unwrap();
     assert!(app.state.file_browser.is_some());
     assert_eq!(listed.lock().unwrap().len(), 1);
 }

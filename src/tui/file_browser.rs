@@ -1,4 +1,4 @@
-//! The `F` overlay's model: a repository's files as a tree, a fuzzy filter
+//! The `b` overlay's model: a repository's files as a tree, a fuzzy filter
 //! over it, and a read-only viewer for one file.
 //!
 //! Pure — no ratatui, no filesystem, no git. The caller hands in the paths

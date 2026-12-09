@@ -28,7 +28,7 @@ pub const HELP: &[HelpSection] = &[
             e("C-f", "Open the task's pane fullscreen"),
             e("d", "Show the task's git diff"),
             e("D", "Dependency graph overlay"),
-            e("F", "Browse the repo's files, read-only"),
+            e("b", "Browse the repo's files, read-only"),
             e("W", "Serve the board to a phone, and manage paired devices"),
             e("/", "Search tasks"),
             e("x", "Delete task"),
@@ -58,11 +58,13 @@ pub const HELP: &[HelpSection] = &[
         entries: &[
             e(",", "Configuration"),
             e("P", "Select the workflow plugin"),
+            e("F", "Fetch the board's repos; fast-forward each base branch, when safe"),
             e("e", "Toggle the project sidebar"),
             e("E", "Focus the active task from the project sidebar"),
             e("J", "Join a repo's own board into its workspace (sidebar repo row)"),
             e("x", "Remove a repo from the workspace board (sidebar repo row)"),
             e("a", "Add a child repo to the workspace board (sidebar)"),
+            e("L", "Show a repo's recent commits (sidebar / dashboard project list)"),
             e("u", "Install the update, when one was found"),
             e("O", "Toggle the orchestrator (--experimental)"),
         ],
@@ -130,7 +132,7 @@ pub const HELP: &[HelpSection] = &[
         ],
     },
     HelpSection {
-        title: "Files (F)",
+        title: "Files (b)",
         entries: &[
             e("j k  ↓↑", "Move through the tree"),
             e("l h  →←", "Open / close a folder, or go to its parent"),
