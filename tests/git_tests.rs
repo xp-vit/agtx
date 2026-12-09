@@ -1119,3 +1119,231 @@ fn a_branch_with_commits_still_merges() {
         git::MergeOutcome::Merged
     );
 }
+
+// =============================================================================
+// sync_repo — fetch and fast-forward the base branch
+// =============================================================================
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn clone_of(remote: &std::path::Path, into: &std::path::Path) {
+    git_in(
+        into.parent().unwrap(),
+        &["clone", "--quiet", remote.to_str().unwrap(), into.to_str().unwrap()],
+    );
+    git_in(into, &["config", "user.email", "test@test.com"]);
+    git_in(into, &["config", "user.name", "Test User"]);
+}
+
+fn commit_file(dir: &std::path::Path, name: &str, body: &str) {
+    std::fs::write(dir.join(name), body).unwrap();
+    git_in(dir, &["add", name]);
+    git_in(dir, &["commit", "--quiet", "-m", name]);
+}
+
+/// A bare remote seeded from `setup_git_repo`, the clone under test, and a
+/// second clone that plays "someone else pushing".
+struct SyncFixture {
+    _tmp: TempDir,
+    remote: PathBuf,
+    local: PathBuf,
+    other: PathBuf,
+}
+
+fn sync_fixture() -> SyncFixture {
+    let seed = setup_git_repo();
+    let tmp = TempDir::new().unwrap();
+    let remote = tmp.path().join("remote.git");
+    git_in(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            seed.path().to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ],
+    );
+    let local = tmp.path().join("local");
+    let other = tmp.path().join("other");
+    clone_of(&remote, &local);
+    clone_of(&remote, &other);
+    SyncFixture { _tmp: tmp, remote, local, other }
+}
+
+fn push_upstream_commit(f: &SyncFixture, name: &str) {
+    commit_file(&f.other, name, name);
+    git_in(&f.other, &["push", "--quiet", "origin", "main"]);
+}
+
+#[test]
+fn sync_fast_forwards_a_clean_checkout_on_base() {
+    let f = sync_fixture();
+    push_upstream_commit(&f, "a.txt");
+    let remote_head = git_in(&f.other, &["rev-parse", "HEAD"]);
+
+    let out = git::sync_repo(&f.local, "main").unwrap();
+
+    assert_eq!(out, git::SyncOutcome::FastForwarded(1));
+    assert_eq!(git_in(&f.local, &["rev-parse", "HEAD"]), remote_head);
+    assert!(f.local.join("a.txt").exists());
+}
+
+#[test]
+fn sync_reports_up_to_date() {
+    let f = sync_fixture();
+    assert_eq!(git::sync_repo(&f.local, "main").unwrap(), git::SyncOutcome::UpToDate);
+}
+
+#[test]
+fn sync_local_commits_ahead_only_is_up_to_date() {
+    let f = sync_fixture();
+    commit_file(&f.local, "mine.txt", "x");
+    let head = git_in(&f.local, &["rev-parse", "HEAD"]);
+    assert_eq!(git::sync_repo(&f.local, "main").unwrap(), git::SyncOutcome::UpToDate);
+    assert_eq!(git_in(&f.local, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn sync_fetches_only_with_tracked_changes() {
+    let f = sync_fixture();
+    push_upstream_commit(&f, "a.txt");
+    let before = git_in(&f.local, &["rev-parse", "HEAD"]);
+    std::fs::write(f.local.join("README.md"), "edited").unwrap();
+
+    let out = git::sync_repo(&f.local, "main").unwrap();
+
+    assert!(
+        matches!(&out, git::SyncOutcome::FetchedOnly(r) if r.contains("uncommitted")),
+        "{out:?}"
+    );
+    assert_eq!(git_in(&f.local, &["rev-parse", "HEAD"]), before);
+    assert_eq!(
+        git_in(&f.local, &["rev-parse", "origin/main"]),
+        git_in(&f.other, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(std::fs::read_to_string(f.local.join("README.md")).unwrap(), "edited");
+}
+
+#[test]
+fn sync_untracked_files_do_not_block() {
+    let f = sync_fixture();
+    push_upstream_commit(&f, "a.txt");
+    std::fs::write(f.local.join("scratch.txt"), "mine").unwrap();
+
+    assert_eq!(git::sync_repo(&f.local, "main").unwrap(), git::SyncOutcome::FastForwarded(1));
+    assert!(f.local.join("scratch.txt").exists());
+}
+
+#[test]
+fn sync_moves_base_ref_when_on_another_branch() {
+    let f = sync_fixture();
+    push_upstream_commit(&f, "a.txt");
+    git_in(&f.local, &["checkout", "--quiet", "-b", "feature"]);
+    std::fs::write(f.local.join("README.md"), "wip").unwrap();
+    let feature_head = git_in(&f.local, &["rev-parse", "HEAD"]);
+
+    let out = git::sync_repo(&f.local, "main").unwrap();
+
+    assert_eq!(out, git::SyncOutcome::FastForwarded(1));
+    assert_eq!(
+        git_in(&f.local, &["rev-parse", "main"]),
+        git_in(&f.other, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(git_in(&f.local, &["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+    assert_eq!(git_in(&f.local, &["rev-parse", "HEAD"]), feature_head);
+    assert_eq!(std::fs::read_to_string(f.local.join("README.md")).unwrap(), "wip");
+    assert!(!f.local.join("a.txt").exists());
+}
+
+#[test]
+fn sync_leaves_base_checked_out_in_another_worktree() {
+    let f = sync_fixture();
+    push_upstream_commit(&f, "a.txt");
+    git_in(&f.local, &["checkout", "--quiet", "-b", "feature"]);
+    let wt = f.local.parent().unwrap().join("wt-main");
+    git_in(&f.local, &["worktree", "add", "--quiet", wt.to_str().unwrap(), "main"]);
+    let before = git_in(&f.local, &["rev-parse", "main"]);
+
+    let out = git::sync_repo(&f.local, "main").unwrap();
+
+    assert!(
+        matches!(&out, git::SyncOutcome::FetchedOnly(r) if r.contains("another worktree")),
+        "{out:?}"
+    );
+    assert_eq!(git_in(&f.local, &["rev-parse", "main"]), before);
+}
+
+#[test]
+fn sync_refuses_a_diverged_base() {
+    let f = sync_fixture();
+    push_upstream_commit(&f, "a.txt");
+    commit_file(&f.local, "mine.txt", "x");
+    let before = git_in(&f.local, &["rev-parse", "HEAD"]);
+
+    let out = git::sync_repo(&f.local, "main").unwrap();
+
+    assert!(
+        matches!(&out, git::SyncOutcome::FetchedOnly(r) if r.contains("diverged")),
+        "{out:?}"
+    );
+    assert_eq!(git_in(&f.local, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn sync_skips_a_repo_with_no_remote() {
+    let repo = setup_git_repo();
+    assert_eq!(
+        git::sync_repo(repo.path(), "main").unwrap(),
+        git::SyncOutcome::Skipped("no remote".to_string())
+    );
+}
+
+#[test]
+fn sync_skips_a_missing_base_branch() {
+    let f = sync_fixture();
+    assert!(matches!(
+        git::sync_repo(&f.local, "nope").unwrap(),
+        git::SyncOutcome::Skipped(_)
+    ));
+}
+
+#[test]
+fn sync_follows_a_configured_non_origin_upstream() {
+    let f = sync_fixture();
+    // Re-point `main` at a remote called `up/stream` (a name with a slash);
+    // `origin` stays, so following `origin` would be the wrong answer.
+    git_in(&f.local, &["remote", "add", "up/stream", f.remote.to_str().unwrap()]);
+    git_in(&f.local, &["fetch", "--quiet", "up/stream"]);
+    git_in(&f.local, &["branch", "--set-upstream-to=up/stream/main", "main"]);
+    push_upstream_commit(&f, "a.txt");
+
+    let out = git::sync_repo(&f.local, "main").unwrap();
+
+    assert_eq!(out, git::SyncOutcome::FastForwarded(1));
+    assert_eq!(
+        git_in(&f.local, &["rev-parse", "up/stream/main"]),
+        git_in(&f.other, &["rev-parse", "HEAD"])
+    );
+    // origin was not the remote fetched.
+    assert_ne!(
+        git_in(&f.local, &["rev-parse", "origin/main"]),
+        git_in(&f.other, &["rev-parse", "HEAD"])
+    );
+}
+
+#[test]
+fn sync_reports_a_failed_fetch() {
+    let f = sync_fixture();
+    git_in(&f.local, &["remote", "set-url", "origin", "/nonexistent/agtx-remote.git"]);
+    let out = git::sync_repo(&f.local, "main").unwrap();
+    assert!(matches!(out, git::SyncOutcome::Failed(_)), "{out:?}");
+}

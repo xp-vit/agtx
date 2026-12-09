@@ -134,6 +134,7 @@ agtx --version
 | `?` | Show every keyboard shortcut |
 | `u` | Update agtx (only shown when a new release is available) |
 | `W` | Serve the board to a phone (QR pairing, device list) |
+| `F` | Fetch the board's repos and fast-forward each base branch, when safe |
 | `O` | Toggle orchestrator agent (`--experimental`) |
 | `e` | Toggle project sidebar |
 | `E` | From the project sidebar, focus the selected project's active task |
