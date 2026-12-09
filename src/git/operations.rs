@@ -287,11 +287,15 @@ impl GitOperations for RealGitOps {
     fn list_files(&self, project_path: &Path) -> Vec<String> {
         std::process::Command::new("git")
             .current_dir(project_path)
-            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            // `-z`: paths verbatim, NUL-separated. Without it git C-quotes any
+            // path with a non-ASCII byte, quote or newline (`core.quotePath`),
+            // and the quoted form names no file on disk.
+            .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
             .output()
             .map(|o| {
                 String::from_utf8_lossy(&o.stdout)
-                    .lines()
+                    .split('\0')
+                    .filter(|p| !p.is_empty())
                     .map(String::from)
                     .collect()
             })

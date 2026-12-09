@@ -19488,6 +19488,21 @@ fn the_filter_takes_letters_that_the_tree_binds() {
     assert!(browser.filter.is_none());
 }
 
+/// A listed path that is not a regular file (a directory here; a FIFO behind
+/// a symlink in the wild) is never read: reading a FIFO would block the UI.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_listed_path_that_is_not_a_regular_file_shows_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let (mut app, _) = file_browser_app(dir.path(), &["sub"]);
+    app.handle_key(key(KeyCode::Char('F'))).unwrap();
+    app.handle_key(key(KeyCode::Enter)).unwrap();
+    let view = app.state.file_browser.as_ref().unwrap().viewer.as_ref().unwrap();
+    assert_eq!(view.note.as_deref(), Some("not a regular file — not shown"));
+    assert!(view.lines.is_empty());
+}
+
 /// A file that cannot be read opens with a note instead of failing.
 #[test]
 #[cfg(feature = "test-mocks")]

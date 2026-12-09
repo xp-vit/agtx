@@ -7479,6 +7479,10 @@ impl App {
         let full = browser.root.join(&rel);
         let view = match std::fs::metadata(&full) {
             Err(e) => file_browser::FileView::note_only(&rel, format!("cannot read: {e}")),
+            // A symlink to a FIFO or device would block the UI thread on read.
+            Ok(meta) if !meta.is_file() => {
+                file_browser::FileView::note_only(&rel, "not a regular file — not shown")
+            }
             Ok(meta) if meta.len() > file_browser::MAX_VIEW_BYTES => {
                 file_browser::FileView::note_only(
                     &rel,
