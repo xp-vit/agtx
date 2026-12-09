@@ -78,14 +78,64 @@ impl SidebarRow {
 fn sidebar_footer_text(row: SidebarRow) -> &'static str {
     match row {
         SidebarRow::Project => {
-            "[j/k] navigate  [Enter] board  [E] active task  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [E] active task  [L] log  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Workspace => {
-            "[j/k] navigate  [Enter] board  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Repo => {
-            "[j/k] navigate  [Enter] board  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
         }
+    }
+}
+
+/// How many commits `L` shows for a repository.
+const REPO_HISTORY_COMMITS: usize = 20;
+
+/// A piece of one `git log --oneline --decorate` line, for colouring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryPart {
+    Hash,
+    Refs,
+    Subject,
+}
+
+/// Split `abc1234 (HEAD -> main, tag: v1) subject` into hash, ref names and
+/// subject. The ref group is only recognised directly after the hash, so a
+/// subject that merely contains parentheses stays one piece. Concatenating the
+/// parts gives back the line.
+fn history_line_parts(line: &str) -> Vec<(HistoryPart, &str)> {
+    let Some(space) = line.find(' ') else {
+        return vec![(HistoryPart::Hash, line)];
+    };
+    let (hash, rest) = line.split_at(space);
+    let mut parts = vec![(HistoryPart::Hash, hash)];
+    if rest.starts_with(" (") {
+        if let Some(close) = rest.find(") ").map(|i| i + 1).or_else(|| {
+            rest.ends_with(')').then_some(rest.len())
+        }) {
+            let (refs, subject) = rest.split_at(close);
+            parts.push((HistoryPart::Refs, refs));
+            if !subject.is_empty() {
+                parts.push((HistoryPart::Subject, subject));
+            }
+            return parts;
+        }
+    }
+    parts.push((HistoryPart::Subject, rest));
+    parts
+}
+
+/// The repository whose history `L` shows for a project-list row: the
+/// project itself, a workspace repo beneath its workspace, or a workspace
+/// directory only when it is itself the top of a git repository (not merely
+/// inside one, which would show an unrelated parent's history).
+fn history_repo_dir(project: &ProjectInfo) -> Option<PathBuf> {
+    let root = PathBuf::from(&project.path);
+    match &project.kind {
+        ProjectKind::Project => Some(root),
+        ProjectKind::Repo(rel) => Some(root.join(rel)),
+        ProjectKind::Workspace => crate::git::is_git_toplevel(&root).then_some(root),
     }
 }
 
@@ -713,10 +763,20 @@ enum PrCreationStatus {
     Error,
 }
 
-/// State for git diff popup
+/// What a `DiffPopup` shows: it sets the title and how lines are coloured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextPopupKind {
+    /// A task's diff (`d`).
+    Diff,
+    /// A repository's recent commits (`L` on a project list).
+    History,
+}
+
+/// A read-only, scrollable text popup: a task's diff or a repo's history.
 #[derive(Debug, Clone)]
 struct DiffPopup {
-    task_title: String,
+    kind: TextPopupKind,
+    title: String,
     diff_content: String,
     scroll_offset: usize,
 }
@@ -3137,70 +3197,9 @@ impl App {
             draw_config_editor(state, editor, frame, area);
         }
 
-        // Git diff popup
+        // Git diff / history popup
         if let Some(ref popup) = state.diff_popup {
-            let popup_area = centered_rect(80, 80, area);
-            frame.render_widget(Clear, popup_area);
-
-            let popup_chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1), // Title bar
-                    Constraint::Min(0),    // Diff content
-                    Constraint::Length(1), // Footer
-                ])
-                .split(popup_area);
-
-            // Title bar
-            let title = format!(" Diff: {} ", popup.task_title);
-            let title_bar = Paragraph::new(title).style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(hex_to_color(&state.config.theme.color_popup_header)),
-            );
-            frame.render_widget(title_bar, popup_chunks[0]);
-
-            // Diff content with syntax highlighting
-            let lines: Vec<Line> = popup
-                .diff_content
-                .lines()
-                .skip(popup.scroll_offset)
-                .take(popup_chunks[1].height.saturating_sub(2) as usize)
-                .map(|line| {
-                    let style = if line.starts_with('+') && !line.starts_with("+++") {
-                        Style::default().fg(Color::Green)
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        Style::default().fg(Color::Red)
-                    } else if line.starts_with("@@") {
-                        Style::default().fg(Color::Cyan)
-                    } else if line.starts_with("diff ") || line.starts_with("index ") {
-                        Style::default().fg(hex_to_color(&state.config.theme.color_selected))
-                    } else {
-                        Style::default().fg(Color::White)
-                    };
-                    Line::from(Span::styled(line, style))
-                })
-                .collect();
-
-            let diff_content =
-                Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(
-                    Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
-                ));
-            frame.render_widget(diff_content, popup_chunks[1]);
-
-            // Footer with scroll info
-            let total_lines = popup.diff_content.lines().count();
-            let footer_text = format!(
-                " [j/k] scroll  [d/u] page  [g/G] top/bottom  [q/Esc] close  ({}/{}) ",
-                popup.scroll_offset + 1,
-                total_lines
-            );
-            let footer = Paragraph::new(footer_text).style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(hex_to_color(&state.config.theme.color_dimmed)),
-            );
-            frame.render_widget(footer, popup_chunks[2]);
+            Self::draw_diff_popup(state, popup, frame, area);
         }
 
         // Dependency-graph overlay
@@ -4059,6 +4058,90 @@ impl App {
         );
     }
 
+    /// Draw the diff / history popup. Called from both the board and the
+    /// dashboard, since `L` opens it from either project list.
+    fn draw_diff_popup(state: &AppState, popup: &DiffPopup, frame: &mut Frame, area: Rect) {
+        let popup_area = centered_rect(80, 80, area);
+        frame.render_widget(Clear, popup_area);
+
+        let popup_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1), // Title bar
+                Constraint::Min(0),    // Content
+                Constraint::Length(1), // Footer
+            ])
+            .split(popup_area);
+
+        let label = match popup.kind {
+            TextPopupKind::Diff => "Diff",
+            TextPopupKind::History => "History",
+        };
+        let title = format!(" {}: {} ", label, popup.title);
+        let title_bar = Paragraph::new(title).style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(hex_to_color(&state.config.theme.color_popup_header)),
+        );
+        frame.render_widget(title_bar, popup_chunks[0]);
+
+        let selected = hex_to_color(&state.config.theme.color_selected);
+        let lines: Vec<Line> = popup
+            .diff_content
+            .lines()
+            .skip(popup.scroll_offset)
+            .take(popup_chunks[1].height.saturating_sub(2) as usize)
+            .map(|line| match popup.kind {
+                TextPopupKind::Diff => {
+                    let style = if line.starts_with('+') && !line.starts_with("+++") {
+                        Style::default().fg(Color::Green)
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        Style::default().fg(Color::Red)
+                    } else if line.starts_with("@@") {
+                        Style::default().fg(Color::Cyan)
+                    } else if line.starts_with("diff ") || line.starts_with("index ") {
+                        Style::default().fg(selected)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    Line::from(Span::styled(line, style))
+                }
+                TextPopupKind::History => Line::from(
+                    history_line_parts(line)
+                        .into_iter()
+                        .map(|(part, text)| {
+                            let style = match part {
+                                HistoryPart::Hash => Style::default().fg(selected),
+                                HistoryPart::Refs => Style::default().fg(Color::Cyan),
+                                HistoryPart::Subject => Style::default().fg(Color::White),
+                            };
+                            Span::styled(text, style)
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+            })
+            .collect();
+
+        let content =
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(
+                Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
+            ));
+        frame.render_widget(content, popup_chunks[1]);
+
+        let total_lines = popup.diff_content.lines().count();
+        let footer_text = format!(
+            " [j/k] scroll  [d/u] page  [g/G] top/bottom  [q/Esc] close  ({}/{}) ",
+            popup.scroll_offset + 1,
+            total_lines
+        );
+        let footer = Paragraph::new(footer_text).style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(hex_to_color(&state.config.theme.color_dimmed)),
+        );
+        frame.render_widget(footer, popup_chunks[2]);
+    }
+
     fn draw_dashboard(state: &AppState, frame: &mut Frame, area: Rect) {
         let dimmed_color = hex_to_color(&state.config.theme.color_dimmed);
         let selected_color = hex_to_color(&state.config.theme.color_selected);
@@ -4140,7 +4223,7 @@ impl App {
 
             let list = List::new(items).block(
                 Block::default()
-                    .title(" Projects [j/k] navigate [Enter] open [Esc] back ")
+                    .title(" Projects [j/k] navigate [Enter] open [L] log [Esc] back ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(selected_color)),
             );
@@ -4172,16 +4255,30 @@ impl App {
             frame.render_widget(options, chunks[1]);
         }
 
-        // Footer
-        let footer_text = if state.update_available.is_some() {
-            " [p] projects  [n] new project  [u] update  [q] quit "
+        // Footer: a warning takes the line while it lasts, as on the board.
+        let warning = state
+            .warning_message
+            .as_ref()
+            .filter(|(_, created)| created.elapsed() < std::time::Duration::from_secs(5));
+        let footer = if let Some((msg, _)) = warning {
+            Paragraph::new(format!(" {} ", msg))
+                .style(Style::default().fg(Color::Yellow))
+                .block(Block::default().borders(Borders::ALL))
         } else {
-            " [p] projects  [n] new project  [q] quit "
+            let footer_text = if state.update_available.is_some() {
+                " [p] projects  [n] new project  [u] update  [q] quit "
+            } else {
+                " [p] projects  [n] new project  [q] quit "
+            };
+            Paragraph::new(footer_text)
+                .style(Style::default().fg(dimmed_color))
+                .block(Block::default().borders(Borders::ALL))
         };
-        let footer = Paragraph::new(footer_text)
-            .style(Style::default().fg(dimmed_color))
-            .block(Block::default().borders(Borders::ALL));
         frame.render_widget(footer, chunks[2]);
+
+        if let Some(ref popup) = state.diff_popup {
+            Self::draw_diff_popup(state, popup, frame, area);
+        }
     }
 
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
@@ -4694,6 +4791,29 @@ impl App {
             ));
         }
         None
+    }
+
+    /// `L` on a project list (sidebar or dashboard): show the row's recent
+    /// commits in the read-only text popup.
+    fn open_repo_history(&mut self, project: &ProjectInfo) {
+        let Some(dir) = history_repo_dir(project) else {
+            self.state.warning_message = Some((
+                "History works on a repository row".to_string(),
+                Instant::now(),
+            ));
+            return;
+        };
+        let content = self.state.git_ops.log(&dir, REPO_HISTORY_COMMITS);
+        let title = match &project.kind {
+            ProjectKind::Repo(rel) => rel.clone(),
+            _ => project.name.clone(),
+        };
+        self.state.diff_popup = Some(DiffPopup {
+            kind: TextPopupKind::History,
+            title,
+            diff_content: content,
+            scroll_offset: 0,
+        });
     }
 
     /// `x` on a sidebar repo row: offer to take that repository off the
@@ -5724,6 +5844,13 @@ impl App {
                         self.state.sidebar_visible = false;
                     }
                 }
+                KeyCode::Char('L') => {
+                    if let Some(project) =
+                        self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.open_repo_history(&project);
+                    }
+                }
                 KeyCode::Esc => {
                     self.state.show_project_list = false;
                 }
@@ -5841,6 +5968,13 @@ impl App {
                         .cloned()
                     {
                         self.open_repo_add(&project);
+                    }
+                }
+                KeyCode::Char('L') => {
+                    if let Some(project) =
+                        self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.open_repo_history(&project);
                     }
                 }
                 _ => {}
@@ -7400,7 +7534,8 @@ impl App {
             };
 
             self.state.diff_popup = Some(DiffPopup {
-                task_title: task.title.clone(),
+                kind: TextPopupKind::Diff,
+                title: task.title.clone(),
                 diff_content,
                 scroll_offset: 0,
             });

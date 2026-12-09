@@ -19386,3 +19386,189 @@ fn removing_the_first_repo_lands_on_the_workspace_header() {
     );
     assert_eq!(app.state.repo_filter, None);
 }
+
+// --- Repository history (`L`) ---
+
+#[test]
+fn history_line_parts_split_hash_refs_and_subject() {
+    let line = "abc1234 (HEAD -> main, origin/main) Fix the thing (again)";
+    let parts = history_line_parts(line);
+    assert_eq!(
+        parts,
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Refs, " (HEAD -> main, origin/main)"),
+            (HistoryPart::Subject, " Fix the thing (again)"),
+        ]
+    );
+    assert_eq!(parts.iter().map(|(_, t)| *t).collect::<String>(), line);
+
+    assert_eq!(
+        history_line_parts("abc1234 Plain subject (x)"),
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Subject, " Plain subject (x)"),
+        ]
+    );
+    assert_eq!(
+        history_line_parts("abc1234 (tag: v1)"),
+        vec![
+            (HistoryPart::Hash, "abc1234"),
+            (HistoryPart::Refs, " (tag: v1)"),
+        ]
+    );
+    assert_eq!(
+        history_line_parts("(no commits)")[0].0,
+        HistoryPart::Hash
+    );
+    assert!(history_line_parts("").iter().all(|(_, t)| t.is_empty()));
+}
+
+#[test]
+fn every_sidebar_row_offers_the_history_key() {
+    for row in SIDEBAR_ROWS {
+        assert!(sidebar_footer_text(row).contains("[L] log"), "{row:?}");
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+fn app_with_history_mock(rows: Vec<ProjectInfo>, expected: PathBuf) -> App {
+    let mut app = make_test_app();
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_log()
+        .withf(move |p, n| p == expected.as_path() && *n == REPO_HISTORY_COMMITS)
+        .times(1)
+        .returning(|_, _| "abc1234 (HEAD -> main) Initial commit".to_string());
+    app.state.git_ops = Arc::new(mock_git);
+    app.state.projects = rows;
+    app
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn sidebar_history_key_opens_the_project_log() {
+    let mut app = app_with_history_mock(
+        vec![ProjectInfo {
+            name: "proj".into(),
+            path: "/tmp/proj".into(),
+            kind: ProjectKind::Project,
+        }],
+        PathBuf::from("/tmp/proj"),
+    );
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 0;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    let popup = app.state.diff_popup.as_ref().expect("history popup");
+    assert_eq!(popup.kind, TextPopupKind::History);
+    assert_eq!(popup.title, "proj");
+    assert!(popup.diff_content.contains("Initial commit"));
+
+    // Keys go to the popup; Esc closes it and leaves the sidebar focused.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.diff_popup.is_none());
+    assert!(app.state.sidebar_focused);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn sidebar_history_key_on_a_repo_row_reads_the_repo_beneath_the_workspace() {
+    let mut app = app_with_history_mock(
+        vec![
+            ProjectInfo {
+                name: "ws".into(),
+                path: "/tmp/ws".into(),
+                kind: ProjectKind::Workspace,
+            },
+            ProjectInfo {
+                name: "api".into(),
+                path: "/tmp/ws".into(),
+                kind: ProjectKind::Repo("services/api".into()),
+            },
+        ],
+        PathBuf::from("/tmp/ws/services/api"),
+    );
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 1;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    let popup = app.state.diff_popup.as_ref().expect("history popup");
+    assert_eq!(popup.title, "services/api");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn history_key_on_a_workspace_that_is_not_a_repo_warns() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut app = make_test_app();
+    // A strict mock: any `log` call panics.
+    app.state.git_ops = Arc::new(MockGitOperations::new());
+    app.state.projects = vec![ProjectInfo {
+        name: "ws".into(),
+        path: dir.path().to_string_lossy().to_string(),
+        kind: ProjectKind::Workspace,
+    }];
+    app.state.sidebar_visible = true;
+    app.state.sidebar_focused = true;
+    app.state.selected_project = 0;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    assert!(app.state.diff_popup.is_none());
+    let (msg, _) = app.state.warning_message.as_ref().expect("warning");
+    assert!(msg.contains("repository row"), "{msg}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_history_key_opens_and_draws_the_log() {
+    let mut app = App::new_for_test(
+        None,
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_log()
+        .withf(|p, _| p == std::path::Path::new("/tmp/proj-b"))
+        .times(1)
+        .returning(|_, _| "abc1234 (HEAD -> main) Initial commit".to_string());
+    app.state.git_ops = Arc::new(mock_git);
+    app.state.projects = ["proj-a", "proj-b"]
+        .iter()
+        .map(|n| ProjectInfo {
+            name: n.to_string(),
+            path: format!("/tmp/{n}"),
+            kind: ProjectKind::Project,
+        })
+        .collect();
+    app.state.show_project_list = true;
+    app.state.selected_project = 1;
+
+    press_key(&mut app, KeyCode::Char('L'));
+    assert!(app.state.diff_popup.is_some());
+
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("History: proj-b"), "{screen}");
+    assert!(screen.contains("Initial commit"), "{screen}");
+
+    // Esc closes the popup only; the project list stays open.
+    press_key(&mut app, KeyCode::Esc);
+    assert!(app.state.diff_popup.is_none());
+    assert!(app.state.show_project_list);
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_footer_shows_a_warning() {
+    let mut app = app_with_projects(1);
+    app.state.show_project_list = true;
+    app.state.warning_message = Some(("History works on a repository row".into(), Instant::now()));
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("History works on a repository row"), "{screen}");
+}
