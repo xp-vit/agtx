@@ -12,8 +12,10 @@
 //! shapes: the worktree writers and this module both build from them, so the
 //! two paths cannot drift apart.
 //!
-//! Claude is not covered: it registers via `claude mcp add-json` inside its
-//! own command string (`operations.rs`), which also carries its cleanup.
+//! Claude's orchestrator is not covered: it registers via `claude mcp
+//! add-json` inside its own command string (`operations.rs`), which also
+//! carries its cleanup. Its *worktree* `.mcp.json` still builds from
+//! [`entry_json`].
 
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -38,9 +40,10 @@ pub(crate) fn orchestrator_mcp_target(kind: McpConfigKind) -> Option<&'static st
 }
 
 /// The agtx MCP server entry in the shape a file-based agent's JSON config
-/// file expects: the server-map key and the `agtx` value. `None` for the
-/// kinds that carry no JSON entry (Claude registers via CLI; the TOML kinds
-/// use [`entry_toml`]).
+/// file expects: the server-map key and the `agtx` value. `None` for the TOML
+/// kinds, which use [`entry_toml`]. `ClaudeJson` is the worktree `.mcp.json`
+/// shape; [`register`] never reaches it, because
+/// [`orchestrator_mcp_target`] gives Claude no file.
 pub(crate) fn entry_json(
     kind: McpConfigKind,
     agtx_bin: &str,
@@ -62,7 +65,8 @@ pub(crate) fn entry_json(
                 "trust": true
             }),
         )),
-        McpConfigKind::CursorJson
+        McpConfigKind::ClaudeJson
+        | McpConfigKind::CursorJson
         | McpConfigKind::AntigravityJsonMerge
         | McpConfigKind::PiJsonMerge => Some((
             "mcpServers",
@@ -71,9 +75,7 @@ pub(crate) fn entry_json(
                 "args": ["mcp-serve", project_path]
             }),
         )),
-        McpConfigKind::ClaudeJson
-        | McpConfigKind::CodexToml
-        | McpConfigKind::GrokTomlMerge => None,
+        McpConfigKind::CodexToml | McpConfigKind::GrokTomlMerge => None,
     }
 }
 
@@ -131,7 +133,7 @@ pub(crate) fn register(
     } else if let Some(table) = entry_toml(kind, agtx_bin, project_path) {
         merge_toml(&file, &table, pre_existed, &backup_path)?
     } else {
-        return None; // ClaudeJson: registers via CLI, not a config file
+        return None; // unreachable today: every kind has a JSON or TOML entry
     };
 
     if let Some(parent) = file.parent() {

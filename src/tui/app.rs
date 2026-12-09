@@ -8059,7 +8059,13 @@ impl App {
                 );
                 let tmux_ops = Arc::clone(&self.state.tmux_ops);
                 let agent_name = task.agent.clone();
+                let worktree = task.worktree_path.clone();
                 std::thread::spawn(move || {
+                    // The skill merges inside the worktree; a hidden agtx file
+                    // would make that merge abort.
+                    if let Some(wt) = worktree {
+                        restore_hidden_agtx_files(Path::new(&wt));
+                    }
                     send_skill_and_prompt(
                         &tmux_ops,
                         &session,
@@ -9098,6 +9104,9 @@ impl App {
                             std::thread::spawn(move || {
                                 match git_ops.fetch_and_check_conflicts(Path::new(&wt)) {
                                     Ok(true) => {
+                                        // The skill merges inside the worktree; a
+                                        // hidden agtx file would make it abort.
+                                        restore_hidden_agtx_files(Path::new(&wt));
                                         let skill_cmd = skills::transform_plugin_command(
                                             "/agtx:merge-conflicts",
                                             &agent_name,
@@ -9593,7 +9602,9 @@ fn cleanup_task_resources(
 
 /// The paths agtx writes into a worktree, as git exclude patterns.
 ///
-/// Must track the writers in `write_skills_to_worktree`, `write_mcp_config` and
+/// Drives two things: the exclude (`exclude_agtx_files_from_git`, untracked
+/// files) and the skip-worktree bit (`hide_agtx_edits_to_tracked_files`,
+/// files the project tracks). Must track the writers in `write_skills_to_worktree`, `write_mcp_config` and
 /// `write_hook_config`. Deliberately specific rather than whole dotdirs: a
 /// project may keep its own `.claude/` or `.cursor/` content, and only the
 /// entries agtx creates are agtx's to hide.
@@ -9620,6 +9631,7 @@ const AGTX_WRITTEN_PATHS: &[&str] = &[
     ".github/agents/agtx/",
     ".pi/mcp.json",
     ".pi/skills/agtx-*/",
+    ".opencode/plugins/agtx-status.ts",
 ];
 
 /// Marks agtx's block in `info/exclude` so it is written once and is obvious to
@@ -9700,6 +9712,152 @@ fn exclude_agtx_files_from_git(worktree: &Path) {
     if let Err(e) = std::fs::write(&exclude, out) {
         tracing::warn!(path = %exclude.display(), error = %e, "Failed to write git exclude");
     }
+}
+
+/// `AGTX_WRITTEN_PATHS` as git pathspecs. A trailing `/` is dropped: as a
+/// pathspec `dir` already matches everything under it, and in a wildcard entry
+/// (`agtx-*/`) the `*` crosses `/` while the trailing slash would demand a path
+/// that ends in one.
+fn agtx_pathspecs() -> impl Iterator<Item = &'static str> {
+    AGTX_WRITTEN_PATHS.iter().map(|p| p.trim_end_matches('/'))
+}
+
+/// Run git in `dir`; stdout on success, `None` (logged) on any failure.
+fn git_in(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    match std::process::Command::new("git").current_dir(dir).args(args).output() {
+        Ok(out) if out.status.success() => Some(out.stdout),
+        Ok(out) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                cmd = args.first().copied().unwrap_or(""),
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "git failed"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "git did not run");
+            None
+        }
+    }
+}
+
+/// Split NUL-separated git output into paths.
+fn nul_paths(raw: &[u8]) -> Vec<String> {
+    raw.split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect()
+}
+
+/// True only for a provably *linked* worktree (its own git dir differs from the
+/// common one) whose toplevel is `path`. Anything else — the main checkout, a
+/// `skip_worktree` project root, a directory git cannot read — is `false`.
+fn is_linked_worktree_root(path: &Path) -> bool {
+    let rev = |args: &[&str]| {
+        git_in(path, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
+    };
+    let (Some(common), Some(dir), Some(top)) = (
+        rev(&["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        rev(&["rev-parse", "--path-format=absolute", "--git-dir"]),
+        rev(&["rev-parse", "--show-toplevel"]),
+    ) else {
+        return false;
+    };
+    if common == dir {
+        return false;
+    }
+    matches!(
+        (Path::new(&top).canonicalize(), path.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// Hide agtx's edits to files the project **tracks**, so they do not read as
+/// the agent's work.
+///
+/// The exclude cannot do this — exclude patterns affect untracked files only.
+/// A project that commits `.mcp.json` (or `.codex/config.toml`, …) gets agtx's
+/// merged entry written into every worktree's checkout of it, and without this
+/// `git status` shows it modified, `git add -A` in the phase skills commits it
+/// onto the task branch, and the merge carries a machine-local binary path into
+/// the project.
+///
+/// Sets `--skip-worktree` on every tracked file under `AGTX_WRITTEN_PATHS` that
+/// differs from the index. Measured against git 2.55: with the bit set,
+/// `git status` is clean, `git add -A` skips the file, and a merge run in the
+/// project root is unaffected. The bit lives in the linked worktree's **own**
+/// index and dies with `git worktree remove`. It is never set in a main
+/// checkout (a `skip_worktree` project), where it would persist in the user's
+/// own index.
+///
+/// One thing it breaks: `git merge` *inside the worktree* aborts when upstream
+/// changed a hidden file. `restore_hidden_agtx_files` undoes it before agtx
+/// sends `/agtx:merge-conflicts`.
+///
+/// Idempotent; failures are logged, never fatal to setup.
+fn hide_agtx_edits_to_tracked_files(worktree: &Path) {
+    if !is_linked_worktree_root(worktree) {
+        tracing::debug!(path = %worktree.display(), "not a linked worktree; tracked agtx files left visible");
+        return;
+    }
+    let mut args = vec!["diff", "--name-only", "-z", "--"];
+    args.extend(agtx_pathspecs());
+    let Some(raw) = git_in(worktree, &args) else {
+        return;
+    };
+    let files = nul_paths(&raw);
+    if files.is_empty() {
+        return;
+    }
+    let mut args = vec!["update-index", "--skip-worktree", "--"];
+    args.extend(files.iter().map(String::as_str));
+    if git_in(worktree, &args).is_some() {
+        tracing::info!(path = %worktree.display(), files = ?files, "hid agtx edits to tracked files (skip-worktree)");
+    }
+}
+
+/// Undo `hide_agtx_edits_to_tracked_files` before a merge inside the worktree:
+/// clear the skip-worktree bit and check the files out from HEAD. Returns the
+/// files restored.
+///
+/// `git merge` refuses to overwrite a skip-worktree file it needs to update
+/// ("Your local changes … would be overwritten"), and the merge-conflicts
+/// skill runs exactly that merge. Checking out from HEAD also means the skill's
+/// own `git add -A` commits nothing of agtx's.
+///
+/// The files lose agtx's entry on disk, so the deploy marker is removed too:
+/// the next startup's drift check then redeploys (re-merges and re-hides). A
+/// running agent loaded its config at launch and is unaffected.
+fn restore_hidden_agtx_files(worktree: &Path) -> Vec<String> {
+    let mut args = vec!["ls-files", "-v", "-z", "--"];
+    args.extend(agtx_pathspecs());
+    let Some(raw) = git_in(worktree, &args) else {
+        return Vec::new();
+    };
+    // `ls-files -v` tags a skip-worktree entry `S` (lower-case when also
+    // assume-unchanged).
+    let hidden: Vec<String> = nul_paths(&raw)
+        .into_iter()
+        .filter_map(|line| {
+            let (tag, path) = line.split_once(' ')?;
+            matches!(tag, "S" | "s").then(|| path.to_string())
+        })
+        .collect();
+    if hidden.is_empty() {
+        return hidden;
+    }
+    let mut args = vec!["update-index", "--no-skip-worktree", "--"];
+    args.extend(hidden.iter().map(String::as_str));
+    if git_in(worktree, &args).is_none() {
+        return Vec::new();
+    }
+    let mut args = vec!["checkout", "--"];
+    args.extend(hidden.iter().map(String::as_str));
+    let _ = git_in(worktree, &args);
+    let _ = std::fs::remove_file(worktree.join(DEPLOY_MARKER));
+    tracing::info!(path = %worktree.display(), files = ?hidden, "restored hidden agtx files before merge");
+    hidden
 }
 
 /// Record where review got to, so the next one can read only what came after.
@@ -13965,6 +14123,10 @@ fn write_skills_to_worktree(
             }
         }
     }
+
+    // Last, after every write above: a tracked file agtx just changed is hidden
+    // from `git status` / `git add -A`. See the function.
+    hide_agtx_edits_to_tracked_files(Path::new(worktree_path));
 }
 
 /// Write one agent's lifecycle-hook config into its worktree.
@@ -14300,6 +14462,64 @@ fn write_mcp_entry_json(
     write_json(path, &serde_json::Value::Object(root));
 }
 
+/// Write (or merge) the agtx `[mcp_servers.agtx]` table into a TOML config file
+/// in the worktree, keeping everything else in it — comments included.
+///
+/// An existing `agtx` table is replaced, so a redeploy after binary drift
+/// rewrites a stale path rather than keeping it. A file that does not parse as
+/// TOML is left alone if the table text is already in it, and otherwise gets
+/// the table appended: the agent reports the bad file either way, and appending
+/// keeps the user's bytes.
+fn write_mcp_entry_toml(
+    path: &Path,
+    kind: agent::McpConfigKind,
+    agtx_bin: &str,
+    project_path_str: &str,
+) {
+    let Some(table) = agent::mcp::entry_toml(kind, agtx_bin, project_path_str) else {
+        return;
+    };
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    if existing.trim().is_empty() {
+        let _ = std::fs::write(path, table);
+        return;
+    }
+    let merged = match (
+        existing.parse::<toml_edit::DocumentMut>(),
+        table.parse::<toml_edit::DocumentMut>(),
+    ) {
+        (Ok(mut doc), Ok(entry)) => {
+            let Some(ours) = entry
+                .get("mcp_servers")
+                .and_then(|v| v.get("agtx"))
+                .cloned()
+            else {
+                return;
+            };
+            if !doc.contains_key("mcp_servers") {
+                let mut servers = toml_edit::Table::new();
+                servers.set_implicit(true);
+                doc.insert("mcp_servers", toml_edit::Item::Table(servers));
+            }
+            let Some(servers) = doc
+                .get_mut("mcp_servers")
+                .and_then(|v| v.as_table_like_mut())
+            else {
+                // `[[mcp_servers]]` or a scalar: no table to put ours under.
+                tracing::warn!(path = %path.display(), "mcp_servers is not a table; agtx entry not written");
+                return;
+            };
+            servers.insert("agtx", ours);
+            doc.to_string()
+        }
+        _ if existing.contains("[mcp_servers.agtx]") => return,
+        _ => format!("{}\n\n{}", existing.trim_end(), table),
+    };
+    if merged != existing {
+        let _ = std::fs::write(path, merged);
+    }
+}
+
 /// Write the project-scoped MCP server config for one agent into its worktree.
 ///
 /// Selected by [`McpConfigKind`](agent::McpConfigKind) rather than agent name.
@@ -14322,14 +14542,14 @@ fn write_mcp_config(
     };
     match kind {
         agent::McpConfigKind::ClaudeJson => {
-            let cfg = serde_json::json!({
-                "mcpServers": {
-                    "agtx": { "command": agtx_bin, "args": ["mcp-serve", &project_path_str] }
-                }
-            });
-            let _ = std::fs::write(
-                Path::new(worktree_path).join(".mcp.json"),
-                serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+            // Merged, not overwritten: a project may track its own `.mcp.json`
+            // (other servers, sibling keys), and every worktree is a checkout of
+            // it. An existing `agtx` entry is replaced — two would duplicate tools.
+            write_mcp_entry_json(
+                &Path::new(worktree_path).join(".mcp.json"),
+                agent::McpConfigKind::ClaudeJson,
+                agtx_bin,
+                project_path_str,
             );
             // Merge into any existing settings rather than replacing them:
             // `.claude` is in AGENT_CONFIG_DIRS, so a project that ships its own
@@ -14374,15 +14594,15 @@ fn write_mcp_config(
         agent::McpConfigKind::CodexToml => {
             // Shared shape with the orchestrator's root registration — which
             // also carries the double-quote escaping this arm was missing.
-            let toml = agent::mcp::entry_toml(
+            // Merged like grok's: a project may track `.codex/config.toml`.
+            let dir = Path::new(worktree_path).join(".codex");
+            let _ = std::fs::create_dir_all(&dir);
+            write_mcp_entry_toml(
+                &dir.join("config.toml"),
                 agent::McpConfigKind::CodexToml,
                 agtx_bin,
                 project_path_str,
-            )
-            .unwrap_or_default();
-            let dir = Path::new(worktree_path).join(".codex");
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("config.toml"), toml);
+            );
 
             // No `[projects."<worktree>"] trust_level = "trusted"` entry is
             // written into the user's global ~/.codex/config.toml. Measured
@@ -14425,26 +14645,16 @@ fn write_mcp_config(
         agent::McpConfigKind::GrokTomlMerge => {
             // Grok reads project-scoped MCP servers from .grok/config.toml (TOML, not JSON),
             // walking from the worktree up to the git root.
-            let cfg = agent::mcp::entry_toml(
+            // A repo may already ship a .grok/config.toml — merge the agtx table
+            // instead of clobbering the project's own settings.
+            let dir = Path::new(worktree_path).join(".grok");
+            let _ = std::fs::create_dir_all(&dir);
+            write_mcp_entry_toml(
+                &dir.join("config.toml"),
                 agent::McpConfigKind::GrokTomlMerge,
                 agtx_bin,
                 project_path_str,
-            )
-            .unwrap_or_default();
-            let dir = Path::new(worktree_path).join(".grok");
-            let _ = std::fs::create_dir_all(&dir);
-            // A repo may already ship a .grok/config.toml — append the agtx table
-            // instead of clobbering the project's own settings.
-            let path = dir.join("config.toml");
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
-            if !existing.contains("[mcp_servers.agtx]") {
-                let merged = if existing.trim().is_empty() {
-                    cfg
-                } else {
-                    format!("{}\n\n{}", existing.trim_end(), cfg)
-                };
-                let _ = std::fs::write(&path, merged);
-            }
+            );
         }
         agent::McpConfigKind::AntigravityJsonMerge => {
             // Antigravity reads workspace MCP servers from .agents/mcp_config.json

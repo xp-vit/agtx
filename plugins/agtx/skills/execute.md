@@ -30,8 +30,9 @@ mcp__agtx__get_task(task_id: "<the id passed to this command>")
    This is not optional and not someone else's job. Your worktree is deleted when the
    task completes, so **anything you have not committed is destroyed** — a task cannot
    be merged, and the phase cannot complete, until its work is in a commit. agtx's own
-   files (`.agtx/`, agent configs) are already excluded from git, so `git add -A` picks
-   up your work and nothing else.
+   files (`.agtx/`, agent configs) are already hidden from git — excluded when untracked,
+   marked skip-worktree when the project tracks them — so `git add -A` picks up your
+   work and nothing else.
 
 ## Output
 

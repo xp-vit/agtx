@@ -17227,6 +17227,165 @@ fn the_exclude_cannot_hide_a_file_the_project_tracks() {
     );
 }
 
+/// A repo that tracks `.mcp.json` with a server of its own, plus a linked
+/// worktree of it. Returns (tempdir guard, repo, worktree).
+#[cfg(feature = "test-mocks")]
+fn repo_tracking_mcp_json_with_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| run_git(&repo, args);
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@t.com"]);
+    git(&["config", "user.name", "T"]);
+    std::fs::write(
+        repo.join(".mcp.json"),
+        "{\n  \"mcpServers\": {\n    \"other\": { \"type\": \"stdio\", \"command\": \"other\" }\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("README"), "x\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "project tracks .mcp.json"]);
+    let wt = dir.path().join("wt");
+    git(&["worktree", "add", "-q", "-b", "task/x", wt.to_str().unwrap()]);
+    (dir, repo, wt)
+}
+
+#[cfg(feature = "test-mocks")]
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A project that tracks `.mcp.json` must not see agtx's merged entry as the
+/// agent's work: `git status` stays clean and `git add -A` commits nothing,
+/// while the file on disk carries both agtx's server and the project's own.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn skill_deploy_leaves_a_tracked_mcp_json_clean() {
+    let (_dir, repo, wt) = repo_tracking_mcp_json_with_worktree();
+    write_skills_to_worktree(wt.to_str().unwrap(), &repo, &None, &["claude"], true);
+
+    assert_eq!(run_git(&wt, &["status", "--porcelain"]), "", "worktree must be clean");
+    run_git(&wt, &["add", "-A"]);
+    run_git(&wt, &["commit", "-q", "--allow-empty", "-m", "agent work"]);
+    let files = run_git(&wt, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(files.trim(), "", "agtx's writes must not be committed: {files}");
+
+    let mcp: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(wt.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(
+        mcp["mcpServers"]["agtx"]["args"],
+        serde_json::json!(["mcp-serve", repo.to_string_lossy()])
+    );
+    assert_eq!(mcp["mcpServers"]["other"]["command"], "other", "{mcp}");
+}
+
+/// Every `AGTX_WRITTEN_PATHS` entry must work as a pathspec, or a tracked file
+/// under it is silently left visible. One tracked file per entry, all edited.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn every_agtx_path_is_hidden_when_tracked_and_edited() {
+    let (_dir, repo, wt) = repo_tracking_mcp_json_with_worktree();
+    let sample = |p: &str| -> String {
+        let p = p.replace('*', "plan");
+        if p.ends_with('/') { format!("{p}SKILL.md") } else { p }
+    };
+    let samples: Vec<String> = AGTX_WRITTEN_PATHS.iter().map(|p| sample(p)).collect();
+    for f in &samples {
+        let path = repo.join(f);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "tracked\n").unwrap();
+    }
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "track everything"]);
+    run_git(&wt, &["merge", "-q", "main"]);
+    for f in &samples {
+        std::fs::write(wt.join(f), "edited\n").unwrap();
+    }
+
+    hide_agtx_edits_to_tracked_files(&wt);
+
+    assert_eq!(run_git(&wt, &["status", "--porcelain"]), "");
+}
+
+/// In a main checkout (a `skip_worktree` project) the bit would persist in the
+/// user's own index; it is never set there.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn tracked_files_in_the_main_checkout_are_never_skip_worktree() {
+    let (_dir, repo, _wt) = repo_tracking_mcp_json_with_worktree();
+    std::fs::write(repo.join(".mcp.json"), "{\"edited\": 1}").unwrap();
+
+    hide_agtx_edits_to_tracked_files(&repo);
+
+    let tags = run_git(&repo, &["ls-files", "-v", ".mcp.json"]);
+    assert!(tags.starts_with("H "), "{tags:?}");
+    assert!(run_git(&repo, &["status", "--porcelain"]).contains(".mcp.json"));
+}
+
+/// A tracked file agtx did not change carries no bit: nothing to hide.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn untouched_tracked_files_are_not_hidden() {
+    let (_dir, _repo, wt) = repo_tracking_mcp_json_with_worktree();
+    hide_agtx_edits_to_tracked_files(&wt);
+    let tags = run_git(&wt, &["ls-files", "-v", ".mcp.json"]);
+    assert!(tags.starts_with("H "), "{tags:?}");
+}
+
+/// `git merge` inside the worktree aborts on a skip-worktree file upstream
+/// changed — the merge-conflicts skill's own step. Restoring first lets it run.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn restore_hidden_agtx_files_lets_an_in_worktree_merge_proceed() {
+    let (_dir, repo, wt) = repo_tracking_mcp_json_with_worktree();
+    write_skills_to_worktree(wt.to_str().unwrap(), &repo, &None, &["claude"], true);
+    assert!(wt.join(".agtx/deployed-by").exists());
+
+    std::fs::write(repo.join(".mcp.json"), "{\"mcpServers\": {}}\n").unwrap();
+    run_git(&repo, &["commit", "-q", "-am", "upstream edits .mcp.json"]);
+
+    let restored = restore_hidden_agtx_files(&wt);
+    assert_eq!(restored, vec![".mcp.json".to_string()]);
+    let tags = run_git(&wt, &["ls-files", "-v", ".mcp.json"]);
+    assert!(tags.starts_with("H "), "{tags:?}");
+    assert!(!wt.join(".agtx/deployed-by").exists(), "redeploy must be forced");
+
+    run_git(&wt, &["merge", "-q", "--no-edit", "main"]);
+    assert_eq!(
+        std::fs::read_to_string(wt.join(".mcp.json")).unwrap(),
+        "{\"mcpServers\": {}}\n"
+    );
+    assert!(restore_hidden_agtx_files(&wt).is_empty(), "idempotent");
+}
+
+/// Codex's config merges like grok's: the project's keys survive, and two
+/// deploys leave exactly one agtx table, pointing at the latest binary.
+#[test]
+fn codex_config_merges_and_replaces_its_own_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "# mine\nmodel = \"x\"\n").unwrap();
+    write_mcp_entry_toml(&path, agent::McpConfigKind::CodexToml, "/old/agtx", "/p");
+    write_mcp_entry_toml(&path, agent::McpConfigKind::CodexToml, "/new/agtx", "/p");
+    let out = std::fs::read_to_string(&path).unwrap();
+    assert!(out.contains("# mine") && out.contains("model = \"x\""), "{out}");
+    assert_eq!(out.matches("[mcp_servers.agtx]").count(), 1, "{out}");
+    assert!(out.contains("/new/agtx") && !out.contains("/old/agtx"), "{out}");
+    let v: toml::Value = toml::from_str(&out).unwrap();
+    assert_eq!(v["mcp_servers"]["agtx"]["args"][1].as_str(), Some("/p"));
+}
+
 /// `ps` needs an explicit process selector. Without one it lists only the
 /// processes attached to the caller's own terminal — so a daemonized orphan,
 /// the entire reason `processes_for_task` exists, never appears. Verified
