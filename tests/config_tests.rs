@@ -347,8 +347,10 @@ fullscreen_on_enter = true
 
 #[test]
 fn test_fullscreen_on_enter_merged() {
-    let mut global = GlobalConfig::default();
-    global.fullscreen_on_enter = true;
+    let global = GlobalConfig {
+        fullscreen_on_enter: true,
+        ..Default::default()
+    };
     let config = MergedConfig::merge(&global, &ProjectConfig::default());
     assert!(config.fullscreen_on_enter);
 }
@@ -783,8 +785,10 @@ fn clearing_the_agents_section_removes_it_entirely() {
 /// `AGTX_CONFIG_DIR` puts it.
 #[test]
 fn auto_trust_comes_from_the_global_config_alone() {
-    let mut global = GlobalConfig::default();
-    global.auto_trust = true;
+    let mut global = GlobalConfig {
+        auto_trust: true,
+        ..Default::default()
+    };
 
     // A project config carries no `auto_trust` field to override it with.
     let project = ProjectConfig::default();

@@ -896,11 +896,11 @@ fn output_notifications_cover_the_attached_session_only() {
     let ids = seen.lock().unwrap().clone();
     drop(watch);
     assert!(
-        ids.iter().any(|id| *id == mine),
+        ids.contains(&mine),
         "the attached session's pane must notify: {ids:?}"
     );
     assert!(
-        !ids.iter().any(|id| *id == theirs),
+        !ids.contains(&theirs),
         "a pane outside the attached session must not: {ids:?}"
     );
 }

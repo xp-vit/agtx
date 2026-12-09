@@ -1010,7 +1010,7 @@ impl AgtxMcpServer {
         rt: Option<&crate::db::TaskRuntime>,
         current: TaskStatus,
     ) -> (Option<String>, Option<i64>) {
-        let rt = rt.filter(|r| r.status.map_or(true, |s| s == current));
+        let rt = rt.filter(|r| r.status.is_none_or(|s| s == current));
         (
             rt.map(|r| r.phase_status.as_str().to_string()),
             rt.map(|r| (chrono::Utc::now() - r.updated_at).num_seconds()),
@@ -1052,10 +1052,6 @@ impl AgtxMcpServer {
     fn open_project_db_for(&self, project_id: Option<&str>) -> Result<Database, String> {
         let path = self.resolve_project_path(project_id)?;
         Database::open_project(&path).map_err(|e| format!("Failed to open project database: {}", e))
-    }
-
-    fn open_project_db(&self) -> Result<Database, String> {
-        self.open_project_db_for(None)
     }
 
     fn open_global_db(&self) -> Result<Database, String> {
@@ -1686,7 +1682,7 @@ impl AgtxMcpServer {
             None => return format!("Task {} has no active session", params.task_id),
         };
 
-        let lines = params.lines.unwrap_or(50).max(1).min(10000);
+        let lines = params.lines.unwrap_or(50).clamp(1, 10000);
         let lines_arg = format!("-{}", lines);
 
         let output = Command::new("tmux")
@@ -2185,7 +2181,7 @@ impl AgtxMcpServer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for AgtxMcpServer {
     fn get_info(&self) -> ServerInfo {
         let instructions = match &self.mode {

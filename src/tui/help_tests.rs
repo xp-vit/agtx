@@ -39,7 +39,7 @@ fn the_keys_advertised_nowhere_else_are_listed() {
         .collect();
     for key in ["C-n / C-p", "M", "D", "C-g", "C-q", "J"] {
         assert!(
-            listed.iter().any(|k| *k == key),
+            listed.contains(&key),
             "`{key}` is bound but not in the help table: {listed:?}"
         );
     }

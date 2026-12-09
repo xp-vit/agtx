@@ -1,7 +1,6 @@
-use agtx::db::{
-    Database, Notification, NotificationKind, PhaseStatus, Project, Task, TaskRuntime, TaskStatus,
-    TransitionRequest,
-};
+#[cfg(feature = "test-mocks")]
+use agtx::db::{Notification, PhaseStatus, TaskRuntime, TransitionRequest};
+use agtx::db::{Database, NotificationKind, Project, Task, TaskStatus};
 
 // === TaskStatus Tests ===
 
@@ -264,6 +263,7 @@ fn test_notifications_empty_queue() {
 // === Dependency Satisfaction Tests ===
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_deps_satisfied_no_refs() {
     let db = Database::open_in_memory_project().unwrap();
     let task = Task::new("No deps", "claude", "proj");
@@ -272,6 +272,7 @@ fn test_deps_satisfied_no_refs() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_deps_satisfied_all_review_or_done() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -291,6 +292,7 @@ fn test_deps_satisfied_all_review_or_done() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_deps_not_satisfied_dep_in_backlog() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -309,6 +311,7 @@ fn test_deps_not_satisfied_dep_in_backlog() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_deps_satisfied_missing_ref_treated_as_ok() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -321,6 +324,7 @@ fn test_deps_satisfied_missing_ref_treated_as_ok() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_deps_not_satisfied_dep_in_planning() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -338,6 +342,7 @@ fn test_deps_not_satisfied_dep_in_planning() {
 // === transition_request claim tests ===
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_claim_transition_request_first_claimant_wins() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_forward");
@@ -349,6 +354,7 @@ fn test_claim_transition_request_first_claimant_wins() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_claim_transition_request_fails_if_already_processed() {
     let db = Database::open_in_memory_project().unwrap();
     let req = TransitionRequest::new("task-1", "move_forward");
@@ -359,6 +365,7 @@ fn test_claim_transition_request_fails_if_already_processed() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_claim_transition_request_fails_for_unknown_id() {
     let db = Database::open_in_memory_project().unwrap();
     assert!(!db
@@ -367,6 +374,7 @@ fn test_claim_transition_request_fails_for_unknown_id() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_cleanup_old_transition_requests_sweeps_stale_claims() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -402,6 +410,7 @@ fn test_cleanup_old_transition_requests_sweeps_stale_claims() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_get_pending_transition_requests_excludes_claimed() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -534,7 +543,6 @@ fn test_consume_notifications_atomic_under_concurrent_consumers() {
 
 // === Stable Hash and DB Permissions Tests (Fix 3, Fix 7) ===
 
-use std::path::Path;
 use tempfile::TempDir;
 
 /// Point `Database` at a throwaway data root for the tests below.
@@ -678,12 +686,14 @@ fn test_global_db_file_permissions_are_0600() {
 
 // === Dependency-graph integration tests (real Database + deps_satisfied) ===
 
+#[cfg(feature = "test-mocks")]
 use agtx::tui::dep_graph::build_dep_graph;
 
 /// Build a dependency graph from a real in-memory database, exercising the
 /// same `deps_satisfied` rule the board uses. This complements the pure-model
 /// unit tests in src/tui/dep_graph.rs.
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_dep_graph_levels_and_unblocked_from_db() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -730,6 +740,7 @@ fn test_dep_graph_levels_and_unblocked_from_db() {
 }
 
 #[test]
+#[cfg(feature = "test-mocks")]
 fn test_dep_graph_unblocks_chain_as_deps_complete() {
     let db = Database::open_in_memory_project().unwrap();
 
@@ -760,6 +771,7 @@ fn test_dep_graph_unblocks_chain_as_deps_complete() {
 
 // === Task Runtime (published phase status) ===
 
+#[cfg(feature = "test-mocks")]
 fn runtime_for(task_id: &str, phase: PhaseStatus) -> TaskRuntime {
     TaskRuntime {
         task_id: task_id.to_string(),
@@ -1017,7 +1029,7 @@ fn kind_and_parent_round_trip_through_every_writer() {
     db.create_task(&a).unwrap();
     // create_tasks_batch
     let b = child_of("B", &e.id);
-    db.create_tasks_batch(&[b.clone()]).unwrap();
+    db.create_tasks_batch(std::slice::from_ref(&b)).unwrap();
 
     let got = db.get_task(&e.id).unwrap().unwrap();
     assert!(got.is_epic());

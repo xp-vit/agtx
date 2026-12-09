@@ -240,14 +240,15 @@ fn a_validation_message_does_not_survive_a_step_change() {
 // --- filtering ---
 
 fn picker() -> ListPick {
-    let mut list = ListPick::default();
-    list.options = vec![
-        PickOption::new("agtx", "agtx", "Built-in workflow", true),
-        PickOption::new("gsd", "gsd", "Get Shit Done", false),
-        PickOption::new("spec-kit", "spec-kit", "GitHub spec-kit workflow", false),
-        PickOption::new("bmad", "bmad", "AI-driven agile development", false),
-    ];
-    list
+    ListPick {
+        options: vec![
+            PickOption::new("agtx", "agtx", "Built-in workflow", true),
+            PickOption::new("gsd", "gsd", "Get Shit Done", false),
+            PickOption::new("spec-kit", "spec-kit", "GitHub spec-kit workflow", false),
+            PickOption::new("bmad", "bmad", "AI-driven agile development", false),
+        ],
+        ..Default::default()
+    }
 }
 
 #[test]

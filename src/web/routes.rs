@@ -291,7 +291,7 @@ fn card(
     let deps_ok = db.deps_satisfied(&t);
     // A verdict computed for a status the task has since left describes the
     // previous phase; see `TaskRuntime::status`. Withheld, it reads as unknown.
-    let runtime = runtime.filter(|r| r.status.map_or(true, |s| s == t.status));
+    let runtime = runtime.filter(|r| r.status.is_none_or(|s| s == t.status));
     let (epic_state, progress) = if t.is_epic() {
         let children = db.get_children(&t.id).unwrap_or_default();
         let refs: Vec<&Task> = children.iter().collect();
