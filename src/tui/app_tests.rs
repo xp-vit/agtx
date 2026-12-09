@@ -18796,6 +18796,42 @@ fn the_board_draws_an_epic_lane_with_its_progress() {
 
 #[test]
 #[cfg(feature = "test-mocks")]
+fn the_epic_lane_header_shows_the_epic_phase_status() {
+    let mut app = make_test_app();
+    let mut epic = store_epic(&mut app, "Payments");
+    epic.session_name = Some("proj:payments".to_string());
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    store_child(&mut app, "Card form", &epic, TaskStatus::Done);
+    store_child(&mut app, "Refunds", &epic, TaskStatus::Review);
+    app.refresh_tasks().unwrap();
+    app.state
+        .phase_status_cache
+        .insert(epic.id.clone(), (PhaseStatus::Blocked, Instant::now()));
+    app.draw().unwrap();
+    let text = rendered_text(&app);
+    assert!(text.contains("\u{25c6} Payments"), "{text}");
+    assert!(text.contains("1/2 done"), "{text}");
+    assert!(text.contains("? Blocked"), "{text}");
+    assert!(!text.contains("session open"), "{text}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_epic_lane_header_says_session_open_until_a_status_is_known() {
+    let mut app = make_test_app();
+    let mut epic = store_epic(&mut app, "Payments");
+    epic.session_name = Some("proj:payments".to_string());
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    store_child(&mut app, "Card form", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.state.phase_status_cache.remove(&epic.id);
+    app.draw().unwrap();
+    let text = rendered_text(&app);
+    assert!(text.contains("session open"), "{text}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
 fn a_new_task_in_an_epic_lane_is_filed_under_that_epic() {
     let mut app = make_test_app();
     let epic = store_epic(&mut app, "Payments");
