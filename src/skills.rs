@@ -14,6 +14,7 @@ pub const EXECUTE_SKILL: &str = include_str!("../plugins/agtx/skills/execute.md"
 pub const REVIEW_SKILL: &str = include_str!("../plugins/agtx/skills/review.md");
 pub const ORCHESTRATE_SKILL: &str = include_str!("../plugins/agtx/skills/orchestrate.md");
 pub const MERGE_CONFLICTS_SKILL: &str = include_str!("../plugins/agtx/skills/merge-conflicts.md");
+pub const SPLIT_SKILL: &str = include_str!("../plugins/agtx/skills/split.md");
 
 /// Default built-in skills: (directory_name, SKILL.md content)
 /// Used for worktree phases (Research, Planning, Running, Review)
@@ -24,6 +25,7 @@ pub const BUILTIN_SKILLS: &[(&str, &str)] = &[
     ("agtx-review", REVIEW_SKILL),
     ("agtx-orchestrate", ORCHESTRATE_SKILL),
     ("agtx-merge-conflicts", MERGE_CONFLICTS_SKILL),
+    ("agtx-split", SPLIT_SKILL),
 ];
 
 /// Load a bundled plugin by name from compile-time embedded TOML.

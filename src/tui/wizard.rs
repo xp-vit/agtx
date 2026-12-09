@@ -11,6 +11,10 @@ use std::collections::HashSet;
 
 use super::text_input::TextInput;
 
+/// The epic step's option for "this task is an epic". Cannot collide with a
+/// task id, which is a UUID.
+pub const THIS_IS_AN_EPIC: &str = "*epic*";
+
 /// One option offered by a picker, with the blurb shown beside it.
 ///
 /// Shared by the agent step, the plugin step and the board's `P` popup: the
@@ -157,6 +161,7 @@ impl ListPick {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardStep {
     Title,
+    Epic,
     Agent,
     Plugin,
     Prompt,
@@ -166,6 +171,7 @@ impl WizardStep {
     pub fn label(self) -> &'static str {
         match self {
             Self::Title => "Title",
+            Self::Epic => "Epic",
             Self::Agent => "Agent",
             Self::Plugin => "Plugin",
             Self::Prompt => "Prompt",
@@ -174,7 +180,7 @@ impl WizardStep {
 
     /// Whether this step is a list rather than a text field.
     pub fn is_list(self) -> bool {
-        matches!(self, Self::Agent | Self::Plugin)
+        matches!(self, Self::Epic | Self::Agent | Self::Plugin)
     }
 }
 
@@ -184,10 +190,14 @@ pub struct WizardState {
     /// Which optional steps this run includes. Decided after the title step,
     /// once the options are known: with one agent or one plugin there is
     /// nothing to pick.
+    epic_step: bool,
     agent_step: bool,
     plugin_step: bool,
     pub title: TextInput,
     pub prompt: TextInput,
+    /// No epic, "this task is an epic", or the epic to file the task under.
+    /// Option names: `""`, [`THIS_IS_AN_EPIC`], or an epic's id.
+    pub epic: ListPick,
     pub agent: ListPick,
     pub plugin: ListPick,
     /// `Some(id)` when editing an existing task, `None` when creating.
@@ -210,10 +220,12 @@ impl WizardState {
     pub fn creating() -> Self {
         Self {
             step: WizardStep::Title,
+            epic_step: false,
             agent_step: false,
             plugin_step: false,
             title: TextInput::new(),
             prompt: TextInput::new(),
+            epic: ListPick::default(),
             agent: ListPick::default(),
             plugin: ListPick::default(),
             editing_task_id: None,
@@ -243,10 +255,14 @@ impl WizardState {
     /// The steps this run walks through, in order.
     pub fn steps(&self) -> Vec<WizardStep> {
         let mut steps = vec![WizardStep::Title];
+        if self.epic_step {
+            steps.push(WizardStep::Epic);
+        }
         if self.agent_step {
             steps.push(WizardStep::Agent);
         }
-        if self.plugin_step {
+        // An epic always runs the built-in flow, so there is no plugin to pick.
+        if self.plugin_step && !self.makes_epic() {
             steps.push(WizardStep::Plugin);
         }
         steps.push(WizardStep::Prompt);
@@ -275,6 +291,7 @@ impl WizardState {
     /// `steps` and every index derived from it wrong, so it retreats to Title.
     pub fn set_optional_step(&mut self, step: WizardStep, enabled: bool) {
         match step {
+            WizardStep::Epic => self.epic_step = enabled,
             WizardStep::Agent => self.agent_step = enabled,
             WizardStep::Plugin => self.plugin_step = enabled,
             _ => return,
@@ -287,6 +304,7 @@ impl WizardState {
     /// The list the current step is picking from, if it is a list step.
     pub fn current_list(&self) -> Option<&ListPick> {
         match self.step {
+            WizardStep::Epic => Some(&self.epic),
             WizardStep::Agent => Some(&self.agent),
             WizardStep::Plugin => Some(&self.plugin),
             _ => None,
@@ -295,6 +313,7 @@ impl WizardState {
 
     pub fn current_list_mut(&mut self) -> Option<&mut ListPick> {
         match self.step {
+            WizardStep::Epic => Some(&mut self.epic),
             WizardStep::Agent => Some(&mut self.agent),
             WizardStep::Plugin => Some(&mut self.plugin),
             _ => None,
@@ -381,6 +400,28 @@ impl WizardState {
             .selected_option()
             .map(|o| o.name.as_str())
             .filter(|name| !name.is_empty())
+    }
+
+    /// The task being saved is itself an epic.
+    pub fn makes_epic(&self) -> bool {
+        self.epic
+            .selected_option()
+            .map_or(false, |o| o.name == THIS_IS_AN_EPIC)
+    }
+
+    /// The epic the task is filed under, if one was picked.
+    pub fn parent_epic_id(&self) -> Option<&str> {
+        self.epic
+            .selected_option()
+            .map(|o| o.name.as_str())
+            .filter(|name| !name.is_empty() && *name != THIS_IS_AN_EPIC)
+    }
+
+    pub fn epic_label(&self) -> &str {
+        self.epic
+            .selected_option()
+            .map(|o| o.label.as_str())
+            .unwrap_or("No epic")
     }
 
     pub fn take_prompt_seed(&mut self) -> bool {

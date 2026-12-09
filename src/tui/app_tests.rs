@@ -318,6 +318,8 @@ fn test_create_pr_with_content_success() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -419,6 +421,8 @@ fn test_create_pr_with_content_no_changes() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -479,6 +483,8 @@ fn test_create_pr_with_content_push_failure() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -545,6 +551,8 @@ fn test_push_changes_to_existing_pr_success() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -602,6 +610,8 @@ fn test_push_changes_to_existing_pr_no_changes() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -642,6 +652,8 @@ fn test_push_changes_to_existing_pr_no_url() {
         escalation_note: None,
         base_branch: None,
         phase_entered_at: None,
+        kind: crate::db::TaskKind::Task,
+        parent_id: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
@@ -2524,7 +2536,7 @@ fn test_agtx_plugin_has_commands() {
 #[test]
 fn test_enumerate_available_skills_claude() {
     let skills = skills::enumerate_available_skills("claude");
-    assert_eq!(skills.len(), 6);
+    assert_eq!(skills.len(), 7);
     let commands: Vec<&str> = skills.iter().map(|(c, _)| c.as_str()).collect();
     assert!(commands.contains(&"/agtx:research"));
     assert!(commands.contains(&"/agtx:plan"));
@@ -5644,6 +5656,7 @@ fn test_create_task_full_flow() {
 
     // Press Enter to move to description
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
     assert_eq!(
         app.state.wizard.as_ref().unwrap().title.as_str(),
@@ -5677,6 +5690,7 @@ fn test_create_task_without_description() {
 
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Quick fix");
+    press_key(&mut app, KeyCode::Enter); // to the epic step
     press_key(&mut app, KeyCode::Enter); // to description
     press_key(&mut app, KeyCode::Enter); // save with empty description
 
@@ -6090,7 +6104,7 @@ fn shift_tab_reported_as_a_modified_tab_still_steps_back() {
 
     app.handle_key(key_event(KeyCode::Tab, KeyModifiers::SHIFT))
         .unwrap();
-    assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
 }
 
 // --- config editor geometry ---
@@ -6261,6 +6275,9 @@ fn stepping_back_from_the_prompt_preserves_everything_typed() {
     assert_eq!(app.state.wizard.as_ref().unwrap().agent.selected, agent);
 
     press_key(&mut app, KeyCode::BackTab);
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
+
+    press_key(&mut app, KeyCode::BackTab);
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
     assert_eq!(wiz(&app).as_str(), "Fix login");
 
@@ -6279,7 +6296,7 @@ fn shift_tab_and_ctrl_b_step_back() {
     let mut app = make_test_app_with_agents();
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
-    advance_to(&mut app, WizardStep::Agent);
+    advance_to(&mut app, WizardStep::Epic);
 
     press_key(&mut app, KeyCode::BackTab);
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Title));
@@ -7218,6 +7235,7 @@ fn test_skill_search_slash_trigger() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Type `/` at start of buffer — should trigger skill search
@@ -7237,6 +7255,7 @@ fn test_slash_no_trigger_mid_word() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // `/` after a letter (no space) — should NOT trigger skill search
@@ -7252,6 +7271,7 @@ fn test_slash_triggers_after_space() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // `/` after a space — should trigger skill search
@@ -7274,6 +7294,7 @@ fn test_task_ref_search_exclamation_trigger() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "New task");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Type `!` at start of buffer — should trigger task ref search
@@ -7297,6 +7318,7 @@ fn test_task_ref_inserts_reference() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Uses auth");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Trigger task ref search
@@ -7343,6 +7365,7 @@ fn test_task_ref_after_space() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Ref test");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Type some text, then space + `!` — should trigger
@@ -7372,6 +7395,7 @@ fn test_korean_word_in_description_preserves_buffer_and_cursor() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Typing two Korean chars should not panic and should yield correct buffer
@@ -7387,6 +7411,7 @@ fn test_korean_then_ascii_does_not_panic() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     // Korean char followed by ASCII must not panic on insert
@@ -7402,6 +7427,7 @@ fn test_korean_backspace_removes_whole_char_in_description() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     type_str(&mut app, "안녕");
@@ -7417,6 +7443,7 @@ fn test_korean_left_arrow_moves_whole_char_in_description() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     type_str(&mut app, "안녕");
@@ -7482,6 +7509,7 @@ fn test_delete_removes_whole_multibyte_char_in_description() {
     press_key(&mut app, KeyCode::Char('o'));
     type_str(&mut app, "Title");
     press_key(&mut app, KeyCode::Enter);
+    press_key(&mut app, KeyCode::Enter); // past the epic step
     assert_eq!(app.state.wizard_step(), Some(WizardStep::Prompt));
 
     type_str(&mut app, "안녕");
@@ -17349,4 +17377,313 @@ fn a_refresh_verdict_for_a_status_the_task_has_left_is_dropped() {
         matches!(app.state.phase_status_cache.get(&still_there.id), Some((PhaseStatus::Ready, _))),
         "a verdict for the task's current status still applies"
     );
+}
+
+// =============================================================================
+// Epics
+// =============================================================================
+
+#[cfg(feature = "test-mocks")]
+fn store_epic(app: &mut App, title: &str) -> Task {
+    let mut epic = Task::new(title, "claude", "p");
+    epic.kind = crate::db::TaskKind::Epic;
+    app.state.db.as_ref().unwrap().create_task(&epic).unwrap();
+    epic
+}
+
+#[cfg(feature = "test-mocks")]
+fn store_child(app: &mut App, title: &str, epic: &Task, status: TaskStatus) -> Task {
+    let mut child = Task::new(title, "claude", "p");
+    child.parent_id = Some(epic.id.clone());
+    child.status = status;
+    app.state.db.as_ref().unwrap().create_task(&child).unwrap();
+    child
+}
+
+#[cfg(feature = "test-mocks")]
+fn stored(app: &App, id: &str) -> Task {
+    app.state.db.as_ref().unwrap().get_task(id).unwrap().unwrap()
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_epic_never_moves_into_planning_or_running() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    app.refresh_tasks().unwrap();
+    assert!(app.state.board.select_task_by_id(&epic.id));
+
+    press_key(&mut app, KeyCode::Char('m'));
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+    let warning = app.state.warning_message.take().unwrap().0;
+    assert!(warning.contains("never enter Planning"), "{warning}");
+
+    press_key(&mut app, KeyCode::Char('M'));
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+    assert!(app.state.warning_message.is_some());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn splitting_needs_the_epics_research_first() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&epic.id);
+
+    press_key(&mut app, KeyCode::Char('s'));
+    let warning = app.state.warning_message.take().unwrap().0;
+    assert!(warning.contains("Research the epic first"), "{warning}");
+    assert!(stored(&app, &epic.id).session_name.is_none());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn only_an_epic_can_be_split() {
+    let mut app = make_test_app();
+    let task = Task::new("plain", "claude", "p");
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&task.id);
+
+    press_key(&mut app, KeyCode::Char('s'));
+    let warning = app.state.warning_message.take().unwrap().0;
+    assert!(warning.contains("Only an epic"), "{warning}");
+}
+
+/// The split runs in a fresh window in the epic's worktree, launched with
+/// `/agtx:split <epic id>` and a prompt naming the children it already has.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn splitting_opens_a_fresh_session_running_the_split_skill() {
+    let worktree = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(worktree.path().join(".agtx")).unwrap();
+    std::fs::write(worktree.path().join(".agtx/research.md"), "# research").unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let tx = std::sync::Mutex::new(tx);
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_window_exists().returning(|_| Ok(false));
+    mock_tmux.expect_has_session().returning(|_| true);
+    mock_tmux
+        .expect_create_window()
+        .returning(move |_, _, _, cmd, _, _| {
+            let _ = tx.lock().unwrap().send(cmd.unwrap_or_default());
+            Ok(())
+        });
+    let mut mock_registry = MockAgentRegistry::new();
+    mock_registry.expect_get().returning(|_| {
+        let mut agent = MockAgentOperations::new();
+        agent
+            .expect_prompt_injection()
+            .returning(|| crate::agent::PromptInjection::Argv);
+        agent
+            .expect_build_interactive_command()
+            .returning(|prompt| format!("claude '{prompt}'"));
+        Arc::new(agent)
+    });
+    let mut app = App::new_for_test(
+        Some(PathBuf::from("/tmp/test-project")),
+        Arc::new(mock_tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+
+    let mut epic = store_epic(&mut app, "Payments");
+    epic.worktree_path = Some(worktree.path().to_string_lossy().to_string());
+    app.state.db.as_ref().unwrap().update_task(&epic).unwrap();
+    let child = store_child(&mut app, "Card form", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&epic.id);
+
+    press_key(&mut app, KeyCode::Char('s'));
+
+    let cmd = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the split window was opened");
+    assert!(cmd.contains(&format!("/agtx:split {}", epic.id)), "{cmd}");
+    assert!(cmd.contains(&child.id), "the prompt names existing children: {cmd}");
+    let after = stored(&app, &epic.id);
+    assert!(after.session_name.is_some());
+    assert_eq!(after.status, TaskStatus::Backlog);
+    // The split skill is deployed into the epic's worktree.
+    assert!(worktree
+        .path()
+        .join(".agtx/skills/agtx-split/SKILL.md")
+        .exists());
+}
+
+#[test]
+fn the_split_prompt_lists_existing_children_so_a_rerun_adds_only_what_is_missing() {
+    let mut epic = Task::new("Payments", "claude", "p");
+    epic.kind = crate::db::TaskKind::Epic;
+    let fresh = split_prompt(&epic, &[]);
+    assert!(fresh.contains("Payments") && fresh.contains(&epic.id));
+    assert!(fresh.contains("no children yet"));
+
+    let mut child = Task::new("Card form", "claude", "p");
+    child.status = TaskStatus::Running;
+    let rerun = split_prompt(&epic, &[child.clone()]);
+    assert!(rerun.contains(&format!("- [running] Card form ({})", child.id)), "{rerun}");
+    assert!(rerun.contains("only what is missing"));
+}
+
+/// An epic closes itself once its last child is Done.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_epic_closes_when_its_last_child_is_done() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let a = store_child(&mut app, "a", &epic, TaskStatus::Done);
+    let b = store_child(&mut app, "b", &epic, TaskStatus::Review);
+    app.refresh_tasks().unwrap();
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+    assert!(app.state.board.has_epic_lanes());
+
+    let mut b = stored(&app, &b.id);
+    b.status = TaskStatus::Done;
+    app.state.db.as_ref().unwrap().update_task(&b).unwrap();
+    app.refresh_tasks().unwrap();
+
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Done);
+    assert!(!app.state.board.has_epic_lanes(), "a closed epic heads no lane");
+    let _ = a;
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_unsplit_epic_does_not_close() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    app.refresh_tasks().unwrap();
+    assert_eq!(stored(&app, &epic.id).status, TaskStatus::Backlog);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn deleting_an_epic_keeps_its_children() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let child = store_child(&mut app, "a", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+
+    app.perform_delete_task(&epic.id).unwrap();
+    assert!(app.state.db.as_ref().unwrap().get_task(&epic.id).unwrap().is_none());
+    assert_eq!(stored(&app, &child.id).parent_id, None);
+}
+
+/// A child's worktree gets the epic's research, from the epic's worktree or
+/// from its archive once that is gone.
+#[test]
+fn a_child_gets_its_epics_research() {
+    let project = tempfile::tempdir().unwrap();
+    let epic_wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(epic_wt.path().join(".agtx")).unwrap();
+    std::fs::write(epic_wt.path().join(".agtx/research.md"), "from worktree").unwrap();
+    let refs = project.path().join("child/.agtx/references");
+
+    let info = ReferencedTaskInfo {
+        slug: "abc-payments".to_string(),
+        branch_name: None,
+        worktree_path: Some(epic_wt.path().to_string_lossy().to_string()),
+        parent_epic: true,
+    };
+    copy_epic_research(&info, project.path(), &refs);
+    assert_eq!(
+        std::fs::read_to_string(refs.join("abc-payments/research.md")).unwrap(),
+        "from worktree"
+    );
+
+    let archive = project.path().join(".agtx/archive/abc-payments");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(archive.join("research.md"), "from archive").unwrap();
+    let gone = ReferencedTaskInfo {
+        worktree_path: None,
+        ..info
+    };
+    let refs2 = project.path().join("child2/.agtx/references");
+    copy_epic_research(&gone, project.path(), &refs2);
+    assert_eq!(
+        std::fs::read_to_string(refs2.join("abc-payments/research.md")).unwrap(),
+        "from archive"
+    );
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn reference_infos_include_the_parent_epic() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let child = store_child(&mut app, "a", &epic, TaskStatus::Backlog);
+    let infos = app.reference_infos(&child);
+    assert_eq!(infos.len(), 1);
+    assert!(infos[0].parent_epic);
+    assert!(infos[0].slug.contains("Payments"), "{}", infos[0].slug);
+}
+
+#[test]
+fn the_epic_footer_fits_a_narrow_terminal() {
+    assert!(EPIC_FOOTER.chars().count() <= 120, "{}", EPIC_FOOTER.chars().count());
+    assert!(EPIC_FOOTER.contains("[s] split"));
+    assert!(EPIC_FOOTER.contains("[?] help"));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_board_draws_an_epic_lane_with_its_progress() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    store_child(&mut app, "Card form", &epic, TaskStatus::Done);
+    store_child(&mut app, "Refunds", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.draw().unwrap();
+    let text = rendered_text(&app);
+    assert!(text.contains("\u{25c6} Payments"), "{text}");
+    assert!(text.contains("1/2 done"), "{text}");
+    assert!(text.contains("no epic"), "{text}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_new_task_in_an_epic_lane_is_filed_under_that_epic() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let child = store_child(&mut app, "Card form", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id(&child.id);
+
+    press_key(&mut app, KeyCode::Char('o'));
+    type_str(&mut app, "Refunds");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
+    app.handle_key(key_event(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+
+    let saved = app
+        .state
+        .board
+        .tasks
+        .iter()
+        .find(|t| t.title == "Refunds")
+        .unwrap();
+    assert_eq!(saved.parent_id.as_deref(), Some(epic.id.as_str()));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_wizard_can_create_an_epic() {
+    let mut app = make_test_app();
+    press_key(&mut app, KeyCode::Char('o'));
+    type_str(&mut app, "Payments");
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(app.state.wizard_step(), Some(WizardStep::Epic));
+    press_key(&mut app, KeyCode::Char('j')); // "This task is an epic"
+    app.handle_key(key_event(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+
+    let saved = &app.state.board.tasks[0];
+    assert!(saved.is_epic());
+    assert_eq!(saved.plugin.as_deref(), Some("agtx"));
 }

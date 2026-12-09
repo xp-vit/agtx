@@ -174,6 +174,8 @@ main { flex: 1; padding: 0.7rem 0.9rem calc(var(--safe-bottom) + 2rem); }
 
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--selected); flex: 0 0 auto; margin-top: 0.45rem; }
 
+.chip.epic { color: var(--accent); border-color: color-mix(in srgb, var(--column) 40%, var(--border)); }
+.lane { color: var(--column); font-size: 0.78rem; font-weight: 600; padding: 0.9rem 0.2rem 0.3rem; }
 .empty { color: var(--dim); text-align: center; padding: 2.5rem 1rem; font-size: 0.9rem; }
 .err {
   margin: 0.6rem 0;
