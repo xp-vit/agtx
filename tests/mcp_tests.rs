@@ -702,6 +702,7 @@ fn mark(status: TaskStatus, phase: Option<&str>) -> TaskMark {
         turn_ts: None,
         deps_satisfied: true,
         escalation_note: None,
+        epic: false,
     }
 }
 
@@ -882,4 +883,50 @@ fn what_a_listing_showed_does_not_wake_the_next_wait() {
     let mut view = seen(&b);
 
     assert!(!view.poll(&b, true), "list_tasks already showed a as ready");
+}
+
+// === Epics ===
+
+fn an_epic(status: TaskStatus) -> Task {
+    let mut t = Task::new("Payments", "claude", "p1");
+    t.kind = agtx::db::TaskKind::Epic;
+    t.status = status;
+    t
+}
+
+/// An epic researches and splits; nothing moves it forward. A person may start
+/// its research from Backlog, and the orchestrator is offered nothing at all.
+#[test]
+fn an_epic_offers_only_research_and_only_to_a_person() {
+    use agtx::core::actions::{allowed_actions, validate_action, CallerKind};
+
+    let backlog = an_epic(TaskStatus::Backlog);
+    assert_eq!(allowed_actions(&backlog, true, CallerKind::Human), vec!["research"]);
+    assert!(allowed_actions(&backlog, true, CallerKind::Orchestrator).is_empty());
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Running,
+        TaskStatus::Review,
+        TaskStatus::Done,
+    ] {
+        let t = an_epic(status);
+        assert!(allowed_actions(&t, true, CallerKind::Human).is_empty());
+        assert!(allowed_actions(&t, true, CallerKind::Orchestrator).is_empty());
+    }
+
+    let refused = validate_action(&backlog, true, CallerKind::Human, "move_to_planning")
+        .unwrap_err();
+    assert!(refused.message().contains("epic"), "{}", refused.message());
+}
+
+/// A Backlog epic must not look like a startable task to a supervising wait.
+#[test]
+fn an_epic_wakes_a_wait_only_when_it_closes() {
+    let mut m = mark(TaskStatus::Backlog, None);
+    m.epic = true;
+    assert!(!m.needs_attention());
+    m.phase_status = Some("ready".to_string());
+    assert!(!m.needs_attention());
+    m.status = TaskStatus::Done;
+    assert!(m.needs_attention());
 }

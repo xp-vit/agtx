@@ -241,6 +241,14 @@ fn visible_projects(state: &ServerState, global: &Database) -> ApiResult<Vec<cra
 struct TaskCard {
     id: String,
     title: String,
+    /// `task` or `epic`.
+    kind: String,
+    /// The epic this task belongs to.
+    parent_id: Option<String>,
+    /// An epic's derived state (backlog, researching, tracking, done).
+    epic_state: Option<String>,
+    /// An epic's children: Done of total.
+    progress: Option<crate::db::EpicProgress>,
     status: String,
     agent: String,
     plugin: Option<String>,
@@ -275,7 +283,25 @@ fn card(
     // A verdict computed for a status the task has since left describes the
     // previous phase; see `TaskRuntime::status`. Withheld, it reads as unknown.
     let runtime = runtime.filter(|r| r.status.map_or(true, |s| s == t.status));
+    let (epic_state, progress) = if t.is_epic() {
+        let children = db.get_children(&t.id).unwrap_or_default();
+        let refs: Vec<&Task> = children.iter().collect();
+        (
+            Some(
+                crate::db::epic_state(&t, &refs, t.session_name.is_some())
+                    .as_str()
+                    .to_string(),
+            ),
+            Some(crate::db::EpicProgress::of(&refs)),
+        )
+    } else {
+        (None, None)
+    };
     TaskCard {
+        kind: t.kind.as_str().to_string(),
+        parent_id: t.parent_id.clone(),
+        epic_state,
+        progress,
         conflicted: conflict.as_ref().map(|c| c.conflicted),
         conflicting_files: conflict.map(|c| c.files).unwrap_or_default(),
         allowed_actions: allowed_actions(&t, deps_ok, CallerKind::Human),

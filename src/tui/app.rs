@@ -48,6 +48,11 @@ fn hex_to_color(hex: &str) -> Color {
         .unwrap_or(Color::White)
 }
 
+/// The footer while the cursor is on an epic — its card or its lane header. An
+/// epic only researches and splits, so the phase keys are not offered.
+const EPIC_FOOTER: &str =
+    "[o] new  [Enter] open  ·  [R] research  [s] split  [z] collapse  ·  [x] delete  [?] help  [q] quit";
+
 /// Build footer help text based on current UI state
 fn build_footer_text(
     wizard_step: Option<WizardStep>,
@@ -87,7 +92,7 @@ fn build_footer_text(
         Some(WizardStep::Title) => {
             " Enter task title...  [Enter] next  [C-s] save  [Esc] cancel ".to_string()
         }
-        Some(WizardStep::Agent) | Some(WizardStep::Plugin) => {
+        Some(WizardStep::Epic) | Some(WizardStep::Agent) | Some(WizardStep::Plugin) => {
             " [j/k] select  [/] filter  [Enter] next  [S-Tab] back  [C-s] save  [Esc] cancel "
                 .to_string()
         }
@@ -559,6 +564,58 @@ struct ReferencedTaskInfo {
     slug: String,
     branch_name: Option<String>,
     worktree_path: Option<String>,
+    /// The task's parent epic rather than a dependency. An epic's branch holds
+    /// no deliverable, so no diff is taken; its research is what a child needs,
+    /// copied to `.agtx/references/{slug}/research.md`.
+    parent_epic: bool,
+}
+
+/// The prompt that follows `/agtx:split`: the epic, and the children it already
+/// has, so a re-run proposes only what is missing.
+fn split_prompt(epic: &Task, children: &[Task]) -> String {
+    let mut out = format!(
+        "Split the epic \"{}\" (id {}) into child tasks.\n",
+        epic.title, epic.id
+    );
+    if children.is_empty() {
+        out.push_str("It has no children yet.\n");
+    } else {
+        out.push_str("Existing children — add only what is missing:\n");
+        for child in children {
+            out.push_str(&format!(
+                "- [{}] {} ({})\n",
+                child.status.as_str(),
+                child.title,
+                child.id
+            ));
+        }
+    }
+    agent::spec::normalize_prompt(&out)
+}
+
+/// Copies a parent epic's research into a child's `.agtx/references/{slug}/`.
+/// Read from the epic's worktree, or from its archive once the worktree is gone.
+fn copy_epic_research(epic: &ReferencedTaskInfo, project_path: &Path, refs_dir: &Path) {
+    let from_worktree = epic
+        .worktree_path
+        .as_ref()
+        .map(|wt| Path::new(wt).join(".agtx").join("research.md"));
+    let from_archive = project_path
+        .join(".agtx")
+        .join("archive")
+        .join(&epic.slug)
+        .join("research.md");
+    let Some(src) = from_worktree
+        .into_iter()
+        .chain(std::iter::once(from_archive))
+        .find(|p| p.is_file())
+    else {
+        return;
+    };
+    let dest = refs_dir.join(&epic.slug);
+    if std::fs::create_dir_all(&dest).is_ok() {
+        let _ = std::fs::copy(&src, dest.join("research.md"));
+    }
 }
 
 /// The card / notification text for a task parked on a security prompt.
@@ -741,6 +798,8 @@ impl SearchList for TaskRefSearchState {
 struct DeleteConfirmPopup {
     task_id: String,
     task_title: String,
+    /// Children kept when the task is an epic; the confirmation says so.
+    child_count: usize,
 }
 
 /// State for trust-on-first-use confirmation popup
@@ -1770,161 +1829,130 @@ impl App {
         let board_areas = Layout::horizontal(constraints).split(chunks[1]);
 
         let statuses = TaskStatus::columns();
-        for (slot, i) in visible_range.enumerate() {
-            let status = &statuses[i];
-            let column_area = board_areas[slot * 2];
-            let tasks: Vec<&Task> = state
-                .board
-                .tasks
-                .iter()
-                .filter(|t| t.status == *status)
-                .collect();
+        if state.board.has_epic_lanes() {
+            Self::draw_lanes(state, frame, chunks[1], &board_areas, visible_range);
+        } else {
+            for (slot, i) in visible_range.enumerate() {
+                let status = &statuses[i];
+                let column_area = board_areas[slot * 2];
+                let tasks: Vec<&Task> = state.board.visible_in_column(i);
 
-            let is_selected_column = state.board.selected_column == i;
+                let is_selected_column = state.board.selected_column == i;
 
-            let title_style = if is_selected_column {
-                Style::default().fg(styles.selected).bold()
-            } else {
-                Style::default().fg(styles.column_header).bold()
-            };
+                Self::draw_column_header(
+                    frame,
+                    styles,
+                    column_area,
+                    *status,
+                    tasks.len(),
+                    is_selected_column,
+                );
 
-            let header_area = Rect {
-                height: 2,
-                ..column_area
-            };
-            let count = Span::styled(format!("  {}", tasks.len()), styles.muted());
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {}", status.display_name().to_uppercase()),
-                        title_style,
-                    ),
-                    count,
-                ])),
-                Rect {
-                    height: 1,
-                    ..header_area
-                },
-            );
-            let rule_color = if is_selected_column {
-                styles.selected
-            } else {
-                styles.dimmed
-            };
-            frame.render_widget(
-                Paragraph::new("─".repeat(header_area.width as usize))
-                    .style(Style::default().fg(rule_color)),
-                Rect {
-                    y: header_area.y + 1,
-                    height: 1,
-                    ..header_area
-                },
-            );
+                let inner_area = Rect {
+                    y: column_area.y + 2,
+                    height: column_area.height.saturating_sub(2),
+                    ..column_area
+                };
+                let card_height = card_height_for_width(inner_area.width);
+                let max_visible_cards = (inner_area.height / card_height).max(1) as usize;
 
-            let inner_area = Rect {
-                y: column_area.y + 2,
-                height: column_area.height.saturating_sub(2),
-                ..column_area
-            };
-            let card_height = card_height_for_width(inner_area.width);
-            let max_visible_cards = (inner_area.height / card_height).max(1) as usize;
-
-            // Calculate scroll offset to keep selected task visible
-            let scroll_offset = if is_selected_column && tasks.len() > max_visible_cards {
-                let selected = state.board.selected_row;
-                if selected >= max_visible_cards {
-                    selected - max_visible_cards + 1
+                // Calculate scroll offset to keep selected task visible
+                let scroll_offset = if is_selected_column && tasks.len() > max_visible_cards {
+                    let selected = state.board.selected_row;
+                    if selected >= max_visible_cards {
+                        selected - max_visible_cards + 1
+                    } else {
+                        0
+                    }
                 } else {
                     0
-                }
-            } else {
-                0
-            };
-
-            // Check if we need a scrollbar
-            let needs_scrollbar = tasks.len() > max_visible_cards;
-            // Render task cards with scroll offset
-            let visible_tasks: Vec<_> = tasks
-                .iter()
-                .skip(scroll_offset)
-                .take(max_visible_cards)
-                .collect();
-            for (j, task) in visible_tasks.iter().enumerate() {
-                let actual_index = scroll_offset + j;
-                let is_selected = is_selected_column && state.board.selected_row == actual_index;
-
-                let card_area = Rect {
-                    x: inner_area.x,
-                    y: inner_area.y + (j as u16 * card_height),
-                    width: if needs_scrollbar {
-                        inner_area.width.saturating_sub(1)
-                    } else {
-                        inner_area.width
-                    },
-                    height: card_height
-                        .min(inner_area.height.saturating_sub(j as u16 * card_height)),
                 };
 
-                if card_area.height < 3 {
-                    break;
-                }
+                // Check if we need a scrollbar
+                let needs_scrollbar = tasks.len() > max_visible_cards;
+                // Render task cards with scroll offset
+                let visible_tasks: Vec<_> = tasks
+                    .iter()
+                    .skip(scroll_offset)
+                    .take(max_visible_cards)
+                    .collect();
+                for (j, task) in visible_tasks.iter().enumerate() {
+                    let actual_index = scroll_offset + j;
+                    let is_selected = is_selected_column && state.board.selected_row == actual_index;
 
-                let deps_blocked = state
-                    .deps_satisfied_cache
-                    .get(&task.id)
-                    .map_or(false, |satisfied| !satisfied);
-                Self::draw_task_card(
-                    frame,
-                    task,
-                    card_area,
-                    is_selected,
-                    &state.config.theme,
-                    state.phase_status_cache.get(&task.id),
-                    deps_blocked,
-                );
-            }
-
-            if tasks.is_empty() {
-                let empty = if is_selected_column {
-                    "  No tasks · [o] new"
-                } else {
-                    "  No tasks"
-                };
-                frame.render_widget(Paragraph::new(empty).style(styles.muted()), inner_area);
-            }
-
-            // Draw scrollbar if needed
-            if needs_scrollbar {
-                let scrollbar_area = Rect {
-                    x: inner_area.x + inner_area.width - 1,
-                    y: inner_area.y,
-                    width: 1,
-                    height: inner_area.height,
-                };
-
-                let scrollbar_height = inner_area.height as usize;
-                if let Some((thumb_pos, thumb_height)) = board_scrollbar_metrics(
-                    tasks.len(),
-                    max_visible_cards,
-                    scroll_offset,
-                    scrollbar_height,
-                ) {
-                    for y in 0..scrollbar_height {
-                        let is_thumb = y >= thumb_pos && y < thumb_pos + thumb_height;
-                        let (glyph, style) = if is_thumb {
-                            ("┃", Style::default().fg(styles.selected).bold())
+                    let card_area = Rect {
+                        x: inner_area.x,
+                        y: inner_area.y + (j as u16 * card_height),
+                        width: if needs_scrollbar {
+                            inner_area.width.saturating_sub(1)
                         } else {
-                            ("│", styles.muted())
-                        };
-                        frame.render_widget(
-                            Paragraph::new(glyph).style(style),
-                            Rect {
-                                x: scrollbar_area.x,
-                                y: scrollbar_area.y + y as u16,
-                                width: 1,
-                                height: 1,
-                            },
-                        );
+                            inner_area.width
+                        },
+                        height: card_height
+                            .min(inner_area.height.saturating_sub(j as u16 * card_height)),
+                    };
+
+                    if card_area.height < 3 {
+                        break;
+                    }
+
+                    let deps_blocked = state
+                        .deps_satisfied_cache
+                        .get(&task.id)
+                        .map_or(false, |satisfied| !satisfied);
+                    Self::draw_task_card(
+                        frame,
+                        task,
+                        card_area,
+                        is_selected,
+                        &state.config.theme,
+                        state.phase_status_cache.get(&task.id),
+                        deps_blocked,
+                    );
+                }
+
+                if tasks.is_empty() {
+                    let empty = if is_selected_column {
+                        "  No tasks · [o] new"
+                    } else {
+                        "  No tasks"
+                    };
+                    frame.render_widget(Paragraph::new(empty).style(styles.muted()), inner_area);
+                }
+
+                // Draw scrollbar if needed
+                if needs_scrollbar {
+                    let scrollbar_area = Rect {
+                        x: inner_area.x + inner_area.width - 1,
+                        y: inner_area.y,
+                        width: 1,
+                        height: inner_area.height,
+                    };
+
+                    let scrollbar_height = inner_area.height as usize;
+                    if let Some((thumb_pos, thumb_height)) = board_scrollbar_metrics(
+                        tasks.len(),
+                        max_visible_cards,
+                        scroll_offset,
+                        scrollbar_height,
+                    ) {
+                        for y in 0..scrollbar_height {
+                            let is_thumb = y >= thumb_pos && y < thumb_pos + thumb_height;
+                            let (glyph, style) = if is_thumb {
+                                ("┃", Style::default().fg(styles.selected).bold())
+                            } else {
+                                ("│", styles.muted())
+                            };
+                            frame.render_widget(
+                                Paragraph::new(glyph).style(style),
+                                Rect {
+                                    x: scrollbar_area.x,
+                                    y: scrollbar_area.y + y as u16,
+                                    width: 1,
+                                    height: 1,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -1937,30 +1965,31 @@ impl App {
             .and_then(|t| t.plugin.as_ref())
             .and_then(|name| WorkflowPlugin::load(name, state.project_path.as_deref()).ok())
             .map_or(false, |p| p.cyclic);
+        let epic_focused = state.board.selected_task().map_or(false, |t| t.is_epic());
+        let board_footer = if epic_focused && state.wizard_step().is_none() && !state.sidebar_focused
+        {
+            EPIC_FOOTER.to_string()
+        } else {
+            build_footer_text(
+                state.wizard_step(),
+                state.sidebar_focused,
+                state.board.selected_column,
+                has_cyclic_plugin,
+                state.config.fullscreen_on_enter,
+            )
+        };
         let (footer_text, footer_style) = if let Some((ref msg, created)) = state.warning_message {
             if created.elapsed() < std::time::Duration::from_secs(5) {
                 (msg.clone(), Style::default().fg(Color::Yellow))
             } else {
                 (
-                    build_footer_text(
-                        state.wizard_step(),
-                        state.sidebar_focused,
-                        state.board.selected_column,
-                        has_cyclic_plugin,
-                        state.config.fullscreen_on_enter,
-                    ),
+                    board_footer.clone(),
                     Style::default().fg(hex_to_color(&state.config.theme.color_dimmed)),
                 )
             }
         } else {
             (
-                build_footer_text(
-                    state.wizard_step(),
-                    state.sidebar_focused,
-                    state.board.selected_column,
-                    has_cyclic_plugin,
-                    state.config.fullscreen_on_enter,
-                ),
+                board_footer,
                 Style::default().fg(hex_to_color(&state.config.theme.color_dimmed)),
             )
         };
@@ -2517,9 +2546,14 @@ impl App {
                 horizontal: 2,
                 vertical: 2,
             });
+            let children_note = match popup.child_count {
+                0 => String::new(),
+                1 => "\n\nIts 1 child task is kept, without an epic.".to_string(),
+                n => format!("\n\nIts {n} child tasks are kept, without an epic."),
+            };
             let text = format!(
-                "Are you sure you want to delete:\n\n\"{}\"\n\nThis will also remove the worktree and tmux session.\n\n[y] Yes, delete    [n/Esc] Cancel",
-                popup.task_title
+                "Are you sure you want to delete:\n\n\"{}\"\n\nThis will also remove the worktree and tmux session.{}\n\n[y] Yes, delete    [n/Esc] Cancel",
+                popup.task_title, children_note
             );
             let content = Paragraph::new(text)
                 .style(Style::default().fg(Color::White))
@@ -3098,6 +3132,234 @@ impl App {
         shell_popup::render_shell_popup(popup, frame, popup_area, styled_lines, &colors);
     }
 
+    /// A column's title and rule: the top two rows of a column.
+    fn draw_column_header(
+        frame: &mut Frame,
+        styles: TuiStyles,
+        column_area: Rect,
+        status: TaskStatus,
+        count: usize,
+        is_selected_column: bool,
+    ) {
+            let title_style = if is_selected_column {
+                Style::default().fg(styles.selected).bold()
+            } else {
+                Style::default().fg(styles.column_header).bold()
+            };
+
+            let header_area = Rect {
+                height: 2,
+                ..column_area
+            };
+            let count = Span::styled(format!("  {}", count), styles.muted());
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {}", status.display_name().to_uppercase()),
+                        title_style,
+                    ),
+                    count,
+                ])),
+                Rect {
+                    height: 1,
+                    ..header_area
+                },
+            );
+            let rule_color = if is_selected_column {
+                styles.selected
+            } else {
+                styles.dimmed
+            };
+            frame.render_widget(
+                Paragraph::new("─".repeat(header_area.width as usize))
+                    .style(Style::default().fg(rule_color)),
+                Rect {
+                    y: header_area.y + 1,
+                    height: 1,
+                    ..header_area
+                },
+            );
+
+    }
+
+    /// The board with epic lanes: column headers once across the top, then one
+    /// band per lane — a header line naming the epic, and its children's cards
+    /// in the columns below it. The whole stack scrolls to keep the cursor in
+    /// view; a card that would be clipped is not drawn.
+    fn draw_lanes(
+        state: &AppState,
+        frame: &mut Frame,
+        area: Rect,
+        board_areas: &[Rect],
+        visible_range: std::ops::Range<usize>,
+    ) {
+        let styles = TuiStyles::from_theme(&state.config.theme);
+        let board = &state.board;
+        let statuses = TaskStatus::columns();
+
+        for (slot, i) in visible_range.clone().enumerate() {
+            Self::draw_column_header(
+                frame,
+                styles,
+                board_areas[slot * 2],
+                statuses[i],
+                board.visible_in_column(i).len(),
+                board.selected_column == i,
+            );
+        }
+
+        let viewport = Rect {
+            y: area.y + 2,
+            height: area.height.saturating_sub(2),
+            ..area
+        };
+        let card_height = card_height_for_width(board_areas[0].width) as i64;
+
+        // Lay every lane out top to bottom: (lane, top, open, body height).
+        let lanes = board.lanes();
+        let mut layout: Vec<(&super::board::Lane, i64, bool, i64)> = Vec::new();
+        let mut y: i64 = 0;
+        for lane in &lanes {
+            let open = lane
+                .epic_id
+                .as_ref()
+                .map_or(true, |id| !board.collapsed.contains(id));
+            let most = (0..statuses.len())
+                .map(|c| board.tasks_in_cell(lane.epic_id.as_deref(), c).len())
+                .max()
+                .unwrap_or(0) as i64;
+            let body = match (open, most) {
+                (false, _) => 0,
+                (true, 0) => 1,
+                (true, n) => n * card_height,
+            };
+            layout.push((lane, y, open, body));
+            y += 1 + body;
+        }
+
+        // The cursor's extent, so the scroll keeps it on screen.
+        let (sel_top, sel_height) = layout
+            .iter()
+            .find(|(lane, ..)| lane.epic_id == board.selected_lane)
+            .map(|&(_, top, open, body)| {
+                let cell = board.tasks_in_column(board.selected_column).len();
+                if board.header_focused || !open || cell == 0 {
+                    (top, 1 + body.min(card_height))
+                } else {
+                    (top + 1 + board.selected_row as i64 * card_height, card_height)
+                }
+            })
+            .unwrap_or((0, 1));
+        let view_h = viewport.height as i64;
+        let offset = if sel_height >= view_h {
+            sel_top
+        } else {
+            (sel_top + sel_height - view_h).max(0)
+        };
+
+        for &(lane, top, open, body) in &layout {
+            let header_y = top - offset;
+            if (0..view_h).contains(&header_y) {
+                let selected = board.header_focused && lane.epic_id == board.selected_lane;
+                let style = if selected {
+                    Style::default().fg(styles.selected).bold()
+                } else {
+                    Style::default().fg(styles.column_header).bold()
+                };
+                let label = match lane.epic_id.as_deref() {
+                    Some(id) => {
+                        let epic = board.tasks.iter().find(|t| t.id == id);
+                        let children: Vec<&Task> = board
+                            .tasks
+                            .iter()
+                            .filter(|t| t.parent_id.as_deref() == Some(id))
+                            .collect();
+                        let progress = crate::db::EpicProgress::of(&children);
+                        let session = epic.map_or(false, |e| e.session_name.is_some());
+                        format!(
+                            " {} \u{25c6} {}  {}/{} done{}",
+                            if open { "\u{25be}" } else { "\u{25b8}" },
+                            epic.map_or("", |e| e.title.as_str()),
+                            progress.done,
+                            progress.total,
+                            if session { "  \u{00b7} session open" } else { "" },
+                        )
+                    }
+                    None => " no epic".to_string(),
+                };
+                let used = label.chars().count() + 1;
+                let rule = "\u{2500}".repeat((viewport.width as usize).saturating_sub(used));
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(label, style),
+                        Span::raw(" "),
+                        Span::styled(rule, styles.muted()),
+                    ])),
+                    Rect {
+                        y: viewport.y + header_y as u16,
+                        height: 1,
+                        ..viewport
+                    },
+                );
+            }
+            if !open {
+                continue;
+            }
+
+            let body_top = top + 1;
+            let mut any = false;
+            for (slot, i) in visible_range.clone().enumerate() {
+                let column_area = board_areas[slot * 2];
+                let cell = board.tasks_in_cell(lane.epic_id.as_deref(), i);
+                any |= !cell.is_empty();
+                for (j, task) in cell.iter().enumerate() {
+                    let card_y = body_top + j as i64 * card_height - offset;
+                    if card_y < 0 {
+                        continue;
+                    }
+                    let room = view_h - card_y;
+                    if room < 3 {
+                        break;
+                    }
+                    let card_area = Rect {
+                        x: column_area.x,
+                        y: viewport.y + card_y as u16,
+                        width: column_area.width,
+                        height: card_height.min(room) as u16,
+                    };
+                    let is_selected = !board.header_focused
+                        && lane.epic_id == board.selected_lane
+                        && board.selected_column == i
+                        && board.selected_row == j;
+                    let deps_blocked = state
+                        .deps_satisfied_cache
+                        .get(&task.id)
+                        .map_or(false, |satisfied| !satisfied);
+                    Self::draw_task_card(
+                        frame,
+                        task,
+                        card_area,
+                        is_selected,
+                        &state.config.theme,
+                        state.phase_status_cache.get(&task.id),
+                        deps_blocked,
+                    );
+                }
+            }
+            let empty_y = body_top - offset;
+            if !any && body > 0 && (0..view_h).contains(&empty_y) {
+                frame.render_widget(
+                    Paragraph::new("  No tasks · [o] new").style(styles.muted()),
+                    Rect {
+                        y: viewport.y + empty_y as u16,
+                        height: 1,
+                        ..viewport
+                    },
+                );
+            }
+        }
+    }
+
     fn draw_task_card(
         frame: &mut Frame,
         task: &Task,
@@ -3122,17 +3384,22 @@ impl App {
             Style::default().fg(hex_to_color(&theme.color_text)).bold()
         };
 
+        // An epic not yet heading a lane is a card; the badge says what it is.
+        let full_title = if task.is_epic() {
+            format!("\u{25c6} {}", task.title)
+        } else {
+            task.title.clone()
+        };
         // Truncate title to fit (char-safe for UTF-8)
         let max_title_len = area.width.saturating_sub(4) as usize;
-        let title: String = if task.title.chars().count() > max_title_len {
-            let truncated: String = task
-                .title
+        let title: String = if full_title.chars().count() > max_title_len {
+            let truncated: String = full_title
                 .chars()
                 .take(max_title_len.saturating_sub(3))
                 .collect();
             format!("{}...", truncated)
         } else {
-            task.title.clone()
+            full_title
         };
 
         let card_block = Block::default()
@@ -4293,26 +4560,8 @@ impl App {
             KeyCode::Enter => {
                 // Jump to selected task and open it
                 if let Some(ref search) = self.state.task_search {
-                    if let Some((task_id, _, status)) = search.matches.get(search.selected).cloned()
-                    {
-                        // Find column index for this status
-                        let col_idx = TaskStatus::columns()
-                            .iter()
-                            .position(|s| *s == status)
-                            .unwrap_or(0);
-                        self.state.board.selected_column = col_idx;
-
-                        // Find row index for this task
-                        let tasks_in_col: Vec<_> = self
-                            .state
-                            .board
-                            .tasks
-                            .iter()
-                            .filter(|t| t.status == status)
-                            .collect();
-                        if let Some(row_idx) = tasks_in_col.iter().position(|t| t.id == task_id) {
-                            self.state.board.selected_row = row_idx;
-                        }
+                    if let Some((task_id, _, _)) = search.matches.get(search.selected).cloned() {
+                        self.state.board.select_task_by_id(&task_id);
                     }
                 }
                 self.state.task_search = None;
@@ -4770,6 +5019,15 @@ impl App {
             }
             KeyCode::Char('m') => self.move_task_right()?,
             KeyCode::Char('M') => self.move_backlog_to_running()?,
+            KeyCode::Char('s') => {
+                if let Some(task) = self.state.board.selected_task() {
+                    let task_id = task.id.clone();
+                    self.start_epic_split(&task_id)?;
+                }
+            }
+            KeyCode::Char('z') => {
+                self.state.board.toggle_collapse();
+            }
             KeyCode::Char('R') => {
                 if let Some(task) = self.state.board.selected_task() {
                     if task.status == TaskStatus::Backlog && task.session_name.is_none() {
@@ -4909,7 +5167,9 @@ impl App {
 
         match self.wizard_mut().step() {
             WizardStep::Title => self.handle_title_input(key),
-            WizardStep::Agent | WizardStep::Plugin => self.handle_list_step_key(key),
+            WizardStep::Epic | WizardStep::Agent | WizardStep::Plugin => {
+                self.handle_list_step_key(key)
+            }
             WizardStep::Prompt => self.handle_prompt_input(key),
         }
     }
@@ -5475,7 +5735,21 @@ impl App {
             .agent_name()
             .map(str::to_string)
             .unwrap_or_else(|| self.state.config.default_agent.clone());
-        let plugin = wizard.plugin_name().map(str::to_string);
+        let makes_epic = wizard.makes_epic();
+        let parent_id = wizard.parent_epic_id().map(str::to_string);
+        let kind = if makes_epic {
+            crate::db::TaskKind::Epic
+        } else {
+            crate::db::TaskKind::Task
+        };
+        let plugin = if makes_epic {
+            Some(crate::core::actions::EPIC_PLUGIN.to_string())
+        } else {
+            wizard.plugin_name().map(str::to_string)
+        };
+        // The epic step was offered only where the task may still change what
+        // it is; elsewhere its seeded value is the stored one, unchanged.
+        let epic_step_offered = wizard.steps().contains(&WizardStep::Epic);
         let refs = if wizard.referenced_task_ids.is_empty() {
             None
         } else {
@@ -5511,6 +5785,10 @@ impl App {
                     }
                     task.plugin = plugin;
                     task.referenced_tasks = refs;
+                    if epic_step_offered {
+                        task.kind = kind;
+                        task.parent_id = parent_id;
+                    }
                     task.updated_at = chrono::Utc::now();
                     db.update_task(&task)?;
                 }
@@ -5521,6 +5799,8 @@ impl App {
                 task.description = description;
                 task.plugin = plugin;
                 task.referenced_tasks = refs;
+                task.kind = kind;
+                task.parent_id = parent_id;
                 // Task starts in Backlog without tmux window.
                 // No orchestrator notification — it only manages Planning/Running.
                 db.create_task(&task)?;
@@ -5551,8 +5831,72 @@ impl App {
     /// real flow from the first frame — otherwise it reads "Title › Prompt"
     /// and then grows two steps once you commit to a title.
     fn seed_wizard_lists(&mut self) {
+        self.seed_epic_step();
         self.seed_agent_step();
         self.seed_plugin_step();
+    }
+
+    /// Build the epic list: no epic, "this task is an epic", then every open
+    /// epic. Offered on create, and on edit only while the task could still
+    /// change what it is — in Backlog with no session, and not an epic that
+    /// already has children.
+    ///
+    /// A new task opens on the lane the cursor is in, so `o` inside an epic's
+    /// lane files the task under that epic.
+    fn seed_epic_step(&mut self) {
+        if !self.wizard_mut().epic.take_seed() {
+            return;
+        }
+        let editing = self
+            .wizard_mut()
+            .editing_task_id
+            .clone()
+            .and_then(|id| self.state.board.tasks.iter().find(|t| t.id == id).cloned());
+        let offer = match &editing {
+            None => true,
+            Some(task) => {
+                let has_children = self
+                    .state
+                    .board
+                    .tasks
+                    .iter()
+                    .any(|t| t.parent_id.as_deref() == Some(task.id.as_str()));
+                task.status == TaskStatus::Backlog
+                    && task.session_name.is_none()
+                    && !(task.is_epic() && has_children)
+            }
+        };
+        let current = match &editing {
+            Some(task) if task.is_epic() => super::wizard::THIS_IS_AN_EPIC.to_string(),
+            Some(task) => task.parent_id.clone().unwrap_or_default(),
+            None => self.state.board.selected_lane.clone().unwrap_or_default(),
+        };
+        let mut options = vec![
+            PickOption::new("", "No epic", "A task on its own", current.is_empty()),
+            PickOption::new(
+                super::wizard::THIS_IS_AN_EPIC,
+                "This task is an epic",
+                "Research it, then split it into child tasks",
+                current == super::wizard::THIS_IS_AN_EPIC,
+            ),
+        ];
+        for epic in self.state.board.tasks.iter().filter(|t| {
+            t.is_epic()
+                && t.status != TaskStatus::Done
+                && editing.as_ref().map_or(true, |e| e.id != t.id)
+        }) {
+            options.push(PickOption::new(
+                &epic.id,
+                &format!("\u{25c6} {}", epic.title),
+                "File the task under this epic",
+                current == epic.id,
+            ));
+        }
+        let selected = options.iter().position(|o| o.active).unwrap_or(0);
+        let wizard = self.wizard_mut();
+        wizard.epic.options = options;
+        wizard.epic.selected = selected;
+        wizard.set_optional_step(WizardStep::Epic, offer);
     }
 
     /// Rebuild the plugin list when the agent it was filtered by has changed.
@@ -5759,9 +6103,17 @@ impl App {
     fn delete_selected_task(&mut self) -> Result<()> {
         if let Some(task) = self.state.board.selected_task().cloned() {
             // Show confirmation popup
+            let child_count = self
+                .state
+                .board
+                .tasks
+                .iter()
+                .filter(|t| t.parent_id.as_deref() == Some(task.id.as_str()))
+                .count();
             self.state.delete_confirm_popup = Some(DeleteConfirmPopup {
                 task_id: task.id.clone(),
                 task_title: task.title.clone(),
+                child_count,
             });
         }
         Ok(())
@@ -5775,6 +6127,10 @@ impl App {
                 } else {
                     self.state.config.cleanup_script.clone()
                 };
+                // An epic's children outlive it, as plain tasks.
+                if task.is_epic() {
+                    db.detach_children(&task.id)?;
+                }
                 // Drop the task from the board first, then clean up behind it.
                 // The recursive worktree delete is the whole of the freeze this
                 // used to cause, and nothing below needs the card to still exist.
@@ -5839,6 +6195,9 @@ impl App {
             (Some(t), Some(p)) => (t, p),
             _ => return Ok(()),
         };
+        if self.refuse_epic_transition(&task) {
+            return Ok(());
+        }
 
         let current_status = task.status;
         let next_status = match current_status {
@@ -5904,6 +6263,20 @@ impl App {
         Ok(())
     }
 
+    /// Refuses a phase transition for an epic, with a warning. Returns true when
+    /// `task` is an epic and the caller must stop.
+    fn refuse_epic_transition(&mut self, task: &Task) -> bool {
+        if !task.is_epic() {
+            return false;
+        }
+        self.state.warning_message = Some((
+            "Epics research and split — they never enter Planning (R research, s split)"
+                .to_string(),
+            Instant::now(),
+        ));
+        true
+    }
+
     /// Check if the current phase is incomplete (artifact missing + agent still running).
     /// Returns true if a confirmation popup was shown and the caller should return early.
     fn check_phase_incomplete(
@@ -5946,6 +6319,9 @@ impl App {
     /// Backlog → Planning: create worktree and tmux window, or reuse existing research session.
     /// Returns Ok(true) if handled separately (setup spawned, warning shown), Ok(false) to continue with db update.
     fn transition_to_planning(&mut self, task: &mut Task, project_path: &Path) -> Result<bool> {
+        if self.refuse_epic_transition(task) {
+            return Ok(true);
+        }
         if task.plugin.is_none() {
             task.plugin = self.state.config.workflow_plugin.clone();
         }
@@ -6093,27 +6469,7 @@ impl App {
         let project_path = project_path.to_path_buf();
 
         // Pre-fetch referenced task info (DB isn't Send, so fetch before spawning thread)
-        let referenced_tasks: Vec<ReferencedTaskInfo> = task
-            .referenced_tasks
-            .as_deref()
-            .map(|refs_str| {
-                refs_str
-                    .split(',')
-                    .filter(|s| !s.is_empty())
-                    .filter_map(|ref_id| {
-                        self.state
-                            .db
-                            .as_ref()
-                            .and_then(|db| db.get_task(ref_id).ok().flatten())
-                            .map(|ref_task| ReferencedTaskInfo {
-                                slug: generate_task_slug(&ref_task.id, &ref_task.title),
-                                branch_name: ref_task.branch_name.clone(),
-                                worktree_path: ref_task.worktree_path.clone(),
-                            })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let referenced_tasks = self.reference_infos(task);
 
         let (tx, rx) = mpsc::channel();
         self.state.setup_rx = Some(rx);
@@ -6467,8 +6823,11 @@ impl App {
             return Ok(());
         };
 
-        // Stamp plugin on task for research (only if not already set at task creation)
-        if task.plugin.is_none() {
+        // Stamp plugin on task for research (only if not already set at task creation).
+        // An epic always runs the built-in flow, whatever it was created with.
+        if task.is_epic() {
+            task.plugin = Some(crate::core::actions::EPIC_PLUGIN.to_string());
+        } else if task.plugin.is_none() {
             task.plugin = self.state.config.workflow_plugin.clone();
         }
         let plugin_name = task.plugin.clone();
@@ -6524,6 +6883,7 @@ impl App {
         self.state.setup_rx = Some(rx);
 
         let auto_trust = self.state.config.auto_trust;
+        let referenced_tasks = self.reference_infos(&task);
         std::thread::spawn(move || {
             // Create a temporary task to pass to setup_task_worktree
             let mut tmp_task = Task::new(&task_title, &agent_name, &project_name);
@@ -6548,7 +6908,7 @@ impl App {
                 tmux_ops.as_ref(),
                 git_ops.as_ref(),
                 agent_ops.as_ref(),
-                &[],
+                &referenced_tasks,
                 skip_init_scripts,
                 skip_worktree,
                 agent_hooks,
@@ -6649,6 +7009,134 @@ impl App {
             }
         });
 
+        Ok(())
+    }
+
+    /// Splits a researched epic into child tasks: opens a fresh agent session
+    /// in the epic's worktree running `/agtx:split`, which proposes the missing
+    /// children, waits for the user to confirm, and creates them under the epic.
+    ///
+    /// Always a fresh session — a previous research or split conversation is
+    /// discarded — so the split reads the research and the current children,
+    /// not whatever the last session was in the middle of.
+    fn start_epic_split(&mut self, epic_id: &str) -> Result<()> {
+        let refuse = |state: &mut AppState, msg: &str| {
+            state.warning_message = Some((msg.to_string(), Instant::now()));
+        };
+        let (Some(db), Some(project_path)) =
+            (self.state.db.as_ref(), self.state.project_path.clone())
+        else {
+            return Ok(());
+        };
+        let Some(mut epic) = db.get_task(epic_id)? else {
+            return Ok(());
+        };
+        if !epic.is_epic() {
+            refuse(&mut self.state, "Only an epic can be split");
+            return Ok(());
+        }
+        if epic.status == TaskStatus::Done {
+            refuse(&mut self.state, "This epic is closed — all its children are Done");
+            return Ok(());
+        }
+        if self.state.setup_rx.is_some() {
+            refuse(&mut self.state, "A task setup is in progress — try again shortly");
+            return Ok(());
+        }
+        let Some(worktree) = epic
+            .worktree_path
+            .clone()
+            .filter(|wt| Path::new(wt).join(".agtx").join("research.md").is_file())
+        else {
+            refuse(&mut self.state, "Research the epic first — press R");
+            return Ok(());
+        };
+        let children = db.get_children(&epic.id)?;
+
+        let agent_name = phase_agent(&self.state.config, &epic, "research").to_string();
+        let all_agents = collect_phase_agents(&self.state.config, &epic);
+        let plugin = self.load_task_plugin(&epic);
+        let window_name = format!("task-{}", generate_task_slug(&epic.id, &epic.title));
+        let tmux_project_name = self.state.tmux_project_name.clone();
+        let target = format!("{}:{}", tmux_project_name, window_name);
+        let old_target = epic.session_name.clone();
+
+        let skill_cmd =
+            skills::transform_plugin_command(&format!("/agtx:split {}", epic.id), &agent_name);
+        let prompt = split_prompt(&epic, &children);
+        let launch_text = compose_launch_text(skill_cmd.as_deref(), &prompt);
+        let agent_ops = self.state.agent_registry.get(&agent_name);
+        let launched_with_prompt =
+            agent::spec::can_launch_with_prompt(agent_ops.prompt_injection(), &launch_text);
+        let agent_cmd = if launched_with_prompt {
+            agent_ops.build_interactive_command(&launch_text)
+        } else {
+            agent_ops.build_interactive_command("")
+        };
+
+        epic.session_name = Some(target.clone());
+        epic.agent = agent_name.clone();
+        epic.plugin = Some(crate::core::actions::EPIC_PLUGIN.to_string());
+        epic.updated_at = chrono::Utc::now();
+        db.update_task(&epic)?;
+        self.state.stuck_task_notified.remove(&epic.id);
+        self.state.stuck_task_idle_since.remove(&epic.id);
+        self.state.phase_status_cache.remove(&epic.id);
+        self.state.pane_content_hashes.remove(&epic.id);
+
+        let tmux_ops = Arc::clone(&self.state.tmux_ops);
+        let agent_hooks = self.state.config.agent_hooks;
+        let auto_trust = self.state.config.auto_trust;
+        let task_id = epic.id.clone();
+        std::thread::spawn(move || {
+            if let Some(old) = old_target {
+                if tmux_ops.window_exists(&old).unwrap_or(false) {
+                    // Before the kill, while the pane's descendants can still be
+                    // attributed to this task — and before the new window exists,
+                    // since it carries the same AGTX_TASK_ID.
+                    reap_task_processes(&task_id, &old, tmux_ops.as_ref());
+                    let _ = tmux_ops.kill_window(&old);
+                }
+            }
+            // Redeploy, so a worktree researched by an older binary has the split skill.
+            let agent_refs: Vec<&str> = all_agents.iter().map(|s| s.as_str()).collect();
+            write_skills_to_worktree(&worktree, &project_path, &plugin, &agent_refs, agent_hooks);
+            ensure_project_tmux_session(&tmux_project_name, &project_path, tmux_ops.as_ref());
+            if let Err(e) = tmux_ops.create_window(
+                &tmux_project_name,
+                &window_name,
+                &worktree,
+                Some(agent_cmd),
+                true,
+                &agtx_task_env(&task_id, &worktree),
+            ) {
+                tracing::warn!(task_id = %task_id, error = %e, "Failed to open the epic split session");
+                return;
+            }
+            if !launched_with_prompt {
+                if let Some(target) =
+                    wait_for_agent_ready(&tmux_ops, &target, Some(&agent_name), auto_trust)
+                {
+                    send_skill_and_prompt(
+                        &tmux_ops,
+                        &target,
+                        &skill_cmd,
+                        &prompt,
+                        &None,
+                        &prompt,
+                        &agent_name,
+                        &[],
+                        false,
+                    );
+                }
+            }
+        });
+
+        self.state.warning_message = Some((
+            "Splitting the epic in a fresh session — confirm the proposal there".to_string(),
+            Instant::now(),
+        ));
+        self.refresh_tasks()?;
         Ok(())
     }
 
@@ -7236,6 +7724,9 @@ impl App {
                 task.status.as_str()
             );
         }
+        if self.refuse_epic_transition(&task) {
+            return Ok(());
+        }
 
         // Block when dependencies are not satisfied
         if let Some(db) = &self.state.db {
@@ -7372,6 +7863,7 @@ impl App {
         self.state.setup_rx = Some(rx);
 
         let auto_trust = self.state.config.auto_trust;
+        let referenced_tasks = self.reference_infos(&task);
         std::thread::spawn(move || {
             let mut tmp_task = Task::new(&task_title, &running_agent_clone, &project_name);
             tmp_task.id = task_id.clone();
@@ -7393,7 +7885,7 @@ impl App {
                 tmux_ops.as_ref(),
                 git_ops.as_ref(),
                 agent_ops.as_ref(),
-                &[],
+                &referenced_tasks,
                 skip_init_scripts,
                 skip_worktree,
                 agent_hooks,
@@ -8408,6 +8900,42 @@ impl App {
         Ok(())
     }
 
+    /// What worktree setup copies into `.agtx/references/` for `task`: every
+    /// task it references, plus its parent epic (for the epic's research).
+    /// Fetched here because the DB is not `Send` and setup runs on a thread.
+    fn reference_infos(&self, task: &Task) -> Vec<ReferencedTaskInfo> {
+        let Some(db) = self.state.db.as_ref() else {
+            return Vec::new();
+        };
+        let mut infos: Vec<ReferencedTaskInfo> = task
+            .referenced_tasks
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|ref_id| db.get_task(ref_id).ok().flatten())
+            .map(|ref_task| ReferencedTaskInfo {
+                slug: generate_task_slug(&ref_task.id, &ref_task.title),
+                branch_name: ref_task.branch_name.clone(),
+                worktree_path: ref_task.worktree_path.clone(),
+                parent_epic: false,
+            })
+            .collect();
+        if let Some(epic) = task
+            .parent_id
+            .as_deref()
+            .and_then(|id| db.get_task(id).ok().flatten())
+        {
+            infos.push(ReferencedTaskInfo {
+                slug: generate_task_slug(&epic.id, &epic.title),
+                branch_name: None,
+                worktree_path: epic.worktree_path.clone(),
+                parent_epic: true,
+            });
+        }
+        infos
+    }
+
     /// Load the plugin that a specific task was created with.
     /// Falls back to bundled agtx plugin for tasks with no explicit plugin.
     fn load_task_plugin(&self, task: &Task) -> Option<WorkflowPlugin> {
@@ -8419,8 +8947,12 @@ impl App {
     }
 
     pub fn refresh_tasks(&mut self) -> Result<()> {
+        // Before the reload, so an epic closed here shows as Done at once.
+        if let Err(e) = self.complete_finished_epics() {
+            tracing::warn!(error = %e, "Failed to close finished epics");
+        }
         if let Some(db) = &self.state.db {
-            self.state.board.tasks = db.get_all_tasks()?;
+            self.state.board.set_tasks(db.get_all_tasks()?);
             // Refresh dependency satisfaction cache for backlog tasks with references
             self.state.deps_satisfied_cache.clear();
             for task in &self.state.board.tasks {
@@ -8432,6 +8964,79 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Closes every epic whose children are all Done: the epic moves to Done,
+    /// its session and worktree are cleaned up behind it (`.agtx/` archived, so
+    /// the research survives), and its branch is deleted.
+    ///
+    /// No PR or uncommitted-changes prompt: an epic's branch carries no
+    /// deliverable — the children shipped the work — and its research is
+    /// archived before the worktree goes. Returns whether any epic closed.
+    fn complete_finished_epics(&mut self) -> Result<bool> {
+        let (Some(db), Some(project_path)) =
+            (self.state.db.as_ref(), self.state.project_path.clone())
+        else {
+            return Ok(false);
+        };
+        let tasks = db.get_all_tasks()?;
+        let mut closed = false;
+        for epic in tasks
+            .iter()
+            .filter(|t| t.is_epic() && t.status != TaskStatus::Done)
+        {
+            let children: Vec<&Task> = tasks
+                .iter()
+                .filter(|t| t.parent_id.as_deref() == Some(epic.id.as_str()))
+                .collect();
+            if !crate::db::ready_to_close(&children) {
+                continue;
+            }
+            // Persist Done first: the row no longer qualifies on the next pass,
+            // so a re-entrant refresh cannot start a second cleanup.
+            let mut done = epic.clone();
+            done.status = TaskStatus::Done;
+            done.session_name = None;
+            done.worktree_path = None;
+            done.escalation_note = None;
+            done.updated_at = chrono::Utc::now();
+            db.update_task(&done)?;
+            closed = true;
+            tracing::info!(task_id = %epic.id, "Epic closed: every child is Done");
+
+            self.state.stuck_task_notified.remove(&epic.id);
+            self.state.stuck_task_idle_since.remove(&epic.id);
+            self.state.phase_status_cache.remove(&epic.id);
+            self.state.pane_content_hashes.remove(&epic.id);
+
+            let tmux_ops = Arc::clone(&self.state.tmux_ops);
+            let git_ops = Arc::clone(&self.state.git_ops);
+            let project_path = project_path.clone();
+            let cleanup_script = if self.state.flags.no_init_scripts {
+                None
+            } else {
+                self.state.config.cleanup_script.clone()
+            };
+            let epic = epic.clone();
+            std::thread::spawn(move || {
+                cleanup_task_resources(
+                    &epic.id,
+                    &epic.agent,
+                    &epic.branch_name,
+                    &epic.session_name,
+                    &epic.worktree_path,
+                    cleanup_script.as_deref(),
+                    &project_path,
+                    tmux_ops.as_ref(),
+                    git_ops.as_ref(),
+                );
+                // The epic branch is research scaffolding, never merged or pushed.
+                if let Some(branch) = &epic.branch_name {
+                    let _ = git_ops.delete_branch(&project_path, branch);
+                }
+            });
+        }
+        Ok(closed)
     }
 
     fn refresh_projects(&mut self) -> Result<()> {
@@ -9026,8 +9631,16 @@ impl App {
                 updated_at: chrono::Utc::now(),
             });
 
-            // Notify orchestrator when a phase completes (newly Ready)
-            if newly_ready {
+            // Notify orchestrator when a phase completes (newly Ready). Not for
+            // an epic: the orchestrator cannot act on one, and the user drives
+            // its research and split.
+            let is_epic = self
+                .state
+                .board
+                .tasks
+                .iter()
+                .any(|t| t.id == task_status.task_id && t.is_epic());
+            if newly_ready && !is_epic {
                 if self.state.orchestrator_session.is_some() {
                     if let Some(db) = &self.state.db {
                         let task_title = self
@@ -10057,6 +10670,10 @@ fn setup_task_worktree(
     if !referenced_tasks.is_empty() {
         let refs_dir = worktree_path.join(".agtx").join("references");
         for ref_info in referenced_tasks {
+            if ref_info.parent_epic {
+                copy_epic_research(ref_info, project_path, &refs_dir);
+                continue;
+            }
             // 1. Git diff of referenced task's branch
             if let Some(ref branch) = ref_info.branch_name {
                 if let Ok(output) = std::process::Command::new("git")
@@ -13570,6 +14187,12 @@ fn load_task_plugin(
     project_path: Option<&Path>,
     default_agent: &str,
 ) -> Option<WorkflowPlugin> {
+    // An epic always runs the bundled built-in flow, whatever plugin it was
+    // stamped with: it needs that flow's research and split skills, and a
+    // project plugin with no research phase would otherwise strand it.
+    if task.is_epic() {
+        return skills::load_bundled_plugin(crate::core::actions::EPIC_PLUGIN);
+    }
     let plugin = match &task.plugin {
         Some(name) => WorkflowPlugin::load(name, project_path)
             .ok()
@@ -15089,6 +15712,7 @@ fn draw_wizard(
         .take(index)
         .filter_map(|step| match step {
             WizardStep::Title => Some(("Title", wizard.title.as_str().to_string())),
+            WizardStep::Epic => Some(("Epic", wizard.epic_label().to_string())),
             WizardStep::Agent => Some((
                 "Agent",
                 wizard.agent_name().unwrap_or("default").to_string(),
@@ -15187,7 +15811,7 @@ fn draw_wizard(
             "# files   / skills   ! tasks",
             &wizard.highlighted_references,
         ),
-        WizardStep::Agent | WizardStep::Plugin => {
+        WizardStep::Epic | WizardStep::Agent | WizardStep::Plugin => {
             if let Some(list) = wizard.current_list() {
                 draw_wizard_list(wizard.step().label(), list, state, frame, body);
             }

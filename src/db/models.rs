@@ -55,6 +55,98 @@ impl TaskStatus {
     }
 }
 
+/// What a task row is. An epic is a parent for child tasks: it researches and
+/// splits, and never enters Planning, Running or Review — its state is derived
+/// from its children (`epic_state`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskKind {
+    #[default]
+    Task,
+    Epic,
+}
+
+impl TaskKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskKind::Task => "task",
+            TaskKind::Epic => "epic",
+        }
+    }
+
+    /// Parses a stored kind. Anything unrecognised reads as a plain task, so a
+    /// row written by a newer binary still loads.
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "epic" => TaskKind::Epic,
+            _ => TaskKind::Task,
+        }
+    }
+}
+
+/// An epic's state, derived from the epic row and its children rather than
+/// stored: `TaskStatus` keeps its five values for every row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpicState {
+    /// No children and no live session.
+    Backlog,
+    /// No children yet, and the epic's research/split session is live.
+    Researching,
+    /// Has children that are not all Done.
+    Tracking,
+    /// The epic row itself is Done.
+    Done,
+}
+
+impl EpicState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EpicState::Backlog => "backlog",
+            EpicState::Researching => "researching",
+            EpicState::Tracking => "tracking",
+            EpicState::Done => "done",
+        }
+    }
+}
+
+/// Derives an epic's state from its own row and its children.
+pub fn epic_state(epic: &Task, children: &[&Task], session_live: bool) -> EpicState {
+    if epic.status == TaskStatus::Done {
+        EpicState::Done
+    } else if !children.is_empty() {
+        EpicState::Tracking
+    } else if session_live {
+        EpicState::Researching
+    } else {
+        EpicState::Backlog
+    }
+}
+
+/// How far an epic's children have got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EpicProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+impl EpicProgress {
+    pub fn of(children: &[&Task]) -> Self {
+        Self {
+            done: children
+                .iter()
+                .filter(|c| c.status == TaskStatus::Done)
+                .count(),
+            total: children.len(),
+        }
+    }
+}
+
+/// An epic is ready to close when it has children and every one is Done. An
+/// epic with no children is never ready — it has not been split yet.
+pub fn ready_to_close(children: &[&Task]) -> bool {
+    !children.is_empty() && children.iter().all(|c| c.status == TaskStatus::Done)
+}
+
 /// A task on the kanban board
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -90,6 +182,13 @@ pub struct Task {
     /// stored before the column existed: unknown, so no freshness check applies,
     /// rather than failing every artifact that predates the upgrade.
     pub phase_entered_at: Option<DateTime<Utc>>,
+    /// A plain task or an epic.
+    #[serde(default)]
+    pub kind: TaskKind,
+    /// The epic this task belongs to. Never a dependency: an epic never reaches
+    /// Review, so `deps_satisfied` must not read it.
+    #[serde(default)]
+    pub parent_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -122,9 +221,15 @@ impl Task {
             escalation_note: None,
             base_branch: None,
             phase_entered_at: Some(now),
+            kind: TaskKind::Task,
+            parent_id: None,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn is_epic(&self) -> bool {
+        self.kind == TaskKind::Epic
     }
 
     /// Returns the task description if present, otherwise the title.

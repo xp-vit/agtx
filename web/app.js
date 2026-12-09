@@ -523,13 +523,14 @@ async function screenBoard(pid, column) {
 
   const project = projects.find((p) => p.id === pid);
   await reconcilePending(pid, tasks);
+  const { visible, lanes } = epicLanes(tasks);
   const counts = Object.fromEntries(
-    COLUMNS.map((c) => [c.id, tasks.filter((t) => t.status === c.id).length]),
+    COLUMNS.map((c) => [c.id, visible.filter((t) => t.status === c.id).length]),
   );
   // Open on the first column with anything in it, so a board whose work is all
   // in Running does not greet the user with an empty Backlog.
   const active = column || COLUMNS.find((c) => counts[c.id] > 0)?.id || "backlog";
-  const shown = tasks.filter((t) => t.status === active);
+  const shown = visible.filter((t) => t.status === active);
 
   const segs = el(
     "div",
@@ -559,7 +560,7 @@ async function screenBoard(pid, column) {
       "main",
       {},
       shown.length
-        ? shown.map((t) => swipeable(pid, t))
+        ? groupedCards(pid, shown, lanes)
         : el("div", { class: "empty" }, `Nothing in ${active}.`),
       // Said plainly, because nothing refreshes on its own: a board with no
       // clock on it invites being read as live when it is an hour old.
@@ -571,6 +572,44 @@ async function screenBoard(pid, column) {
       "+",
     ),
   );
+}
+
+/// Split the board the way the desktop draws its lanes. An open epic with
+/// children heads a group of its own and is not a card; a closed epic's
+/// children are hidden; everything else is a card. Returns the cards to show
+/// and the lane epics, in creation order.
+function epicLanes(tasks) {
+  const parents = new Set(tasks.map((t) => t.parent_id).filter(Boolean));
+  const lanes = tasks.filter(
+    (t) => t.kind === "epic" && t.status !== "done" && parents.has(t.id),
+  );
+  const laneIds = new Set(lanes.map((e) => e.id));
+  const closed = new Set(
+    tasks.filter((t) => t.kind === "epic" && t.status === "done").map((t) => t.id),
+  );
+  const visible = tasks.filter(
+    (t) => !laneIds.has(t.id) && !(t.parent_id && closed.has(t.parent_id)),
+  );
+  return { visible, lanes };
+}
+
+/// One column's cards, grouped under a heading per epic; tasks with no epic
+/// last. With no epics this is the plain list.
+function groupedCards(pid, shown, lanes) {
+  if (!lanes.length) return shown.map((t) => swipeable(pid, t));
+  const laneIds = new Set(lanes.map((e) => e.id));
+  const out = [];
+  for (const epic of lanes) {
+    const mine = shown.filter((t) => t.parent_id === epic.id);
+    if (!mine.length) continue;
+    const p = epic.progress || { done: 0, total: 0 };
+    out.push(el("div", { class: "lane", text: `◆ ${epic.title} · ${p.done}/${p.total}` }));
+    out.push(...mine.map((t) => swipeable(pid, t)));
+  }
+  const rest = shown.filter((t) => !(t.parent_id && laneIds.has(t.parent_id)));
+  if (rest.length && out.length) out.push(el("div", { class: "lane", text: "No epic" }));
+  out.push(...rest.map((t) => swipeable(pid, t)));
+  return out;
 }
 
 /// Wrap a card so a rightward drag performs its primary action.
@@ -690,6 +729,7 @@ function taskCard(pid, t) {
     el(
       "div",
       { class: "card-meta" },
+      t.kind === "epic" ? el("span", { class: "chip epic", text: "epic" }) : null,
       el("span", { class: "chip agent", text: t.agent }),
       t.plugin ? el("span", { class: "chip", text: t.plugin }) : null,
       t.cycle > 1 ? el("span", { class: "chip", text: `cycle ${t.cycle}` }) : null,

@@ -437,3 +437,52 @@ fn a_single_option_is_not_a_choice() {
     list.options.push(PickOption::new("b", "b", "", false));
     assert!(list.is_a_choice());
 }
+
+fn epic_options(wizard: &mut WizardState) {
+    wizard.epic.options = vec![
+        PickOption::new("", "No epic", "", true),
+        PickOption::new(THIS_IS_AN_EPIC, "This task is an epic", "", false),
+        PickOption::new("e1", "◆ E1", "", false),
+    ];
+    wizard.set_optional_step(WizardStep::Epic, true);
+}
+
+#[test]
+fn the_epic_step_follows_the_title() {
+    let mut wizard = WizardState::creating();
+    epic_options(&mut wizard);
+    wizard.set_optional_step(WizardStep::Agent, true);
+    wizard.set_optional_step(WizardStep::Plugin, true);
+    assert_eq!(
+        wizard.steps(),
+        vec![
+            WizardStep::Title,
+            WizardStep::Epic,
+            WizardStep::Agent,
+            WizardStep::Plugin,
+            WizardStep::Prompt
+        ]
+    );
+    assert!(WizardStep::Epic.is_list());
+}
+
+#[test]
+fn making_an_epic_drops_the_plugin_step() {
+    let mut wizard = WizardState::creating();
+    epic_options(&mut wizard);
+    wizard.set_optional_step(WizardStep::Plugin, true);
+    wizard.epic.selected = 1;
+    assert!(wizard.makes_epic());
+    assert_eq!(wizard.parent_epic_id(), None);
+    assert!(!wizard.steps().contains(&WizardStep::Plugin));
+}
+
+#[test]
+fn picking_an_epic_files_the_task_under_it() {
+    let mut wizard = WizardState::creating();
+    epic_options(&mut wizard);
+    assert_eq!(wizard.parent_epic_id(), None, "No epic is the default");
+    wizard.epic.selected = 2;
+    assert!(!wizard.makes_epic());
+    assert_eq!(wizard.parent_epic_id(), Some("e1"));
+}

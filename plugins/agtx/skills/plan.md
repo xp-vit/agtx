@@ -18,7 +18,9 @@ Use the `description` field as the task to work on. Also check for `.agtx/resear
 ## Instructions
 
 1. Fetch the task description via `get_task`
-2. If `.agtx/research.md` exists, read it for prior analysis
+2. If `.agtx/research.md` exists, read it for prior analysis. Also read any
+   `.agtx/references/*/research.md` — the research of the epic this task was
+   split from, when it has one
 3. Explore the codebase to understand relevant files, patterns, and architecture
 4. Identify all files that need to be created or modified
 5. Create a detailed implementation plan

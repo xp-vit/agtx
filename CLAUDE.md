@@ -89,7 +89,7 @@ skills/                # Plugin skill files — /agtx:* (Claude) or @agtx:* (Cod
 .claude-plugin/, .codex-plugin/, .mcp.json   # Plugin manifests + shared MCP config
 
 plugins/               # Bundled plugin configs (embedded at compile time)
-├── agtx/ (plugin.toml + skills: research, plan, execute, review, orchestrate, merge-conflicts)
+├── agtx/ (plugin.toml + skills: research, plan, execute, review, orchestrate, merge-conflicts, split)
 └── agtx-terse/, gsd/, spec-kit/, openspec/, bmad/, superpowers/,
     oh-my-claudecode/, agent-skills/, void/  (each plugin.toml)
 
@@ -274,7 +274,7 @@ Orchestrator → TUI: transition_requests table.  TUI → Orchestrator: notifica
 - Discovery: `list_projects` (global mode only), `get_config` (global + project merged — the only way a caller learns `auto_trust`; carries both file paths).
 - Read: `list_tasks`, `get_task` (includes `allowed_actions`), `wait_for_board_change`, `get_transition_status`, `check_conflicts`, `get_notifications`, `read_pane_content`. `list_tasks`/`get_task` carry `phase_status` + `phase_age_secs` + `tui_connected`. `list_tasks` returns `{tui_connected, tasks: [...]}`, omits descriptions unless `include_description` is set. `read_pane_content` returns a real tail (`pane_tail`) via `capture-pane -S -N`.
 - Write: `move_task` (queues a transition request; actions `research`, `move_forward`, `move_to_planning`, `move_to_running`, `move_to_review`, `move_to_done`, `move_to_done_and_merge`, `resume`, `escalate_to_user`), `send_to_task` (Planning/Running/Review, 4096-byte cap; bracketed paste + watched submit). `resume` runs the task round a whole execute cycle.
-- CRUD (Backlog only for update/delete): `create_task`, `create_tasks_batch` (max 50, index-based `depends_on`), `update_task`, `delete_task`.
+- CRUD (Backlog only for update/delete): `create_task` (`kind`, `parent_id`), `create_tasks_batch` (max 50, index-based `depends_on`, `depends_on_ids` for existing tasks, batch or per-task `parent_id`), `update_task` (`parent_id`, `""` detaches), `delete_task` (an epic's children are detached, not deleted). `list_tasks`/`get_task` carry `kind`, `parent_id`, and for an epic `epic_state` + progress (`get_task`: `children`). An epic never wakes `wait_for_board_change` except on reaching Done (`TaskMark::epic`).
 
 **Phase status (`task_runtime`)** — how a non-TUI process learns a phase's status; published only while someone is reading (`board_watch`, 10-min window), marked by the web server on a board request and the MCP server on `list_tasks`/`get_task` (throttled 30s). Not gated on `serve`. Read `phase_status` against `phase_age_secs`, never alone (large age = nothing watching). `phase_status` is the TUI's verdict (all agents, the only signal that can say `ready`/`exited`); `agent_state` is the agent's own report (hooks, 5 of 8). `tui_connected` reads `tui_heartbeat` via `Database::tui_is_live` (6s window) — without it a frozen row reads as live.
 
@@ -398,6 +398,8 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `m` | Move task forward (advance workflow) |
 | `M` | Move Backlog task straight to Running |
 | `R` | Start research for a Backlog task (in place) |
+| `s` | Split a researched epic into child tasks (fresh session) |
+| `z` | Collapse / expand the selected epic's lane |
 | `r` | Resume: Review → Running, or Running → Planning |
 | `p` | Cyclic plugins only: Review → Planning (next phase) |
 | `/` | Search tasks (jumps to and opens task) |
@@ -451,7 +453,7 @@ All three scroll rows are delegated to the agent when the pane has no tmux scrol
 | `Esc` | Cancel |
 
 ### Task Creation Wizard
-Flow: **Title → Agent → Plugin → Prompt**. Both middle steps are optional and drop out when there is nothing to choose (one installed agent, or one compatible plugin), so `steps()` is derived.
+Flow: **Title → Epic → Agent → Plugin → Prompt**. Agent and Plugin are optional and drop out when there is nothing to choose (one installed agent, or one compatible plugin), so `steps()` is derived. The **Epic** step (`No epic` / `This task is an epic` / an open epic) is offered on create, and on edit only for a Backlog task with no session that is not an epic with children; `o` inside an epic's lane preselects that epic. Choosing "This task is an epic" drops the Plugin step (epics run `agtx`).
 
 | Key | Action |
 |-----|--------|
@@ -540,6 +542,17 @@ The formats are **not interchangeable**, and every mismatch fails silently (a va
 - **`hook_events(kind)` and `map_hook_event(kind, …)` are two halves of one contract** (same file, both directions asserted). `src/agent/hook_status.rs` is pure (event mapping, atomic write-then-rename, staleness, `merge_event`'s guard against a late `PreToolUse` clearing a fresh `Blocked`). Claude's `Notification` is scoped to `permission_prompt` (unscoped a finished turn would report Blocked immediately).
 - **Precedence** in the refresh thread: fresh artifact with the turn over → `Ready` > window gone → `Exited` > hook status > pane-hash heuristic. **Purely additive** — no status file → the 15s pane-hash heuristic runs unchanged; a `working` record older than `HOOK_STALE_SECS` (300s) is distrusted. **Consumers**: an agent-reported `Blocked` fires the orchestrator stuck-task notification *immediately*, `Idle` keeps its 60s settle; a trust-blocked task is excluded. The merge-conflict trigger fires on `Ready`/`Idle` only.
 - **Binary-path drift**: the absolute `agtx` path is baked into the hook command + every MCP config. `write_skills_to_worktree` records the deploying binary in `.agtx/deployed-by`; `refresh_stale_worktree_configs` re-deploys mismatched worktrees at startup. **Not wired**: codex, opencode (TypeScript plugin API), copilot (support *unknown*).
+
+### Epics and Swimlanes
+An **epic** is a task row with `kind = epic` (`TaskKind`); a child points at it with `parent_id`. Single repo only. `TaskStatus` keeps its five values — an epic's state is **derived** (`epic_state`: Backlog / Researching / Tracking / Done; `EpicProgress`, `ready_to_close`), never stored.
+
+- **Fixed flow** — an epic always runs the bundled `agtx` plugin (`EPIC_PLUGIN`; `load_task_plugin` overrides whatever was stamped). It only researches (`R`) and splits (`s`); `allowed_actions` offers a person `research` from Backlog and the orchestrator nothing, and every TUI route into Planning/Running refuses it (`refuse_epic_transition`). Excluded from the dep-graph's batch moves and from orchestrator phase notifications.
+- **Split** — `start_epic_split` needs `.agtx/research.md` in the epic's worktree, kills any live epic window (reaping first) and opens a **fresh** session running `/agtx:split <epic id>` with `split_prompt` (existing children, "add only what is missing"). The `agtx-split` builtin skill proposes children, waits for the user to confirm, then calls `create_tasks_batch(parent_id=…)`. Skills are redeployed first, so a worktree researched by an older binary gets the skill.
+- **References via parent** — `reference_infos` adds the parent epic to a child's `.agtx/references/` at every setup (research, planning, Backlog→Running): `copy_epic_research` copies its `research.md` from the worktree, or from `.agtx/archive/{slug}/` once that is gone. No diff (the epic branch carries no deliverable). The plan skill reads `.agtx/references/*/research.md`.
+- **The parent is not a dependency** — `deps_satisfied` reads `referenced_tasks` only (an epic never reaches Review).
+- **Auto-Done** — `complete_finished_epics` runs at the start of `refresh_tasks`: an epic whose children are non-empty and all Done is persisted Done first (no re-entry), then cleaned up on a thread (`cleanup_task_resources` archives `.agtx/`, removes the worktree) and its branch deleted (`git branch -D`; never pushed or merged). No PR or uncommitted-changes prompt — the epic branch holds research scaffolding only.
+- **Delete** — deleting an epic detaches its children (`Database::detach_children`); the confirmation says so.
+- **Lanes** — `BoardState` derives lanes from `tasks` on every read (`lanes()`): each epic that is not Done and has ≥1 child heads a lane (creation order), the default lane is last. The epic itself is the lane header, not a card (`LaneSlot::Header`); a Done epic's children are hidden; an unsplit epic is a card with a `◆` badge. `selected_lane` is an epic id (stable across reloads; `set_tasks` falls back to the default lane), `header_focused` puts the cursor on the epic, `collapsed` folds a lane to its header. `tasks_in_column` means the *selected lane's* cell, so a board with no epic lanes behaves exactly as before and draws through the old path. `draw_lanes` draws column headers once, then each lane (header line + cards), scrolled to keep the cursor visible. The PWA groups each column's cards under a heading per epic (`epicLanes`/`groupedCards` in `web/app.js`); no split from the phone.
 
 ### Task References & Dependencies
 - Type `!` in description input (start of line or after space) to search tasks; selecting inserts `![task-title]` and tracks the ID (stored comma-separated in `task.referenced_tasks`). References double as **dependencies** — `Database::deps_satisfied` returns true only when every referenced task is in Review or Done; starting research or moving a Backlog task forward is blocked until then.
