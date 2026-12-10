@@ -11576,6 +11576,12 @@ impl App {
                 });
             }
         }
+        // `rebuild_sidebar_rows` leaves an empty `sidebar_all` alone (hand-built
+        // test lists), so an index with no rows left clears the list here.
+        if rows.is_empty() {
+            self.state.projects.clear();
+            self.state.selected_project = 0;
+        }
         self.state.sidebar_all = rows;
         self.reload_workspace();
 
