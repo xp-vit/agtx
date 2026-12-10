@@ -20711,3 +20711,179 @@ fn refresh_projects_keeps_the_row_and_the_folds() {
     let row = selected_row(&app);
     assert_eq!((row.path, row.kind), (a, ProjectKind::Workspace));
 }
+
+// --- Per-status card counts (column headers + app header) ---
+
+fn task_in(status: TaskStatus, title: &str) -> Task {
+    let mut t = Task::new(title, "test-agent", "project");
+    t.status = status;
+    t
+}
+
+fn status_cache(entries: &[(&Task, PhaseStatus)]) -> HashMap<String, (PhaseStatus, Instant)> {
+    entries
+        .iter()
+        .map(|(t, s)| (t.id.clone(), (*s, Instant::now())))
+        .collect()
+}
+
+#[test]
+fn phase_counts_tally_only_cards_that_draw_an_indicator() {
+    let working = task_in(TaskStatus::Running, "w");
+    let blocked = task_in(TaskStatus::Running, "b");
+    let ready = task_in(TaskStatus::Review, "r");
+    let idle = task_in(TaskStatus::Planning, "i");
+    let mut researching = task_in(TaskStatus::Backlog, "res");
+    researching.session_name = Some("p:res".into());
+    let plain_backlog = task_in(TaskStatus::Backlog, "plain");
+    let done = task_in(TaskStatus::Done, "done");
+    let unpolled = task_in(TaskStatus::Running, "unpolled");
+
+    // Stale entries for tasks whose cards draw no indicator are ignored.
+    let cache = status_cache(&[
+        (&working, PhaseStatus::Working),
+        (&blocked, PhaseStatus::Blocked),
+        (&ready, PhaseStatus::Ready),
+        (&idle, PhaseStatus::Idle),
+        (&researching, PhaseStatus::Exited),
+        (&plain_backlog, PhaseStatus::Working),
+        (&done, PhaseStatus::Ready),
+    ]);
+    let tasks = [
+        &working,
+        &blocked,
+        &ready,
+        &idle,
+        &researching,
+        &plain_backlog,
+        &done,
+        &unpolled,
+    ];
+    let counts = PhaseCounts::tally(tasks, &cache);
+    assert_eq!(
+        counts,
+        PhaseCounts {
+            blocked: 1,
+            ready: 1,
+            idle: 1,
+            working: 1,
+            exited: 1,
+        }
+    );
+}
+
+#[test]
+fn phase_count_entries_are_attention_first_and_skip_zeros() {
+    let mut counts = PhaseCounts::default();
+    assert!(counts.entries().is_empty());
+    assert!(phase_count_spans(&counts, &ThemeConfig::default()).is_empty());
+
+    for _ in 0..3 {
+        counts.add(PhaseStatus::Working);
+    }
+    counts.add(PhaseStatus::Blocked);
+    counts.add(PhaseStatus::Ready);
+    counts.add(PhaseStatus::Ready);
+    assert_eq!(
+        counts.entries(),
+        vec![
+            (PhaseStatus::Blocked, 1),
+            (PhaseStatus::Ready, 2),
+            (PhaseStatus::Working, 3),
+        ]
+    );
+    let spans = phase_count_spans(&counts, &ThemeConfig::default());
+    let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(text, "?1 \u{2713}2 \u{25b6}3");
+    assert_eq!(spans_width(&spans), 8);
+
+    let mut sum = counts;
+    sum += counts;
+    assert_eq!(sum.working, 6);
+    assert_eq!(sum.ready, 4);
+}
+
+#[cfg(feature = "test-mocks")]
+fn render_board(state: &AppState, w: u16, h: u16) -> Vec<String> {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("terminal");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            App::draw_board(state, frame, area);
+        })
+        .expect("draw");
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .chunks(w as usize)
+        .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+        .collect()
+}
+
+#[cfg(feature = "test-mocks")]
+fn app_with_phase_statuses() -> App {
+    let mut app = make_test_app();
+    let working = task_in(TaskStatus::Running, "working");
+    let blocked = task_in(TaskStatus::Running, "blocked");
+    let ready = task_in(TaskStatus::Review, "ready");
+    app.state.phase_status_cache = status_cache(&[
+        (&working, PhaseStatus::Working),
+        (&blocked, PhaseStatus::Blocked),
+        (&ready, PhaseStatus::Ready),
+    ]);
+    app.state.board.tasks = vec![
+        task_in(TaskStatus::Backlog, "idea"),
+        working,
+        blocked,
+        ready,
+        task_in(TaskStatus::Done, "shipped"),
+    ];
+    app
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn column_headers_and_app_header_show_per_status_counts() {
+    let app = app_with_phase_statuses();
+    let rows = render_board(&app.state, 200, 30);
+    let screen = rows.join("\n");
+
+    // App header: the board-wide total.
+    assert!(
+        rows[0].contains("?1 \u{2713}1 \u{25b6}1"),
+        "header row: {:?}",
+        rows[0]
+    );
+    // Column headers: Running carries two, Review one.
+    let headers = rows
+        .iter()
+        .find(|r| r.contains("RUNNING"))
+        .unwrap_or_else(|| panic!("no column headers:\n{screen}"));
+    assert!(headers.contains("RUNNING  2  ?1 \u{25b6}1"), "{headers:?}");
+    assert!(headers.contains("REVIEW  1  \u{2713}1"), "{headers:?}");
+    // Backlog and Done have no status, so only their card counts show.
+    assert!(headers.contains("DONE  1"), "{headers:?}");
+    let after_done = headers.split("DONE  1").nth(1).unwrap_or("");
+    assert!(after_done.trim().is_empty(), "{headers:?}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn a_narrow_column_drops_the_breakdown_but_keeps_the_count() {
+    let mut app = app_with_phase_statuses();
+    app.state.board.selected_column = 2; // Running
+    let rows = render_board(&app.state, 40, 20);
+    let screen = rows.join("\n");
+    let headers = rows
+        .iter()
+        .find(|r| r.contains("RUNNING"))
+        .unwrap_or_else(|| panic!("no Running header:\n{screen}"));
+    assert!(headers.contains("RUNNING  2"), "{headers:?}");
+    // Whole or nothing: never a half-drawn breakdown.
+    assert!(!headers.contains("\u{25b6}1 ?"), "{headers:?}");
+    let has_full = headers.contains("?1 \u{25b6}1");
+    let has_none = !headers.contains("?1");
+    assert!(has_full || has_none, "{headers:?}");
+}
