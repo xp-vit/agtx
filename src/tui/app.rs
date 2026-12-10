@@ -950,6 +950,37 @@ struct PrConfirmPopup {
     pr_body: String,
     editing_title: bool, // true = editing title, false = editing body
     generating: bool,    // true while agent is generating description
+    /// The agent generating the description, named by the spinner.
+    agent: String,
+    /// First visible line of the description. `None` follows the end, where
+    /// the caret is (editing only appends and pops).
+    body_scroll: Option<u16>,
+    /// `(max_scroll, visible lines)` of the description as last drawn, written
+    /// by the renderer so paging knows how far it can go.
+    body_view: Cell<(u16, u16)>,
+}
+
+impl PrConfirmPopup {
+    /// The first visible description line, resolving "follow the end".
+    fn body_top(&self) -> u16 {
+        let (max_scroll, _) = self.body_view.get();
+        self.body_scroll.unwrap_or(max_scroll).min(max_scroll)
+    }
+
+    fn body_page(&self) -> u16 {
+        self.body_view.get().1.max(1)
+    }
+
+    fn scroll_body_up(&mut self) {
+        self.body_scroll = Some(self.body_top().saturating_sub(self.body_page()));
+    }
+
+    /// Paging past the last page returns to following the end.
+    fn scroll_body_down(&mut self) {
+        let (max_scroll, _) = self.body_view.get();
+        let next = self.body_top().saturating_add(self.body_page());
+        self.body_scroll = (next < max_scroll).then_some(next);
+    }
 }
 
 /// Info about a project for the sidebar
@@ -2869,7 +2900,7 @@ impl App {
 
         // PR confirmation popup
         if let Some(ref popup) = state.pr_confirm_popup {
-            let popup_area = centered_rect(60, 60, area);
+            let popup_area = centered_rect(80, 80, area);
             frame.render_widget(Clear, popup_area);
 
             // Show loading state while generating
@@ -2892,10 +2923,9 @@ impl App {
                     % spinner_chars.len();
                 let spinner = spinner_chars[spinner_idx];
 
-                let agent_name = state.config.default_agent.clone();
                 let loading_text = format!(
                     "{} Generating PR description with {}...",
-                    spinner, agent_name
+                    spinner, popup.agent
                 );
                 let loading = Paragraph::new(loading_text)
                     .style(Style::default().fg(Color::Cyan))
@@ -2961,19 +2991,40 @@ impl App {
                     Style::default().fg(hex_to_color(&state.config.theme.color_dimmed))
                 };
                 let body_cursor = if !popup.editing_title { "█" } else { "" };
-                let body_input = Paragraph::new(format!("{}{}", popup.pr_body, body_cursor))
+                let body_text = format!("{}{}", popup.pr_body, body_cursor);
+                // Wrapped here rather than by the Paragraph, so the line count the
+                // scroll is computed from is the one drawn.
+                let body_area = popup_chunks[1];
+                let wrap_width = body_area.width.saturating_sub(2) as usize;
+                let visible = body_area.height.saturating_sub(2);
+                let lines: Vec<Line<'static>> = body_text
+                    .split('\n')
+                    .flat_map(|l| wrap_spans(vec![Span::raw(l.to_string())], wrap_width))
+                    .collect();
+                let max_scroll =
+                    u16::try_from(lines.len()).unwrap_or(u16::MAX).saturating_sub(visible);
+                popup.body_view.set((max_scroll, visible));
+                let scroll = popup.body_scroll.unwrap_or(max_scroll).min(max_scroll);
+                let scroll_hint = if max_scroll > 0 {
+                    format!(" Description ({}/{}) ", scroll, max_scroll)
+                } else {
+                    " Description ".to_string()
+                };
+                let body_input = Paragraph::new(lines)
                     .style(body_style)
-                    .wrap(Wrap { trim: false })
+                    .scroll((scroll, 0))
                     .block(
                         Block::default()
-                            .title(" Description ")
+                            .title(scroll_hint)
                             .borders(Borders::ALL)
                             .border_style(body_border),
                     );
-                frame.render_widget(body_input, popup_chunks[1]);
+                frame.render_widget(body_input, body_area);
 
                 // Help line
-                let help = Paragraph::new(" [Tab] switch field  [Ctrl+s] create PR  [Esc] cancel ")
+                let help = Paragraph::new(
+                    " [Tab] switch field  [PgUp/PgDn] scroll  [Ctrl+s] create PR  [Esc] cancel ",
+                )
                     .style(Style::default().fg(hex_to_color(&state.config.theme.color_dimmed)));
                 frame.render_widget(help, popup_chunks[2]);
             }
@@ -5924,42 +5975,66 @@ impl App {
     fn move_running_to_review_with_pr(&mut self, task_id: &str) -> Result<()> {
         if let Some(db) = &self.state.db {
             if let Some(task) = db.get_task(task_id)? {
-                let task_title = task.title.clone();
-                let worktree_path = task.worktree_path.clone();
+                // The task's own agent writes its PR: it is the one installed and
+                // configured for this task, which `default_agent` need not be.
+                let agent_name = if task.agent.trim().is_empty() {
+                    self.state.config.default_agent.clone()
+                } else {
+                    task.agent.clone()
+                };
+                let inputs = PrInputs {
+                    title: task.title.clone(),
+                    description: task.description.clone(),
+                    worktree: task.worktree_path.clone(),
+                    base: self.pr_base_branch(&task),
+                    artifact_paths: crate::tui::pr_description::artifact_paths(
+                        self.load_task_plugin(&task).as_ref(),
+                    ),
+                };
 
                 // Show popup immediately with loading state
                 self.state.pr_confirm_popup = Some(PrConfirmPopup {
                     task_id: task_id.to_string(),
-                    pr_title: task_title.clone(),
+                    pr_title: task.title.clone(),
                     pr_body: String::new(),
                     editing_title: true,
                     generating: true,
+                    agent: agent_name.clone(),
+                    body_scroll: None,
+                    body_view: Cell::new((0, 0)),
                 });
 
                 // Spawn background thread to generate PR description
                 let (tx, rx) = mpsc::channel();
                 self.state.pr_generation_rx = Some(rx);
 
-                let title_for_thread = task_title.clone();
-                let worktree_for_thread = worktree_path.clone();
                 let git_ops = Arc::clone(&self.state.git_ops);
-                let agent_ops = self
-                    .state
-                    .agent_registry
-                    .get(&self.state.config.default_agent);
+                let agent_ops = self.state.agent_registry.get(&agent_name);
                 std::thread::spawn(move || {
-                    let (pr_title, pr_body) = generate_pr_description(
-                        &title_for_thread,
-                        worktree_for_thread.as_deref(),
-                        None,
-                        git_ops.as_ref(),
-                        agent_ops.as_ref(),
-                    );
-                    let _ = tx.send((pr_title, pr_body));
+                    let result =
+                        generate_pr_description(&inputs, git_ops.as_ref(), agent_ops.as_ref());
+                    let _ = tx.send(result);
                 });
             }
         }
         Ok(())
+    }
+
+    /// The branch a task's PR targets: the task's recorded base, else its
+    /// repository's configured one, else the detected default branch, else
+    /// `main`. Resolved against the task's repository, which in a workspace is
+    /// not the board root.
+    fn pr_base_branch(&self, task: &Task) -> String {
+        if let Some(b) = task.base_branch.as_deref().map(str::trim) {
+            if !b.is_empty() {
+                return b.to_string();
+            }
+        }
+        let settings = self.repo_settings(task);
+        if !settings.base_branch.trim().is_empty() {
+            return settings.base_branch.trim().to_string();
+        }
+        git::detect_main_branch(&self.task_repo_root(task)).unwrap_or_else(|_| "main".to_string())
     }
 
     fn move_running_to_review_without_pr(&mut self, task_id: &str) -> Result<()> {
@@ -5998,6 +6073,14 @@ impl App {
                         )?;
                     }
                 }
+                KeyCode::PageUp => popup.scroll_body_up(),
+                KeyCode::PageDown => popup.scroll_body_down(),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    popup.scroll_body_up()
+                }
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    popup.scroll_body_down()
+                }
                 KeyCode::Enter => {
                     if popup.editing_title && !popup.generating {
                         // Enter in title: move to body editing
@@ -6005,6 +6088,7 @@ impl App {
                     } else if !popup.generating {
                         // Enter in body: add newline
                         popup.pr_body.push('\n');
+                        popup.body_scroll = None;
                     }
                 }
                 KeyCode::Backspace => {
@@ -6012,6 +6096,7 @@ impl App {
                         popup.pr_title.pop();
                     } else {
                         popup.pr_body.pop();
+                        popup.body_scroll = None;
                     }
                 }
                 KeyCode::Char(c) => {
@@ -6019,6 +6104,7 @@ impl App {
                         popup.pr_title.push(c);
                     } else {
                         popup.pr_body.push(c);
+                        popup.body_scroll = None;
                     }
                 }
                 _ => {}
@@ -13106,44 +13192,64 @@ fn capture_pane_text(
     tmux_ops.capture_pane(target).ok()
 }
 
-/// Generate PR title and description using the configured agent
+/// What [`generate_pr_description`] needs from a task, gathered on the main
+/// thread so the generator itself has no `App` to borrow.
+#[derive(Debug, Clone)]
+pub(crate) struct PrInputs {
+    pub title: String,
+    pub description: Option<String>,
+    pub worktree: Option<String>,
+    /// The branch the PR targets; the diff is taken against its merge-base.
+    pub base: String,
+    /// Artifact files to read, relative to the worktree.
+    pub artifact_paths: Vec<String>,
+}
+
+/// Generate a PR title and body with the task's agent.
+///
+/// The agent gets the task's description, its commits, its phase artifacts and
+/// the diff against the merge-base with `base` (see
+/// [`crate::tui::pr_description`]). When it fails or answers with nothing the
+/// body is built deterministically from the same context. Either way the diff
+/// stat is appended, folded.
 pub(crate) fn generate_pr_description(
-    task_title: &str,
-    worktree_path: Option<&str>,
-    _branch_name: Option<&str>,
+    inputs: &PrInputs,
     git_ops: &dyn GitOperations,
     agent_ops: &dyn AgentOperations,
 ) -> (String, String) {
-    // Default values
-    let default_title = task_title.to_string();
-    let mut default_body = String::new();
+    use crate::tui::pr_description as prd;
 
-    // Try to get git diff for context
-    if let Some(worktree) = worktree_path {
-        let worktree_path = Path::new(worktree);
-        // Get diff from main
-        let diff_stat = git_ops.diff_stat_from_main(worktree_path);
+    let title = inputs.title.clone();
+    let Some(worktree) = inputs.worktree.as_deref() else {
+        return (title, inputs.description.clone().unwrap_or_default());
+    };
+    let worktree = Path::new(worktree);
 
-        if !diff_stat.is_empty() {
-            default_body.push_str("## Changes\n```\n");
-            default_body.push_str(&diff_stat);
-            default_body.push_str("```\n");
+    let ctx = prd::PrContext {
+        title: inputs.title.clone(),
+        description: inputs.description.clone(),
+        base: inputs.base.clone(),
+        commits: git_ops.log_from_base(worktree, &inputs.base),
+        diff_stat: git_ops.diff_stat_from_base(worktree, &inputs.base),
+        diff: git_ops.diff_from_base(worktree, &inputs.base),
+        artifacts: prd::read_artifacts(worktree, &inputs.artifact_paths),
+    };
+
+    let prompt = prd::build_prompt(&ctx);
+    let generated = match agent_ops.generate_text(worktree, &prompt) {
+        Ok(text) => prd::clean_generated(&text),
+        Err(e) => {
+            tracing::warn!(error = %e, "PR description generation failed; using fallback");
+            String::new()
         }
+    };
+    let description = if generated.is_empty() {
+        prd::fallback_body(&ctx)
+    } else {
+        generated
+    };
 
-        // Try to use the agent to generate a better description
-        let prompt = format!(
-            "Generate a concise PR description for these changes. Task: '{}'. Output only the description, no markdown code blocks around it. Keep it brief (2-3 sentences max).",
-            task_title
-        );
-
-        if let Ok(generated) = agent_ops.generate_text(worktree_path, &prompt) {
-            if !generated.is_empty() {
-                default_body = format!("{}\n\n{}", generated, default_body);
-            }
-        }
-    }
-
-    (default_title, default_body)
+    (title, prd::assemble_body(&description, &ctx.diff_stat))
 }
 
 /// Translate a popup keystroke into a request for the pane input broker.

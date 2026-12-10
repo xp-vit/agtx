@@ -185,135 +185,141 @@ fn sidebar_footer_offers_the_repo_list_keys_per_row() {
     assert_eq!(SidebarRow::of(None), SidebarRow::Project);
 }
 
-/// Test that generate_pr_description correctly combines git diff and agent-generated text
+#[cfg(feature = "test-mocks")]
+fn pr_inputs(title: &str, worktree: Option<&str>) -> PrInputs {
+    PrInputs {
+        title: title.to_string(),
+        description: Some("Users must be able to sign in.".to_string()),
+        worktree: worktree.map(str::to_string),
+        base: "develop".to_string(),
+        artifact_paths: crate::tui::pr_description::artifact_paths(None),
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+fn git_with_context(stat: &'static str) -> MockGitOperations {
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_diff_stat_from_base()
+        .withf(|path: &Path, base: &str| path == Path::new("/tmp/worktree") && base == "develop")
+        .returning(move |_, _| stat.to_string());
+    mock_git
+        .expect_diff_from_base()
+        .withf(|_, base: &str| base == "develop")
+        .returning(|_, _| "+fn login() {}\n".to_string());
+    mock_git
+        .expect_log_from_base()
+        .withf(|_, base: &str| base == "develop")
+        .returning(|_, _| "- Add session store\n".to_string());
+    mock_git
+}
+
+/// The agent sees the task description, commits and diff; the body is its
+/// text plus the folded diff stat.
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_generate_pr_description_with_diff_and_agent() {
-    let mut mock_git = MockGitOperations::new();
+    let mock_git = git_with_context(" src/main.rs | 10 +++++++---\n 1 file changed");
     let mut mock_agent = MockAgentOperations::new();
-    mock_agent
-        .expect_prompt_injection()
-        .returning(|| crate::agent::PromptInjection::Unknown);
-
-    // Setup: git returns a diff stat
-    mock_git
-        .expect_diff_stat_from_main()
-        .withf(|path: &Path| path == Path::new("/tmp/worktree"))
-        .times(1)
-        .returning(|_| " src/main.rs | 10 +++++++---\n 1 file changed".to_string());
-
-    // Setup: agent generates a description
     mock_agent
         .expect_generate_text()
         .withf(|path: &Path, prompt: &str| {
-            path == Path::new("/tmp/worktree") && prompt.contains("Add login feature")
+            path == Path::new("/tmp/worktree")
+                && prompt.contains("Add login feature")
+                && prompt.contains("Users must be able to sign in.")
+                && prompt.contains("- Add session store")
+                && prompt.contains("+fn login() {}")
         })
         .times(1)
         .returning(|_, _| {
-            Ok("This PR implements user authentication with session management.".to_string())
+            Ok("Here is the description:\n## Summary\nThis PR implements user authentication.".to_string())
         });
 
-    // Execute
     let (title, body) = generate_pr_description(
-        "Add login feature",
-        Some("/tmp/worktree"),
-        None,
+        &pr_inputs("Add login feature", Some("/tmp/worktree")),
         &mock_git,
         &mock_agent,
     );
 
-    // Verify
     assert_eq!(title, "Add login feature");
-    assert!(body.contains("This PR implements user authentication"));
-    assert!(body.contains("## Changes"));
+    assert!(body.starts_with("## Summary\nThis PR implements user authentication."));
+    assert!(body.contains("<summary>Files changed</summary>"));
     assert!(body.contains("src/main.rs"));
 }
 
-/// Test that generate_pr_description handles missing worktree gracefully
+/// Without a worktree nothing is gathered and the description is the body.
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_generate_pr_description_without_worktree() {
     let mock_git = MockGitOperations::new();
     let mock_agent = MockAgentOperations::new();
 
-    // No expectations set - functions should not be called when worktree is None
-
-    let (title, body) = generate_pr_description(
-        "Simple task",
-        None, // No worktree
-        None,
-        &mock_git,
-        &mock_agent,
-    );
+    let (title, body) =
+        generate_pr_description(&pr_inputs("Simple task", None), &mock_git, &mock_agent);
 
     assert_eq!(title, "Simple task");
-    assert!(body.is_empty());
+    assert_eq!(body, "Users must be able to sign in.");
 }
 
-/// Test that generate_pr_description handles empty diff gracefully
+/// No diff stat: no "Files changed" block.
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_generate_pr_description_with_empty_diff() {
-    let mut mock_git = MockGitOperations::new();
+    let mock_git = git_with_context("");
     let mut mock_agent = MockAgentOperations::new();
-    mock_agent
-        .expect_prompt_injection()
-        .returning(|| crate::agent::PromptInjection::Unknown);
-
-    // Git returns empty diff (no changes from main)
-    mock_git
-        .expect_diff_stat_from_main()
-        .returning(|_| String::new());
-
-    // Agent still generates description
     mock_agent
         .expect_generate_text()
         .returning(|_, _| Ok("Minor documentation update.".to_string()));
 
     let (title, body) = generate_pr_description(
-        "Update docs",
-        Some("/tmp/worktree"),
-        None,
+        &pr_inputs("Update docs", Some("/tmp/worktree")),
         &mock_git,
         &mock_agent,
     );
 
     assert_eq!(title, "Update docs");
-    assert!(body.contains("Minor documentation update"));
-    assert!(!body.contains("## Changes")); // No changes section when diff is empty
+    assert_eq!(body, "Minor documentation update.");
 }
 
-/// Test that generate_pr_description handles agent failure gracefully
+/// A failing agent leaves a deterministic body built from the same context.
 #[test]
 #[cfg(feature = "test-mocks")]
 fn test_generate_pr_description_agent_failure() {
-    let mut mock_git = MockGitOperations::new();
+    let mock_git = git_with_context(" file.rs | 5 +++++\n");
     let mut mock_agent = MockAgentOperations::new();
-    mock_agent
-        .expect_prompt_injection()
-        .returning(|| crate::agent::PromptInjection::Unknown);
-
-    mock_git
-        .expect_diff_stat_from_main()
-        .returning(|_| " file.rs | 5 +++++\n".to_string());
-
-    // Agent fails to generate
     mock_agent
         .expect_generate_text()
         .returning(|_, _| Err(anyhow::anyhow!("Agent not available")));
 
     let (title, body) = generate_pr_description(
-        "Fix bug",
-        Some("/tmp/worktree"),
-        None,
+        &pr_inputs("Fix bug", Some("/tmp/worktree")),
         &mock_git,
         &mock_agent,
     );
 
     assert_eq!(title, "Fix bug");
-    // Body should still have the diff, just no agent-generated text
-    assert!(body.contains("## Changes"));
+    assert!(body.starts_with("## Summary\nUsers must be able to sign in."));
+    assert!(body.contains("## Commits\n- Add session store"));
+    assert!(body.contains("<summary>Files changed</summary>"));
     assert!(body.contains("file.rs"));
+}
+
+/// An empty answer is treated like a failure.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn test_generate_pr_description_empty_answer_falls_back() {
+    let mock_git = git_with_context("");
+    let mut mock_agent = MockAgentOperations::new();
+    mock_agent
+        .expect_generate_text()
+        .returning(|_, _| Ok("  ".to_string()));
+
+    let (_, body) = generate_pr_description(
+        &pr_inputs("Fix bug", Some("/tmp/worktree")),
+        &mock_git,
+        &mock_agent,
+    );
+    assert!(body.starts_with("## Summary\nUsers must be able to sign in."));
 }
 
 // =============================================================================
@@ -9575,8 +9581,14 @@ fn test_handle_review_confirm_y_starts_pr_generation() {
     // y → calls move_running_to_review_with_pr → opens pr_confirm_popup (generating=true)
     let mut mock_git = MockGitOperations::new();
     mock_git
-        .expect_diff_stat_from_main()
-        .returning(|_| String::new());
+        .expect_diff_stat_from_base()
+        .returning(|_, _| String::new());
+    mock_git
+        .expect_diff_from_base()
+        .returning(|_, _| String::new());
+    mock_git
+        .expect_log_from_base()
+        .returning(|_, _| String::new());
 
     let mut mock_registry = MockAgentRegistry::new();
     let mut mock_agent_ops = MockAgentOperations::new();
@@ -9624,6 +9636,110 @@ fn test_handle_review_confirm_y_starts_pr_generation() {
     assert!(app.state.pr_confirm_popup.as_ref().unwrap().generating);
     // Background PR generation thread spawned
     assert!(app.state.pr_generation_rx.is_some());
+}
+
+/// The PR is written by the task's own agent, and the spinner names it.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn test_pr_generation_uses_the_tasks_agent() {
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_diff_stat_from_base()
+        .returning(|_, _| String::new());
+    mock_git
+        .expect_diff_from_base()
+        .returning(|_, _| String::new());
+    mock_git
+        .expect_log_from_base()
+        .returning(|_, _| String::new());
+
+    let mut mock_registry = MockAgentRegistry::new();
+    let mut mock_agent_ops = MockAgentOperations::new();
+    mock_agent_ops
+        .expect_generate_text()
+        .returning(|_, _| Ok(String::new()));
+    let ops_arc: Arc<dyn AgentOperations> = Arc::new(mock_agent_ops);
+    mock_registry
+        .expect_get()
+        .withf(|name: &str| name == "codex")
+        .times(1)
+        .returning(move |_| Arc::clone(&ops_arc));
+
+    let mut app = App::new_for_test(
+        Some(PathBuf::from("/tmp/test-project")),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(mock_git),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+
+    let db = app.state.db.as_ref().unwrap();
+    let mut task = Task::new("My feature", "codex", "test-project");
+    task.id = "t1".to_string();
+    task.status = TaskStatus::Running;
+    task.base_branch = Some("develop".to_string());
+    task.worktree_path = Some("/tmp/test-project/.agtx/worktrees/t1".to_string());
+    db.create_task(&task).unwrap();
+
+    app.move_running_to_review_with_pr("t1").unwrap();
+    let popup = app.state.pr_confirm_popup.as_ref().unwrap();
+    assert_eq!(popup.agent, "codex");
+    assert!(popup.generating);
+}
+
+/// PageUp/PageDown page the description; paging past the end follows it
+/// again, and typing returns to the end.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn test_pr_confirm_body_scrolls() {
+    let mut app = App::new_for_test(
+        Some(PathBuf::from("/tmp/test-project")),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    app.state.pr_confirm_popup = Some(PrConfirmPopup {
+        task_id: "t1".to_string(),
+        pr_title: "Title".to_string(),
+        pr_body: "line\n".repeat(50),
+        editing_title: false,
+        generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        // As drawn: 30 lines past the first page, 10 visible.
+        body_view: Cell::new((30, 10)),
+    });
+    let key = |code| crossterm::event::KeyEvent::new(code, KeyModifiers::NONE);
+    let scroll = |app: &App| app.state.pr_confirm_popup.as_ref().unwrap().body_scroll;
+
+    app.handle_pr_confirm_key(key(KeyCode::PageUp)).unwrap();
+    assert_eq!(scroll(&app), Some(20));
+    app.handle_pr_confirm_key(key(KeyCode::PageUp)).unwrap();
+    app.handle_pr_confirm_key(key(KeyCode::PageUp)).unwrap();
+    app.handle_pr_confirm_key(key(KeyCode::PageUp)).unwrap();
+    assert_eq!(scroll(&app), Some(0));
+    app.handle_pr_confirm_key(key(KeyCode::PageDown)).unwrap();
+    assert_eq!(scroll(&app), Some(10));
+    app.handle_pr_confirm_key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+    assert_eq!(scroll(&app), Some(20));
+    app.handle_pr_confirm_key(key(KeyCode::PageDown)).unwrap();
+    assert_eq!(scroll(&app), None);
+
+    app.handle_pr_confirm_key(key(KeyCode::PageUp)).unwrap();
+    assert!(scroll(&app).is_some());
+    app.handle_pr_confirm_key(key(KeyCode::Char('x'))).unwrap();
+    assert_eq!(scroll(&app), None);
+    let popup = app.state.pr_confirm_popup.as_ref().unwrap();
+    assert!(popup.pr_body.ends_with('x'));
+    // Ctrl+d is a scroll, never typed into the body.
+    assert!(!popup.pr_body.contains('d'));
 }
 
 #[test]
@@ -9701,6 +9817,9 @@ fn test_handle_pr_confirm_tab_switches_field() {
         pr_body: "Body".to_string(),
         editing_title: true,
         generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
     });
 
     let key = crossterm::event::KeyEvent::new(KeyCode::Tab, crossterm::event::KeyModifiers::NONE);
@@ -9721,6 +9840,9 @@ fn test_handle_pr_confirm_char_appends_to_active_field() {
         pr_body: String::new(),
         editing_title: true,
         generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
     });
 
     let key =
@@ -9748,6 +9870,9 @@ fn test_handle_pr_confirm_backspace_removes_char() {
         pr_body: String::new(),
         editing_title: true,
         generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
     });
 
     let key =
@@ -9766,6 +9891,9 @@ fn test_handle_pr_confirm_enter_in_title_moves_to_body() {
         pr_body: String::new(),
         editing_title: true,
         generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
     });
 
     let key = crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
@@ -9783,6 +9911,9 @@ fn test_handle_pr_confirm_enter_in_body_adds_newline() {
         pr_body: "Line1".to_string(),
         editing_title: false,
         generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
     });
 
     let key = crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
@@ -9803,6 +9934,9 @@ fn test_handle_pr_confirm_esc_closes_popup() {
         pr_body: String::new(),
         editing_title: true,
         generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
     });
 
     let key = crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
@@ -9858,6 +9992,9 @@ fn test_handle_pr_confirm_ctrl_s_submits_pr() {
         pr_body: "Details".to_string(),
         editing_title: false,
         generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
     });
 
     let key = crossterm::event::KeyEvent::new(
