@@ -94,12 +94,52 @@ fn sidebar_footer_text(row: SidebarRow) -> &'static str {
             "[j/k] navigate  [Enter] board  [E] active task  [L] log  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Workspace => {
-            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [z] fold  [L] log  ·  [a] add repo  ·  [e] hide  [?] help  [q] quit"
         }
         SidebarRow::Repo => {
-            "[j/k] navigate  [Enter] board  [L] log  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
+            "[j/k] navigate  [z] fold  [L] log  ·  [a] add repo  [x] remove  [J] join  ·  [e] hide  [?] help  [q] quit"
         }
     }
+}
+
+/// Whether the workspace at `path` shows its repository rows: the user's
+/// choice this session, else expanded only when it is the anchor (the
+/// workspace last opened explicitly).
+fn workspace_expanded(path: &str, anchor: Option<&str>, folds: &HashMap<String, bool>) -> bool {
+    folds.get(path).copied().unwrap_or(anchor == Some(path))
+}
+
+/// The sidebar rows on screen: every row but the repository rows of a
+/// folded workspace.
+fn visible_sidebar_rows(
+    all: &[ProjectInfo],
+    anchor: Option<&str>,
+    folds: &HashMap<String, bool>,
+) -> Vec<ProjectInfo> {
+    all.iter()
+        .filter(|p| {
+            !matches!(p.kind, ProjectKind::Repo(_)) || workspace_expanded(&p.path, anchor, folds)
+        })
+        .cloned()
+        .collect()
+}
+
+/// How many repository rows the workspace at `path` has, folded or not.
+fn repo_count(all: &[ProjectInfo], path: &str) -> usize {
+    all.iter()
+        .filter(|p| p.path == path && matches!(p.kind, ProjectKind::Repo(_)))
+        .count()
+}
+
+/// The row for `(path, kind)`, or — when that is a folded repository row —
+/// its workspace's header.
+fn sidebar_row_index(rows: &[ProjectInfo], path: &str, kind: &ProjectKind) -> Option<usize> {
+    rows.iter()
+        .position(|p| p.path == path && &p.kind == kind)
+        .or_else(|| {
+            rows.iter()
+                .position(|p| p.path == path && p.kind == ProjectKind::Workspace)
+        })
 }
 
 /// How many commits `L` shows for a repository.
@@ -505,8 +545,19 @@ struct AppState {
     // Sidebar
     sidebar_visible: bool,
     sidebar_focused: bool,
+    /// The sidebar's visible rows: `sidebar_all` with folded workspaces'
+    /// repository rows left out. Every index into the sidebar is into this.
     projects: Vec<ProjectInfo>,
     selected_project: usize,
+    /// Every row the last `refresh_projects` discovered, folded or not.
+    /// Empty when `projects` was built by hand (tests): folding is then off.
+    sidebar_all: Vec<ProjectInfo>,
+    /// Folds the user chose this session, by workspace path (true = expanded).
+    sidebar_folds: HashMap<String, bool>,
+    /// The workspace last opened explicitly; it is expanded unless the user
+    /// folded it. Passing a header with `j`/`k` does not move it, so the list
+    /// does not shift under the cursor.
+    sidebar_anchor: Option<String>,
     // Dashboard state
     show_project_list: bool,
     // Task shell popup
@@ -1460,6 +1511,9 @@ impl App {
                 sidebar_focused: false,
                 projects: vec![],
                 selected_project: 0,
+                sidebar_all: Vec::new(),
+                sidebar_folds: HashMap::new(),
+                sidebar_anchor: None,
                 show_project_list: false,
                 shell_popup: None,
                 file_search: None,
@@ -1731,6 +1785,9 @@ impl App {
                 sidebar_focused: false,
                 projects: vec![],
                 selected_project: 0,
+                sidebar_all: Vec::new(),
+                sidebar_folds: HashMap::new(),
+                sidebar_anchor: None,
                 show_project_list: false,
                 shell_popup: None,
                 file_search: None,
@@ -4432,8 +4489,20 @@ impl App {
             .enumerate()
             .map(|(i, project)| {
                 let is_selected = i == state.selected_project && state.sidebar_focused;
-                let is_current = current_path.as_ref() == Some(&project.path)
-                    && project.repo_filter() == state.repo_filter;
+                let repos = repo_count(&state.sidebar_all, &project.path);
+                let expanded = workspace_expanded(
+                    &project.path,
+                    state.sidebar_anchor.as_deref(),
+                    &state.sidebar_folds,
+                );
+                let same_board = current_path.as_ref() == Some(&project.path);
+                // A board narrowed to a folded-away repository marks its header.
+                let is_current = same_board
+                    && (project.repo_filter() == state.repo_filter
+                        || (project.kind == ProjectKind::Workspace
+                            && state.repo_filter.is_some()
+                            && !expanded
+                            && repos > 0));
 
                 let style = if is_selected {
                     Style::default()
@@ -4446,7 +4515,16 @@ impl App {
                 };
 
                 let marker = if is_current { "▌" } else { " " };
-                ListItem::new(format!("{} {}", marker, project.row_label())).style(style)
+                let label = match project.kind {
+                    ProjectKind::Workspace if repos > 0 && expanded => {
+                        format!("\u{25be} {}", project.row_label())
+                    }
+                    ProjectKind::Workspace if repos > 0 => {
+                        format!("\u{25b8} {} {}", project.row_label(), repos)
+                    }
+                    _ => project.row_label(),
+                };
+                ListItem::new(format!("{} {}", marker, label)).style(style)
             })
             .collect();
 
@@ -6414,9 +6492,42 @@ impl App {
                     self.state.sidebar_visible = false;
                     self.state.sidebar_focused = false;
                 }
-                KeyCode::Char('l') | KeyCode::Right | KeyCode::Esc => {
+                KeyCode::Char('l') | KeyCode::Right => {
+                    // On a folded workspace header, unfold it; anywhere else,
+                    // return to the board.
+                    match self.state.projects.get(self.state.selected_project).cloned() {
+                        Some(row)
+                            if row.kind == ProjectKind::Workspace
+                                && !self.workspace_is_expanded(&row.path)
+                                && repo_count(&self.state.sidebar_all, &row.path) > 0 =>
+                        {
+                            self.set_workspace_fold(&row.path, true)?;
+                            self.set_sidebar_anchor(&row.path);
+                        }
+                        _ => self.state.sidebar_focused = false,
+                    }
+                }
+                KeyCode::Esc => {
                     // Move focus back to board
                     self.state.sidebar_focused = false;
+                }
+                KeyCode::Char('h') | KeyCode::Left => {
+                    if let Some(row) = self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        if row.kind != ProjectKind::Project && self.workspace_is_expanded(&row.path)
+                        {
+                            self.set_workspace_fold(&row.path, false)?;
+                        }
+                    }
+                }
+                KeyCode::Char('z') => {
+                    if let Some(row) = self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        if row.kind != ProjectKind::Project {
+                            let expanded = self.workspace_is_expanded(&row.path);
+                            self.set_workspace_fold(&row.path, !expanded)?;
+                        }
+                    }
                 }
                 KeyCode::Char('j') | KeyCode::Down => {
                     if self.state.selected_project < self.state.projects.len().saturating_sub(1) {
@@ -6449,6 +6560,12 @@ impl App {
                 KeyCode::Enter | KeyCode::Char('E') => {
                     if key == KeyCode::Char('E') {
                         self.state.board.focus_active_task();
+                    }
+                    // An explicit open: this row's workspace becomes the
+                    // one shown expanded.
+                    if let Some(row) = self.state.projects.get(self.state.selected_project).cloned()
+                    {
+                        self.set_sidebar_anchor(&row.path);
                     }
                     self.state.sidebar_focused = false;
                 }
@@ -11588,24 +11705,109 @@ impl App {
                 });
             }
         }
-        self.state.projects = rows;
+        // `rebuild_sidebar_rows` leaves an empty `sidebar_all` alone (hand-built
+        // test lists), so an index with no rows left clears the list here.
+        if rows.is_empty() {
+            self.state.projects.clear();
+            self.state.selected_project = 0;
+        }
+        self.state.sidebar_all = rows;
         self.reload_workspace();
 
-        // Find current project in list and select it
-        if let Some(project_path) = &self.state.project_path {
-            let current_path = project_path.to_string_lossy();
-            let filter = self.state.repo_filter.clone();
-            if let Some(pos) = self
-                .state
-                .projects
-                .iter()
-                .position(|p| p.path == current_path && p.repo_filter() == filter)
-            {
-                self.state.selected_project = pos;
-            }
+        // Select the board's own row — its workspace header when that repo
+        // row is folded away.
+        let current = self.state.project_path.as_ref().map(|project_path| {
+            let path = project_path.to_string_lossy().into_owned();
+            let kind = match &self.state.repo_filter {
+                Some(rel) => ProjectKind::Repo(rel.clone()),
+                None if self.state.workspace.is_some() => ProjectKind::Workspace,
+                None => ProjectKind::Project,
+            };
+            (path, kind)
+        });
+        if self.state.sidebar_anchor.is_none() {
+            self.state.sidebar_anchor = current.as_ref().map(|(path, _)| path.clone());
         }
+        self.rebuild_sidebar_rows(current);
 
         Ok(())
+    }
+
+    /// Recompute the visible sidebar rows from `sidebar_all` and the folds,
+    /// putting the cursor on `keep` (or its header, if `keep` is folded away).
+    /// Without `keep`, or when it is not found, the cursor index only clamps.
+    fn rebuild_sidebar_rows(&mut self, keep: Option<(String, ProjectKind)>) {
+        if self.state.sidebar_all.is_empty() {
+            return;
+        }
+        self.state.projects = visible_sidebar_rows(
+            &self.state.sidebar_all,
+            self.state.sidebar_anchor.as_deref(),
+            &self.state.sidebar_folds,
+        );
+        if let Some(pos) = keep
+            .as_ref()
+            .and_then(|(path, kind)| sidebar_row_index(&self.state.projects, path, kind))
+        {
+            self.state.selected_project = pos;
+        }
+        if self.state.selected_project >= self.state.projects.len() {
+            self.state.selected_project = self.state.projects.len().saturating_sub(1);
+        }
+    }
+
+    /// Whether the workspace at `path` shows its repository rows now.
+    fn workspace_is_expanded(&self, path: &str) -> bool {
+        workspace_expanded(
+            path,
+            self.state.sidebar_anchor.as_deref(),
+            &self.state.sidebar_folds,
+        )
+    }
+
+    /// The selected sidebar row as a key that survives a rebuild.
+    fn selected_sidebar_key(&self) -> Option<(String, ProjectKind)> {
+        self.state
+            .projects
+            .get(self.state.selected_project)
+            .map(|p| (p.path.clone(), p.kind.clone()))
+    }
+
+    /// Fold or unfold the workspace at `path` by the user's choice. Folding
+    /// it while the cursor is on one of its repositories moves the cursor to
+    /// the header and widens the board to the whole workspace, so cursor and
+    /// board stay in agreement.
+    fn set_workspace_fold(&mut self, path: &str, expanded: bool) -> Result<()> {
+        if self.state.sidebar_all.is_empty() {
+            return Ok(());
+        }
+        self.state.sidebar_folds.insert(path.to_string(), expanded);
+        let keep = self.selected_sidebar_key();
+        let left_repo = !expanded
+            && matches!(&keep, Some((p, ProjectKind::Repo(_))) if p == path);
+        let keep = if left_repo {
+            Some((path.to_string(), ProjectKind::Workspace))
+        } else {
+            keep
+        };
+        self.rebuild_sidebar_rows(keep);
+        if left_repo {
+            if let Some(header) = self.state.projects.get(self.state.selected_project).cloned() {
+                self.switch_to_project_keep_sidebar(&header)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make `path` the explicitly opened workspace: it expands and the
+    /// previous anchor folds, except where the user chose otherwise.
+    fn set_sidebar_anchor(&mut self, path: &str) {
+        if self.state.sidebar_anchor.as_deref() == Some(path) {
+            return;
+        }
+        self.state.sidebar_anchor = Some(path.to_string());
+        let keep = self.selected_sidebar_key();
+        self.rebuild_sidebar_rows(keep);
     }
 
     /// Push queued notifications to the orchestrator's tmux pane, but only when idle.
@@ -12412,6 +12614,10 @@ impl App {
 
     fn switch_to_project(&mut self, project: &ProjectInfo) -> Result<()> {
         self.switch_to_project_keep_sidebar(project)?;
+        if let Some(path) = self.state.project_path.as_ref() {
+            let path = path.to_string_lossy().into_owned();
+            self.set_sidebar_anchor(&path);
+        }
         // Unfocus sidebar
         self.state.sidebar_focused = false;
         Ok(())

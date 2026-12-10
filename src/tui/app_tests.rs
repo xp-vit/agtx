@@ -20470,6 +20470,248 @@ fn board_page_and_jump_keys_move_the_selection() {
     assert_eq!(app.state.board.selected_row, 0);
 }
 
+// ---------------------------------------------------------------------------
+// Sidebar: folding a workspace's repository rows
+// ---------------------------------------------------------------------------
+
+fn fold_rows() -> Vec<ProjectInfo> {
+    let row = |path: &str, kind: ProjectKind| ProjectInfo {
+        name: match &kind {
+            ProjectKind::Repo(rel) => rel.clone(),
+            _ => path.to_string(),
+        },
+        path: path.to_string(),
+        kind,
+    };
+    vec![
+        row("/a", ProjectKind::Workspace),
+        row("/a", ProjectKind::Repo("api".into())),
+        row("/a", ProjectKind::Repo("web".into())),
+        row("/b", ProjectKind::Workspace),
+        row("/b", ProjectKind::Repo("svc".into())),
+        row("/p", ProjectKind::Project),
+    ]
+}
+
+fn repo_rels(rows: &[ProjectInfo]) -> Vec<String> {
+    rows.iter().filter_map(|p| p.repo_filter()).collect()
+}
+
+/// Only the anchored workspace is expanded by default.
+#[test]
+fn only_the_anchored_workspace_shows_its_repos() {
+    let all = fold_rows();
+    let folds = HashMap::new();
+    let visible = visible_sidebar_rows(&all, Some("/a"), &folds);
+    assert_eq!(repo_rels(&visible), ["api", "web"]);
+    assert_eq!(visible.len(), 5, "headers and projects always listed");
+    assert_eq!(repo_rels(&visible_sidebar_rows(&all, None, &folds)).len(), 0);
+    assert_eq!(repo_count(&all, "/a"), 2);
+    assert_eq!(repo_count(&all, "/p"), 0);
+}
+
+/// An explicit choice beats the anchor, and survives the anchor moving.
+#[test]
+fn an_explicit_fold_beats_the_anchor() {
+    let all = fold_rows();
+    let mut folds = HashMap::new();
+    folds.insert("/a".to_string(), false);
+    folds.insert("/b".to_string(), true);
+    assert_eq!(repo_rels(&visible_sidebar_rows(&all, Some("/a"), &folds)), ["svc"]);
+    assert_eq!(repo_rels(&visible_sidebar_rows(&all, Some("/b"), &folds)), ["svc"]);
+
+    let none = HashMap::new();
+    assert_eq!(repo_rels(&visible_sidebar_rows(&all, Some("/b"), &none)), ["svc"]);
+}
+
+/// A folded repository row is found as its workspace's header.
+#[test]
+fn a_folded_repo_row_resolves_to_its_header() {
+    let all = fold_rows();
+    let visible = visible_sidebar_rows(&all, Some("/a"), &HashMap::new());
+    let svc = ProjectKind::Repo("svc".into());
+    assert_eq!(sidebar_row_index(&visible, "/b", &svc), Some(3));
+    let web = ProjectKind::Repo("web".into());
+    assert_eq!(sidebar_row_index(&visible, "/a", &web), Some(2));
+    assert_eq!(sidebar_row_index(&visible, "/nope", &web), None);
+}
+
+/// The fold key is offered on a workspace's rows only.
+#[test]
+fn sidebar_footer_offers_fold_on_workspace_rows() {
+    assert!(!sidebar_footer_text(SidebarRow::Project).contains("[z]"));
+    for row in [SidebarRow::Workspace, SidebarRow::Repo] {
+        assert!(sidebar_footer_text(row).contains("[z] fold"), "{row:?}");
+    }
+}
+
+/// Two workspaces on disk, `a-ws` open and anchored, the sidebar focused on
+/// its header.
+#[cfg(feature = "test-mocks")]
+fn two_ws_app() -> (App, PathBuf, PathBuf, tempfile::TempDir, tempfile::TempDir) {
+    let a = ws_on_disk();
+    let b = ws_on_disk();
+    let a_root = a.path().canonicalize().unwrap();
+    let b_root = b.path().canonicalize().unwrap();
+    let mut app = ws_sidebar_app(&a_root, None);
+    app.state
+        .global_db
+        .upsert_project(&crate::db::Project::new("a-ws", a_root.to_string_lossy()))
+        .unwrap();
+    app.state
+        .global_db
+        .upsert_project(&crate::db::Project::new("b-ws", b_root.to_string_lossy()))
+        .unwrap();
+    app.refresh_projects().unwrap();
+    (app, a_root, b_root, a, b)
+}
+
+#[cfg(feature = "test-mocks")]
+fn visible_kinds(app: &App) -> Vec<(String, ProjectKind)> {
+    app.state
+        .projects
+        .iter()
+        .map(|p| (p.path.clone(), p.kind.clone()))
+        .collect()
+}
+
+#[cfg(feature = "test-mocks")]
+fn selected_row(app: &App) -> ProjectInfo {
+    app.state.projects[app.state.selected_project].clone()
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_open_workspace_starts_expanded_and_others_folded() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let (app, a, b, _ka, _kb) = two_ws_app();
+    let a = a.to_string_lossy().into_owned();
+    let b = b.to_string_lossy().into_owned();
+    let rows = visible_kinds(&app);
+    assert!(rows.contains(&(a.clone(), ProjectKind::Repo("api".into()))));
+    assert!(rows.contains(&(b.clone(), ProjectKind::Workspace)));
+    assert!(!rows.iter().any(|(p, k)| p == &b && matches!(k, ProjectKind::Repo(_))));
+    assert_eq!(selected_row(&app).kind, ProjectKind::Workspace);
+    assert_eq!(selected_row(&app).path, a);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn z_toggles_the_workspace_fold() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let (mut app, a, _b, _ka, _kb) = two_ws_app();
+    let a = a.to_string_lossy().into_owned();
+    let before = app.state.projects.len();
+    app.handle_normal_key(KeyCode::Char('z')).unwrap();
+    assert_eq!(app.state.projects.len(), before - 2);
+    assert_eq!(selected_row(&app).path, a, "cursor stays on the header");
+    assert!(app.state.sidebar_focused);
+    app.handle_normal_key(KeyCode::Char('z')).unwrap();
+    assert_eq!(app.state.projects.len(), before);
+    assert_eq!(selected_row(&app).kind, ProjectKind::Workspace);
+}
+
+/// `h` on a repo row folds its workspace, puts the cursor on the header and
+/// widens the board to the whole workspace.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn h_on_a_repo_row_folds_to_the_header() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let (mut app, a, _b, _ka, _kb) = two_ws_app();
+    let a = a.to_string_lossy().into_owned();
+    app.handle_normal_key(KeyCode::Char('j')).unwrap();
+    assert_eq!(selected_row(&app).kind, ProjectKind::Repo("api".into()));
+    assert_eq!(app.state.repo_filter.as_deref(), Some("api"));
+
+    app.handle_normal_key(KeyCode::Char('h')).unwrap();
+    let row = selected_row(&app);
+    assert_eq!((row.path, row.kind), (a, ProjectKind::Workspace));
+    assert_eq!(app.state.repo_filter, None, "board widened");
+    assert!(app.state.sidebar_focused);
+
+    // Folded already: `h` is a no-op.
+    let len = app.state.projects.len();
+    app.handle_normal_key(KeyCode::Char('h')).unwrap();
+    assert_eq!(app.state.projects.len(), len);
+}
+
+/// `l` unfolds a folded header and keeps the sidebar; on any other row it
+/// returns to the board.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn l_unfolds_a_folded_header_else_returns_to_the_board() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let (mut app, _a, _b, _ka, _kb) = two_ws_app();
+    let before = app.state.projects.len();
+    app.handle_normal_key(KeyCode::Char('z')).unwrap();
+    app.handle_normal_key(KeyCode::Char('l')).unwrap();
+    assert_eq!(app.state.projects.len(), before);
+    assert!(app.state.sidebar_focused, "unfolding keeps the sidebar");
+
+    app.handle_normal_key(KeyCode::Char('l')).unwrap();
+    assert!(!app.state.sidebar_focused);
+}
+
+/// Passing another workspace's header with `j` opens its board but keeps it
+/// folded; `Enter` there expands it and folds the previous one.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn j_keeps_a_passed_workspace_folded_until_enter() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let (mut app, a, b, _ka, _kb) = two_ws_app();
+    let a = a.to_string_lossy().into_owned();
+    let b = b.to_string_lossy().into_owned();
+    // header, api, web, then b's header.
+    for _ in 0..3 {
+        app.handle_normal_key(KeyCode::Char('j')).unwrap();
+    }
+    let row = selected_row(&app);
+    assert_eq!((row.path.clone(), row.kind), (b.clone(), ProjectKind::Workspace));
+    assert_eq!(
+        app.state.project_path.as_ref().unwrap().to_string_lossy(),
+        b,
+        "board follows the cursor"
+    );
+    let rows = visible_kinds(&app);
+    assert!(!rows.iter().any(|(p, k)| p == &b && matches!(k, ProjectKind::Repo(_))));
+    assert!(rows.contains(&(a.clone(), ProjectKind::Repo("api".into()))));
+
+    app.handle_normal_key(KeyCode::Enter).unwrap();
+    let rows = visible_kinds(&app);
+    assert!(rows.contains(&(b.clone(), ProjectKind::Repo("api".into()))));
+    assert!(!rows.iter().any(|(p, k)| p == &a && matches!(k, ProjectKind::Repo(_))));
+    let row = selected_row(&app);
+    assert_eq!((row.path, row.kind), (b, ProjectKind::Workspace));
+}
+
+/// Re-reading the project list keeps the cursor on the same row, and an
+/// explicit fold.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn refresh_projects_keeps_the_row_and_the_folds() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let (mut app, a, _b, _ka, _kb) = two_ws_app();
+    let a = a.to_string_lossy().into_owned();
+    app.handle_normal_key(KeyCode::Char('j')).unwrap();
+    app.handle_normal_key(KeyCode::Char('j')).unwrap();
+    app.refresh_projects().unwrap();
+    let row = selected_row(&app);
+    assert_eq!((row.path, row.kind), (a.clone(), ProjectKind::Repo("web".into())));
+
+    app.handle_normal_key(KeyCode::Char('z')).unwrap();
+    let len = app.state.projects.len();
+    app.refresh_projects().unwrap();
+    assert_eq!(app.state.projects.len(), len, "fold kept");
+    let row = selected_row(&app);
+    assert_eq!((row.path, row.kind), (a, ProjectKind::Workspace));
+}
+
 // --- Per-status card counts (column headers + app header) ---
 
 fn task_in(status: TaskStatus, title: &str) -> Task {
