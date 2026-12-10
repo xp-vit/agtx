@@ -1171,6 +1171,123 @@ fn phase_label(status: PhaseStatus) -> &'static str {
     }
 }
 
+/// Whether a card draws a phase indicator: tasks with a phase in flight, and a
+/// Backlog task with a research session. The board's per-status counts read
+/// the same rule, so they count exactly the glyphs the cards show.
+fn shows_phase_indicator(task: &Task) -> bool {
+    matches!(
+        task.status,
+        TaskStatus::Planning | TaskStatus::Running | TaskStatus::Review
+    ) || (task.status == TaskStatus::Backlog && task.session_name.is_some())
+}
+
+/// The glyph and style a card draws for a phase status (no trailing space).
+/// Shared by the card and the per-status counts beside the column headers.
+fn phase_glyph(status: PhaseStatus, theme: &ThemeConfig) -> (&'static str, Style) {
+    match status {
+        PhaseStatus::Ready => ("\u{2713}", Style::default().fg(Color::Green)),
+        // Static, not a spinner. An animated frame is a redraw of the whole
+        // board, and on an otherwise idle board it would be the *only* thing
+        // forcing one — ten a second, forever, to rotate a glyph. The card
+        // already says a task is running; motion adds nothing the icon does not.
+        PhaseStatus::Working => ("\u{25b6}", Style::default().fg(Color::Yellow)),
+        PhaseStatus::Blocked => (
+            "?",
+            Style::default()
+                .fg(hex_to_color(&theme.color_accent))
+                .bold(),
+        ),
+        PhaseStatus::Idle => (
+            "\u{23f8}",
+            Style::default().fg(hex_to_color(&theme.color_dimmed)),
+        ),
+        PhaseStatus::Exited => ("\u{2717}", Style::default().fg(Color::Red)),
+    }
+}
+
+/// How many cards show each phase status. A card counts only when it draws an
+/// indicator (`shows_phase_indicator`) and has a polled status — a card with
+/// no glyph is covered by the column's plain card count.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PhaseCounts {
+    blocked: usize,
+    ready: usize,
+    idle: usize,
+    working: usize,
+    exited: usize,
+}
+
+impl PhaseCounts {
+    fn tally<'a>(
+        tasks: impl IntoIterator<Item = &'a Task>,
+        cache: &HashMap<String, (PhaseStatus, Instant)>,
+    ) -> Self {
+        let mut counts = Self::default();
+        for task in tasks {
+            if !shows_phase_indicator(task) {
+                continue;
+            }
+            if let Some((status, _)) = cache.get(&task.id) {
+                counts.add(*status);
+            }
+        }
+        counts
+    }
+
+    fn add(&mut self, status: PhaseStatus) {
+        match status {
+            PhaseStatus::Blocked => self.blocked += 1,
+            PhaseStatus::Ready => self.ready += 1,
+            PhaseStatus::Idle => self.idle += 1,
+            PhaseStatus::Working => self.working += 1,
+            PhaseStatus::Exited => self.exited += 1,
+        }
+    }
+
+    /// Non-zero counts, attention first: Blocked, Ready, Idle, Working, Exited.
+    fn entries(&self) -> Vec<(PhaseStatus, usize)> {
+        [
+            (PhaseStatus::Blocked, self.blocked),
+            (PhaseStatus::Ready, self.ready),
+            (PhaseStatus::Idle, self.idle),
+            (PhaseStatus::Working, self.working),
+            (PhaseStatus::Exited, self.exited),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .collect()
+    }
+}
+
+impl std::ops::AddAssign for PhaseCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.blocked += other.blocked;
+        self.ready += other.ready;
+        self.idle += other.idle;
+        self.working += other.working;
+        self.exited += other.exited;
+    }
+}
+
+/// `?1 ✓2 ▶3`: each non-zero count as glyph + number in the card glyph's
+/// style, one space apart. Empty when nothing has a status.
+fn phase_count_spans(counts: &PhaseCounts, theme: &ThemeConfig) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (i, (status, n)) in counts.entries().into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let (glyph, style) = phase_glyph(status, theme);
+        spans.push(Span::styled(format!("{glyph}{n}"), style));
+    }
+    spans
+}
+
+/// Width of spans in characters, the measure the board's headers pad by.
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
 pub struct App {
     terminal: Terminal,
     state: AppState,
@@ -2179,12 +2296,32 @@ impl App {
                 Style::default().fg(hex_to_color(&state.config.theme.color_dimmed)),
             ),
         ]);
-        let left_len = header_name.chars().count() + 2;
+        let mut left_len = header_name.chars().count() + 2;
         // Character count, not byte count: the update notice's "⬆" is 3 bytes
         // and one column, and a byte-based width would over-pad the header.
         let right_len: usize = right_spans.iter().map(|s| s.content.chars().count()).sum();
+        // Board-wide per-status counts: the sum of the column headers' breakdowns,
+        // over all five columns (not only the ones wide enough to be drawn).
+        // Dropped whole when it would crowd the right-side affordances.
+        let mut total = PhaseCounts::default();
+        for i in 0..TaskStatus::columns().len() {
+            total += PhaseCounts::tally(
+                state.board.visible_in_column(i),
+                &state.phase_status_cache,
+            );
+        }
+        let mut spans = vec![left];
+        let stats = phase_count_spans(&total, &state.config.theme);
+        if !stats.is_empty() {
+            let stats_len = 3 + spans_width(&stats);
+            if left_len + stats_len + right_len + 2 <= chunks[0].width as usize {
+                spans.push(Span::raw("   "));
+                spans.extend(stats);
+                left_len += stats_len;
+            }
+        }
         let padding = (chunks[0].width as usize).saturating_sub(left_len + right_len + 2);
-        let mut spans = vec![left, Span::raw(" ".repeat(padding))];
+        spans.push(Span::raw(" ".repeat(padding)));
         spans.extend(right_spans);
         frame.render_widget(
             Paragraph::new(Line::from(spans)),
@@ -2236,6 +2373,10 @@ impl App {
                     column_area,
                     *status,
                     tasks.len(),
+                    phase_count_spans(
+                        &PhaseCounts::tally(tasks.iter().copied(), &state.phase_status_cache),
+                        &state.config.theme,
+                    ),
                     is_selected_column,
                 );
 
@@ -3694,6 +3835,7 @@ impl App {
         column_area: Rect,
         status: TaskStatus,
         count: usize,
+        breakdown: Vec<Span<'static>>,
         is_selected_column: bool,
     ) {
             let title_style = if is_selected_column {
@@ -3706,15 +3848,23 @@ impl App {
                 height: 2,
                 ..column_area
             };
+            let title = Span::styled(
+                format!(" {}", status.display_name().to_uppercase()),
+                title_style,
+            );
             let count = Span::styled(format!("  {}", count), styles.muted());
+            let mut spans = vec![title, count];
+            // The per-status breakdown goes whole or not at all: a half-cut
+            // `▶3 ?` would misreport a count.
+            if !breakdown.is_empty()
+                && spans_width(&spans) + 2 + spans_width(&breakdown)
+                    <= column_area.width as usize
+            {
+                spans.push(Span::raw("  "));
+                spans.extend(breakdown);
+            }
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        format!(" {}", status.display_name().to_uppercase()),
-                        title_style,
-                    ),
-                    count,
-                ])),
+                Paragraph::new(Line::from(spans)),
                 Rect {
                     height: 1,
                     ..header_area
@@ -3755,12 +3905,17 @@ impl App {
         let statuses = TaskStatus::columns();
 
         for (slot, i) in visible_range.clone().enumerate() {
+            let column = board.visible_in_column(i);
             Self::draw_column_header(
                 frame,
                 styles,
                 board_areas[slot * 2],
                 statuses[i],
-                board.visible_in_column(i).len(),
+                column.len(),
+                phase_count_spans(
+                    &PhaseCounts::tally(column.iter().copied(), &state.phase_status_cache),
+                    &state.config.theme,
+                ),
                 board.selected_column == i,
             );
         }
@@ -4075,37 +4230,11 @@ impl App {
             prefix.push(Span::styled(format!("{badge} "), style));
         }
 
-        let show_indicator = matches!(
-            task.status,
-            TaskStatus::Planning | TaskStatus::Running | TaskStatus::Review
-        ) || (task.status == TaskStatus::Backlog
-            && task.session_name.is_some());
-
-        if show_indicator {
+        if shows_phase_indicator(task) {
             let indicator = match phase_status {
-                Some((PhaseStatus::Ready, _)) => {
-                    Span::styled("\u{2713} ", Style::default().fg(Color::Green))
-                }
-                // Static, not a spinner. An animated frame is a redraw of the
-                // whole board, and on an otherwise idle board it was the *only*
-                // thing forcing one — ten a second, forever, to rotate a glyph.
-                // The card already says a task is running; the motion added
-                // nothing that the icon does not.
-                Some((PhaseStatus::Working, _)) => {
-                    Span::styled("\u{25b6} ", Style::default().fg(Color::Yellow))
-                }
-                Some((PhaseStatus::Blocked, _)) => Span::styled(
-                    "? ",
-                    Style::default()
-                        .fg(hex_to_color(&theme.color_accent))
-                        .bold(),
-                ),
-                Some((PhaseStatus::Idle, _)) => Span::styled(
-                    "\u{23f8} ",
-                    Style::default().fg(hex_to_color(&theme.color_dimmed)),
-                ),
-                Some((PhaseStatus::Exited, _)) => {
-                    Span::styled("\u{2717} ", Style::default().fg(Color::Red))
+                Some((status, _)) => {
+                    let (glyph, style) = phase_glyph(*status, theme);
+                    Span::styled(format!("{glyph} "), style)
                 }
                 None => Span::raw(""),
             };
