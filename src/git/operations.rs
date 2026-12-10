@@ -106,9 +106,16 @@ fn git_stdout(dir: &Path, args: &[&str]) -> String {
     }
 }
 
+/// A revision that git cannot read as an option: non-empty, no leading `-`.
+/// `base` comes from config, and these commands put it before any `--`.
+fn is_safe_rev(rev: &str) -> bool {
+    !rev.is_empty() && !rev.starts_with('-')
+}
+
 /// The merge-base of `base` and HEAD, else `base` itself (a shallow clone, or
 /// a base with no common ancestor).
 fn merge_base_or(dir: &Path, base: &str) -> String {
+    debug_assert!(!base.starts_with('-'));
     let mb = git_stdout(dir, &["merge-base", base, "HEAD"]);
     let mb = mb.trim();
     if mb.is_empty() {
@@ -229,16 +236,25 @@ impl GitOperations for RealGitOps {
     }
 
     fn diff_stat_from_base(&self, worktree_path: &Path, base: &str) -> String {
+        if !is_safe_rev(base) {
+            return String::new();
+        }
         let from = merge_base_or(worktree_path, base);
         git_stdout(worktree_path, &["diff", "--no-color", "--stat", &from, "--"])
     }
 
     fn diff_from_base(&self, worktree_path: &Path, base: &str) -> String {
+        if !is_safe_rev(base) {
+            return String::new();
+        }
         let from = merge_base_or(worktree_path, base);
         git_stdout(worktree_path, &["diff", "--no-color", &from, "--"])
     }
 
     fn log_from_base(&self, worktree_path: &Path, base: &str) -> String {
+        if !is_safe_rev(base) {
+            return String::new();
+        }
         let range = format!("{base}..HEAD");
         git_stdout(
             worktree_path,

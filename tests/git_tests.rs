@@ -1422,4 +1422,12 @@ fn test_pr_context_is_taken_against_the_merge_base() {
     assert!(!log.contains("Upstream work"), "{log}");
 
     assert_eq!(RealGitOps.diff_stat_from_base(p, "no-such-branch"), "");
+
+    // A base git would parse as an option yields nothing rather than a flag.
+    for bad in ["--output=pwned", "-p", ""] {
+        assert_eq!(RealGitOps.diff_stat_from_base(p, bad), "", "{bad}");
+        assert_eq!(RealGitOps.diff_from_base(p, bad), "", "{bad}");
+        assert_eq!(RealGitOps.log_from_base(p, bad), "", "{bad}");
+    }
+    assert!(!p.join("pwned").exists());
 }
