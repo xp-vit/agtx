@@ -41,8 +41,18 @@ When implementation is complete, write a summary to `.agtx/execute.md` in the **
 ## Changes
 What files were modified/created and what was changed in each.
 
+## Decisions
+Choices you made and why (alternatives rejected), and problems you hit and how you solved them.
+
 ## Testing
-How you verified the changes — tests run, results, manual checks.
+Name the tests you **added** (unit, integration, E2E) and what each covers, then the commands
+you ran with their results (e.g. `cargo test`: 412 passed). Include manual checks.
+
+## Performance
+Only when performance was involved: before/after numbers and how they were measured.
+Omit this section otherwise.
+
+These sections are the source of the task's PR description, so record facts, not intentions.
 
 ## CRITICAL: Stop After Writing
 

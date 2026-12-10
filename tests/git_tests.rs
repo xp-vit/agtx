@@ -1384,3 +1384,42 @@ fn sync_reports_a_failed_fetch() {
     let out = git::sync_repo(&f.local, "main").unwrap();
     assert!(matches!(out, git::SyncOutcome::Failed(_)), "{out:?}");
 }
+
+/// The PR context is taken against the merge-base: base's later commits stay
+/// out, the branch's commits and uncommitted tracked edits are in.
+#[test]
+fn test_pr_context_is_taken_against_the_merge_base() {
+    let dir = setup_git_repo();
+    let p = dir.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(p).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["checkout", "-b", "feature"]);
+    std::fs::write(p.join("feature.rs"), "fn feature() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "Add feature", "-m", "Because users asked."]);
+    git(&["checkout", "-q", "main"]);
+    std::fs::write(p.join("upstream.rs"), "fn upstream() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "Upstream work"]);
+    git(&["checkout", "-q", "feature"]);
+    std::fs::write(p.join("README.md"), "# Test\nedited\n").unwrap();
+
+    let stat = RealGitOps.diff_stat_from_base(p, "main");
+    assert!(stat.contains("feature.rs"), "{stat}");
+    assert!(stat.contains("README.md"), "{stat}");
+    assert!(!stat.contains("upstream.rs"), "{stat}");
+
+    let diff = RealGitOps.diff_from_base(p, "main");
+    assert!(diff.contains("+fn feature() {}"));
+    assert!(diff.contains("+edited"));
+    assert!(!diff.contains("upstream"));
+
+    let log = RealGitOps.log_from_base(p, "main");
+    assert!(log.contains("- Add feature"), "{log}");
+    assert!(log.contains("Because users asked."), "{log}");
+    assert!(!log.contains("Upstream work"), "{log}");
+
+    assert_eq!(RealGitOps.diff_stat_from_base(p, "no-such-branch"), "");
+}
