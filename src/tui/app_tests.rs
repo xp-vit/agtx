@@ -205,11 +205,11 @@ fn test_generate_pr_description_with_diff_and_agent() {
     // Setup: agent generates a description
     mock_agent
         .expect_generate_text()
-        .withf(|path: &Path, prompt: &str| {
+        .withf(|path: &Path, prompt: &str, _: &[(String, String)]| {
             path == Path::new("/tmp/worktree") && prompt.contains("Add login feature")
         })
         .times(1)
-        .returning(|_, _| {
+        .returning(|_, _, _| {
             Ok("This PR implements user authentication with session management.".to_string())
         });
 
@@ -220,6 +220,7 @@ fn test_generate_pr_description_with_diff_and_agent() {
         None,
         &mock_git,
         &mock_agent,
+        &[],
     );
 
     // Verify
@@ -244,6 +245,7 @@ fn test_generate_pr_description_without_worktree() {
         None,
         &mock_git,
         &mock_agent,
+        &[],
     );
 
     assert_eq!(title, "Simple task");
@@ -268,7 +270,7 @@ fn test_generate_pr_description_with_empty_diff() {
     // Agent still generates description
     mock_agent
         .expect_generate_text()
-        .returning(|_, _| Ok("Minor documentation update.".to_string()));
+        .returning(|_, _, _| Ok("Minor documentation update.".to_string()));
 
     let (title, body) = generate_pr_description(
         "Update docs",
@@ -276,6 +278,7 @@ fn test_generate_pr_description_with_empty_diff() {
         None,
         &mock_git,
         &mock_agent,
+        &[],
     );
 
     assert_eq!(title, "Update docs");
@@ -300,7 +303,7 @@ fn test_generate_pr_description_agent_failure() {
     // Agent fails to generate
     mock_agent
         .expect_generate_text()
-        .returning(|_, _| Err(anyhow::anyhow!("Agent not available")));
+        .returning(|_, _, _| Err(anyhow::anyhow!("Agent not available")));
 
     let (title, body) = generate_pr_description(
         "Fix bug",
@@ -308,6 +311,7 @@ fn test_generate_pr_description_agent_failure() {
         None,
         &mock_git,
         &mock_agent,
+        &[],
     );
 
     assert_eq!(title, "Fix bug");
@@ -387,6 +391,7 @@ fn test_create_pr_with_content_success() {
         status: TaskStatus::Running,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: Some("test-session".to_string()),
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -494,6 +499,7 @@ fn test_create_pr_with_content_no_changes() {
         status: TaskStatus::Running,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: Some("test-session".to_string()),
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -560,6 +566,7 @@ fn test_create_pr_with_content_push_failure() {
         status: TaskStatus::Running,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: None,
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -632,6 +639,7 @@ fn test_push_changes_to_existing_pr_success() {
         status: TaskStatus::Review,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: Some("test-session".to_string()),
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -695,6 +703,7 @@ fn test_push_changes_to_existing_pr_no_changes() {
         status: TaskStatus::Review,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: None,
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -741,6 +750,7 @@ fn test_push_changes_to_existing_pr_no_url() {
         status: TaskStatus::Review,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: None,
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -2045,6 +2055,8 @@ fn test_setup_task_worktree_success() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2058,6 +2070,112 @@ fn test_setup_task_worktree_success() {
     assert!(task.worktree_path.is_some());
     assert!(task.branch_name.is_some());
     assert!(task.branch_name.as_ref().unwrap().starts_with("task/"));
+}
+
+/// A task's profile reaches the agent through its tmux window's environment,
+/// beside the hook variables, and setup stamps the resolved name on the task.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn setup_task_worktree_puts_the_profile_on_the_window() {
+    use crate::db::Task;
+
+    let mut mock_tmux = MockTmuxOperations::new();
+    let mut mock_git = MockGitOperations::new();
+    let mut mock_agent = MockAgentOperations::new();
+    mock_agent
+        .expect_prompt_injection()
+        .returning(|| crate::agent::PromptInjection::Unknown);
+    mock_git
+        .expect_create_worktree()
+        .returning(|_, slug, _, _, _| Ok(format!("/project/.agtx/worktrees/{}", slug)));
+    mock_git
+        .expect_initialize_worktree()
+        .returning(|_, _, _, _, _| vec![]);
+    mock_agent
+        .expect_build_interactive_command()
+        .returning(|_| "claude".to_string());
+    mock_tmux.expect_has_session().returning(|_| true);
+    mock_tmux
+        .expect_create_window()
+        .withf(|_, _, _, _, _, env: &[(String, String)]| {
+            env.iter().any(|(k, _)| k == "AGTX_TASK_ID")
+                && env.contains(&(
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    "/home/u/.claude-work".to_string(),
+                ))
+        })
+        .times(1)
+        .returning(|_, _, _, _, _, _| Ok(()));
+
+    let mut task = Task::new("Profiled", "claude", "project-1");
+    assert_eq!(task.profile, None);
+    setup_task_worktree(
+        &mut task,
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: String::new(),
+            base_branch: "main".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: None,
+            init_script: None,
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+            profile: Some("work".to_string()),
+            profile_env: vec![(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "/home/u/.claude-work".to_string(),
+            )],
+        },
+        &mock_tmux,
+        &mock_git,
+        &mock_agent,
+    )
+    .unwrap();
+    assert_eq!(task.profile.as_deref(), Some("work"));
+}
+
+#[test]
+fn undefined_profiles_are_reported_once_each() {
+    use crate::config::{GlobalConfig, MergedConfig, ProjectConfig};
+    use crate::db::Task;
+    let mut global: GlobalConfig = toml::from_str(
+        "default_profile = \"gone\"\n[profiles.work]\nclaude = \"/c\"\n",
+    )
+    .unwrap();
+    let config = MergedConfig::merge(&global, &ProjectConfig::default());
+
+    let mut ok = Task::new("a", "claude", "p");
+    ok.profile = Some("work".to_string());
+    let mut bad = Task::new("b", "claude", "p");
+    bad.profile = Some("typo".to_string());
+    let mut bad_done = Task::new("c", "claude", "p");
+    bad_done.profile = Some("old".to_string());
+    bad_done.status = TaskStatus::Done;
+
+    let warning = undefined_profile_warning(&config, &[ok.clone(), bad.clone(), bad, bad_done])
+        .expect("a warning");
+    assert!(warning.contains("gone, typo"), "{warning}");
+    assert!(!warning.contains("old"), "a Done task never launches again: {warning}");
+    assert!(profile_env_for(&config, &Task::new("d", "claude", "p")).is_empty());
+    assert_eq!(
+        profile_env_for(&config, &ok),
+        vec![("CLAUDE_CONFIG_DIR".to_string(), "/c".to_string())]
+    );
+
+    global.default_profile = None;
+    let config = MergedConfig::merge(&global, &ProjectConfig::default());
+    assert_eq!(undefined_profile_warning(&config, &[ok]), None);
 }
 
 /// Test setup_task_worktree sets correct task fields
@@ -2111,6 +2229,8 @@ fn test_setup_task_worktree_sets_task_fields() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2192,6 +2312,8 @@ fn test_setup_task_worktree_worktree_creation_fails() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2261,6 +2383,8 @@ fn test_setup_task_worktree_tmux_window_fails() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2326,6 +2450,8 @@ fn test_setup_task_worktree_creates_session_when_missing() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2394,6 +2520,8 @@ fn test_setup_task_worktree_passes_init_config() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -9582,7 +9710,7 @@ fn test_handle_review_confirm_y_starts_pr_generation() {
     let mut mock_agent_ops = MockAgentOperations::new();
     mock_agent_ops
         .expect_generate_text()
-        .returning(|_, _| Ok(String::new()));
+        .returning(|_, _, _| Ok(String::new()));
     let ops_arc: Arc<dyn AgentOperations> = Arc::new(mock_agent_ops);
     mock_registry
         .expect_get()
@@ -18978,6 +19106,8 @@ fn ws_params(repo_root: &Path, board_root: &Path, mode: WorktreeMode) -> SetupPa
         all_phase_agents: vec!["claude".to_string()],
         referenced_tasks: Vec::new(),
         skill_cmd: None,
+        profile: None,
+        profile_env: Vec::new(),
     }
 }
 
@@ -20886,4 +21016,70 @@ fn a_narrow_column_drops_the_breakdown_but_keeps_the_count() {
     let has_full = headers.contains("?1 \u{25b6}1");
     let has_none = !headers.contains("?1");
     assert!(has_full || has_none, "{headers:?}");
+}
+
+// --- wizard profile step ---
+
+#[cfg(feature = "test-mocks")]
+fn with_profiles(app: &mut App) {
+    let mut dirs = std::collections::BTreeMap::new();
+    dirs.insert("claude".to_string(), "/c-work".to_string());
+    app.state.config.profiles.insert("work".to_string(), dirs);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_profile_step_appears_only_when_profiles_are_defined() {
+    let mut app = make_test_app_with_agents();
+    press_key(&mut app, KeyCode::Char('o'));
+    assert!(!app.state.wizard.as_ref().unwrap().steps().contains(&WizardStep::Profile));
+    press_key(&mut app, KeyCode::Esc);
+
+    with_profiles(&mut app);
+    press_key(&mut app, KeyCode::Char('o'));
+    let steps = app.state.wizard.as_ref().unwrap().steps();
+    let at = |s| steps.iter().position(|x| *x == s).unwrap();
+    assert!(at(WizardStep::Agent) < at(WizardStep::Profile));
+    assert!(at(WizardStep::Profile) < at(WizardStep::Prompt));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_profile_picked_in_the_wizard_is_stored_on_the_task() {
+    let mut app = make_test_app_with_agents();
+    with_profiles(&mut app);
+    press_key(&mut app, KeyCode::Char('o'));
+    type_str(&mut app, "Profiled");
+    advance_to(&mut app, WizardStep::Profile);
+    // First row is the board default; the next is "work".
+    assert_eq!(app.state.wizard.as_ref().unwrap().profile_name(), None);
+    press_key(&mut app, KeyCode::Char('j'));
+    app.handle_key(key_event(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+
+    let tasks = app.state.db.as_ref().unwrap().get_all_tasks().unwrap();
+    let task = tasks.iter().find(|t| t.title == "Profiled").unwrap();
+    assert_eq!(task.profile.as_deref(), Some("work"));
+}
+
+/// An agent resumes from its profile's session store, so a task that has a
+/// session is not offered the step — and an edit leaves its profile alone.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_task_with_a_session_keeps_its_profile_through_an_edit() {
+    let mut app = make_test_app_with_agents();
+    with_profiles(&mut app);
+    let db = app.state.db.as_ref().unwrap();
+    let mut task = Task::new("Started", "claude", "p");
+    task.profile = Some("work".to_string());
+    task.session_name = Some("proj:task-started".to_string());
+    db.create_task(&task).unwrap();
+    app.refresh_tasks().unwrap();
+
+    app.state.wizard = Some(crate::tui::wizard::WizardState::editing(&task.id, "Started"));
+    app.seed_wizard_lists();
+    assert!(!app.state.wizard.as_ref().unwrap().steps().contains(&WizardStep::Profile));
+    app.save_task().unwrap();
+    let saved = app.state.db.as_ref().unwrap().get_task(&task.id).unwrap().unwrap();
+    assert_eq!(saved.profile.as_deref(), Some("work"));
 }

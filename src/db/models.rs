@@ -334,6 +334,11 @@ pub struct Task {
     /// run on another agent stays on it. `None` for a task stored before the
     /// column existed, which falls back to the configured default.
     pub base_agent: Option<String>,
+    /// The agent profile (`[profiles.<name>]` in the global config) this task
+    /// launches under. `None` follows the board's `default_profile`; agtx
+    /// stamps the resolved name here when the task first gets a session, since
+    /// an agent's resume reads its session store from the profile's home.
+    pub profile: Option<String>,
     pub project_id: String,
     pub session_name: Option<String>,
     pub worktree_path: Option<String>,
@@ -402,6 +407,7 @@ impl Task {
             description: None,
             status: TaskStatus::Backlog,
             base_agent: Some(agent.clone()),
+            profile: None,
             agent,
             project_id: project_id.into(),
             session_name: None,

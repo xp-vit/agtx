@@ -16,6 +16,7 @@ use super::text_input::TextInput;
 pub enum FieldId {
     // General (global)
     DefaultAgent,
+    DefaultProfile,
     FullscreenOnEnter,
     AgentHooks,
     AutoTrust,
@@ -51,6 +52,7 @@ pub enum FieldId {
     VoiceApiKeyEnv,
     // Project overrides
     ProjectDefaultAgent,
+    ProjectDefaultProfile,
     ProjectWorkflowPlugin,
     ProjectBaseBranch,
     ProjectWorktreeDir,
@@ -183,6 +185,15 @@ impl ConfigEditor {
         let mut project_agent = vec![Choice::new("", "(use global)")];
         project_agent.extend(agent_required.iter().cloned());
 
+        // Profiles are defined only in the global file (`[profiles.<name>]`,
+        // edited by hand); the form only picks among them.
+        let profile_names: Vec<Choice> =
+            global.profiles.keys().map(|p| Choice::new(p, p)).collect();
+        let mut global_profile = vec![Choice::new("", "(none: agents' own accounts)")];
+        global_profile.extend(profile_names.iter().cloned());
+        let mut project_profile = vec![Choice::new("", "(use global)")];
+        project_profile.extend(profile_names);
+
         let mut plugin_choices = vec![Choice::new("", "(use global default)")];
         plugin_choices.extend(plugins.iter().map(|p| Choice::new(p, p)));
 
@@ -195,6 +206,12 @@ impl ConfigEditor {
                         label: "Default agent",
                         help: "Agent used for new tasks when no phase override applies.",
                         kind: FieldKind::Choice(agent_required.clone()),
+                    },
+                    Field {
+                        id: FieldId::DefaultProfile,
+                        label: "Default profile",
+                        help: "Account for new tasks. Define [profiles.<name>] in the file.",
+                        kind: FieldKind::Choice(global_profile),
                     },
                     Field {
                         id: FieldId::FullscreenOnEnter,
@@ -369,6 +386,12 @@ impl ConfigEditor {
                         label: "Default agent",
                         help: "Overrides the global default for this project only.",
                         kind: FieldKind::Choice(project_agent),
+                    },
+                    Field {
+                        id: FieldId::ProjectDefaultProfile,
+                        label: "Default profile",
+                        help: "Account this board's new tasks launch under.",
+                        kind: FieldKind::Choice(project_profile),
                     },
                     Field {
                         id: FieldId::ProjectWorkflowPlugin,
@@ -674,6 +697,7 @@ fn read(id: FieldId, global: &GlobalConfig, project: Option<&ProjectConfig>) -> 
     let p = project;
     match id {
         DefaultAgent => text(&global.default_agent),
+        DefaultProfile => opt(global.default_profile.as_ref()),
         FullscreenOnEnter => FieldValue::Bool(global.fullscreen_on_enter),
         AgentHooks => FieldValue::Bool(global.agent_hooks),
         AutoTrust => FieldValue::Bool(global.auto_trust),
@@ -709,6 +733,7 @@ fn read(id: FieldId, global: &GlobalConfig, project: Option<&ProjectConfig>) -> 
         VoiceApiKeyEnv => text(&global.voice.api_key_env),
 
         ProjectDefaultAgent => opt(p.and_then(|c| c.default_agent.as_ref())),
+        ProjectDefaultProfile => opt(p.and_then(|c| c.default_profile.as_ref())),
         ProjectWorkflowPlugin => opt(p.and_then(|c| c.workflow_plugin.as_ref())),
         ProjectBaseBranch => opt(p.and_then(|c| c.base_branch.as_ref())),
         ProjectWorktreeDir => opt(p.and_then(|c| c.worktree_dir.as_ref())),
@@ -738,6 +763,7 @@ fn write(
 
     match id {
         DefaultAgent => global.default_agent = string,
+        DefaultProfile => global.default_profile = some_unless_blank(string),
         FullscreenOnEnter => global.fullscreen_on_enter = flag,
         AgentHooks => global.agent_hooks = flag,
         AutoTrust => global.auto_trust = flag,
@@ -773,6 +799,7 @@ fn write(
         VoiceApiKeyEnv => global.voice.api_key_env = string,
 
         ProjectDefaultAgent
+        | ProjectDefaultProfile
         | ProjectWorkflowPlugin
         | ProjectBaseBranch
         | ProjectWorktreeDir
@@ -787,6 +814,7 @@ fn write(
             let Some(config) = project else { return };
             match id {
                 ProjectDefaultAgent => config.default_agent = some_unless_blank(string),
+                ProjectDefaultProfile => config.default_profile = some_unless_blank(string),
                 ProjectWorkflowPlugin => config.workflow_plugin = some_unless_blank(string),
                 ProjectBaseBranch => config.base_branch = some_unless_blank(string),
                 ProjectWorktreeDir => config.worktree_dir = some_unless_blank(string),

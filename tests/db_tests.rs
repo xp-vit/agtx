@@ -1580,3 +1580,29 @@ mod archive_rules {
         assert_eq!(archive_selection(&tasks, "c").unwrap(), vec!["c"]);
     }
 }
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn profile_round_trips_through_insert_update_and_import() {
+    let mut db = Database::open_in_memory_project().unwrap();
+    let mut t = Task::new("t", "claude", "p");
+    assert_eq!(t.profile, None);
+    t.profile = Some("work".to_string());
+    db.create_task(&t).unwrap();
+    assert_eq!(
+        db.get_task(&t.id).unwrap().unwrap().profile.as_deref(),
+        Some("work")
+    );
+
+    t.profile = None;
+    db.update_task(&t).unwrap();
+    assert_eq!(db.get_task(&t.id).unwrap().unwrap().profile, None);
+
+    let mut imported = Task::new("i", "claude", "p");
+    imported.profile = Some("home".to_string());
+    db.import_tasks(std::slice::from_ref(&imported)).unwrap();
+    assert_eq!(
+        db.get_task(&imported.id).unwrap().unwrap().profile.as_deref(),
+        Some("home")
+    );
+}

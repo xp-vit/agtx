@@ -254,6 +254,8 @@ struct TaskCard {
     parent_id: Option<String>,
     /// The workspace repository the task runs in (relative path).
     repo: Option<String>,
+    /// The agent profile (account) the task names; absent follows the board.
+    profile: Option<String>,
     /// An epic's derived state (backlog, researching, tracking, done).
     epic_state: Option<String>,
     /// An epic's children: Done of total.
@@ -358,6 +360,7 @@ fn card(
         kind: t.kind.as_str().to_string(),
         parent_id: t.parent_id.clone(),
         repo: t.repo_path.clone(),
+        profile: t.profile.clone(),
         epic_state,
         progress,
         conflicted: conflict.as_ref().map(|c| c.conflicted),

@@ -750,3 +750,28 @@ fn trust_prompts_are_classified_as_security_decisions() {
          away from the table it is meant to police"
     );
 }
+
+// =============================================================================
+// profile_env — the variable a profile's config home is handed through
+// =============================================================================
+
+#[test]
+fn profile_env_var_is_pinned() {
+    let expected: &[(&str, Option<&str>)] = &[
+        ("claude", Some("CLAUDE_CONFIG_DIR")),
+        ("codex", Some("CODEX_HOME")),
+        ("copilot", None),
+        ("gemini", None),
+        ("opencode", None),
+        ("cursor", None),
+        ("grok", None),
+        ("antigravity", None),
+        ("pi", None),
+    ];
+    let names: Vec<&str> = expected.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, AGENTS);
+    for (name, var) in expected {
+        assert_eq!(agtx::agent::spec::profile_env_var(name), *var, "{name}");
+    }
+    assert_eq!(agtx::agent::spec::profile_env_var("mistral"), None);
+}

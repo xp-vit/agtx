@@ -305,6 +305,7 @@ mod tests {
             status,
             agent: "claude".to_string(),
             base_agent: Some("claude".to_string()),
+            profile: None,
             project_id: "proj".to_string(),
             session_name: None,
             worktree_path: None,
