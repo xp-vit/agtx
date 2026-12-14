@@ -1152,7 +1152,6 @@ impl AgtxMcpServer {
         }
     }
 
-    /// Get the default agent and plugin from merged config.
     /// The merged config of the board `project_id` resolves to.
     fn merged_config_for(&self, project_id: Option<&str>) -> Option<crate::config::MergedConfig> {
         let path = self.resolve_project_path(project_id).ok()?;
@@ -1178,6 +1177,7 @@ impl AgtxMcpServer {
         validate_profile(&config, name)
     }
 
+    /// Get the default agent and plugin from merged config.
     fn config_defaults_for(&self, project_id: Option<&str>) -> (String, Option<String>) {
         let global = GlobalConfig::load().unwrap_or_default();
         match self.resolve_project_path(project_id) {
