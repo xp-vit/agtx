@@ -40,7 +40,8 @@ You are in the **review phase** of an agtx-managed task.
 Write your review to `.agtx/review.md` in the **current working directory** with these sections:
 
 ## Review
-Findings from your review — what looks good, what was fixed, any concerns.
+Findings from your review — what looks good, what was fixed, any concerns. Name any tests
+you added during review and the commands you ran, with their results.
 
 ## Status
 Either `READY` (good to merge) or `NEEDS_WORK` (with explanation of remaining issues).

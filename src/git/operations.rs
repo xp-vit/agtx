@@ -40,8 +40,19 @@ pub trait GitOperations: Send + Sync {
     /// Get diff for untracked file (comparing to /dev/null)
     fn diff_untracked_file(&self, worktree_path: &Path, file: &str) -> String;
 
-    /// Get diff stats from main branch
-    fn diff_stat_from_main(&self, worktree_path: &Path) -> String;
+    /// `git diff --stat` of the working tree against the merge-base of `base`
+    /// and HEAD: what a PR cut from this worktree would contain, uncommitted
+    /// tracked changes included, without the base's own later commits. Falls
+    /// back to the tip of `base` when no merge-base is found. Empty on failure.
+    fn diff_stat_from_base(&self, worktree_path: &Path, base: &str) -> String;
+
+    /// The same range as [`Self::diff_stat_from_base`], as a full uncoloured
+    /// patch. Unbounded: the caller truncates it.
+    fn diff_from_base(&self, worktree_path: &Path, base: &str) -> String;
+
+    /// Subject and body of every commit on `base..HEAD`, one `- subject`
+    /// entry each. Empty on failure.
+    fn log_from_base(&self, worktree_path: &Path, base: &str) -> String;
 
     /// The latest `limit` commits on the current branch, one per line with
     /// ref names. When git refuses (an unborn branch, not a repository) the
@@ -82,6 +93,37 @@ pub trait GitOperations: Send + Sync {
 
 /// Real implementation using actual git commands
 pub struct RealGitOps;
+
+/// Stdout of a git command run in `dir`; empty when it fails or cannot run.
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    match std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A revision that git cannot read as an option: non-empty, no leading `-`.
+/// `base` comes from config, and these commands put it before any `--`.
+fn is_safe_rev(rev: &str) -> bool {
+    !rev.is_empty() && !rev.starts_with('-')
+}
+
+/// The merge-base of `base` and HEAD, else `base` itself (a shallow clone, or
+/// a base with no common ancestor).
+fn merge_base_or(dir: &Path, base: &str) -> String {
+    debug_assert!(!base.starts_with('-'));
+    let mb = git_stdout(dir, &["merge-base", base, "HEAD"]);
+    let mb = mb.trim();
+    if mb.is_empty() {
+        base.to_string()
+    } else {
+        mb.to_string()
+    }
+}
 
 impl GitOperations for RealGitOps {
     fn create_worktree(
@@ -193,13 +235,31 @@ impl GitOperations for RealGitOps {
             .unwrap_or_default()
     }
 
-    fn diff_stat_from_main(&self, worktree_path: &Path) -> String {
-        std::process::Command::new("git")
-            .current_dir(worktree_path)
-            .args(["diff", "main", "--stat"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default()
+    fn diff_stat_from_base(&self, worktree_path: &Path, base: &str) -> String {
+        if !is_safe_rev(base) {
+            return String::new();
+        }
+        let from = merge_base_or(worktree_path, base);
+        git_stdout(worktree_path, &["diff", "--no-color", "--stat", &from, "--"])
+    }
+
+    fn diff_from_base(&self, worktree_path: &Path, base: &str) -> String {
+        if !is_safe_rev(base) {
+            return String::new();
+        }
+        let from = merge_base_or(worktree_path, base);
+        git_stdout(worktree_path, &["diff", "--no-color", &from, "--"])
+    }
+
+    fn log_from_base(&self, worktree_path: &Path, base: &str) -> String {
+        if !is_safe_rev(base) {
+            return String::new();
+        }
+        let range = format!("{base}..HEAD");
+        git_stdout(
+            worktree_path,
+            &["log", "--no-color", "--format=- %s%n%b", &range, "--"],
+        )
     }
 
     fn log(&self, repo_path: &Path, limit: usize) -> String {
