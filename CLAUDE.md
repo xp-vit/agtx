@@ -133,6 +133,8 @@ Backlog → Planning → Running → Review → Done
 
 **The phase skills commit** — `execute.md` and `review.md` end by committing (Done requires a clean tree; merging requires commits).
 
+**A base is a revision and a branch name** — a stored base (`task.base_branch`, configured `base_branch`) may be `origin/main`: right for cutting a worktree and for diffs, wrong for `gh pr create --base` and for comparing with the checkout's branch. `git::base_branch_name` strips a real remote's prefix (never splits on the first `/`; a local branch named `origin/x` wins). PR creation and `merge_then_done` go through it; `merge_then_done` also counts commits against the raw revision first, so an empty branch cut from a newer `origin/main` is not merged into a stale local `main`. A PR targets the task base, else the repo's configured base, else no `--base` (GitHub's default).
+
 **A repository with no commits** — `has_no_commits` → `create_initial_commit` (`git commit --allow-empty -m init`), since a worktree must be cut from a commit. `detect_main_branch` checks the exit status of its `git rev-parse --abbrev-ref HEAD` fallback.
 
 ### Workflow Plugins

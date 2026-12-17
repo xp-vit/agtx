@@ -132,6 +132,52 @@ pub fn ref_exists(path: &Path, rev: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The branch name a task's base stands for, for a caller that needs a name
+/// rather than a revision: `gh pr create --base`, or comparing with the branch
+/// the project checkout is on.
+///
+/// A base is stored as whatever the user configured, and `origin/main` is a
+/// fine revision to cut a worktree from (the fetched tip). GitHub and
+/// `git rev-parse --abbrev-ref HEAD` speak in branch names, so the remote part
+/// is dropped here — but only when it names a real remote: `task/x` and
+/// `phase-7/x` are ordinary branch names, and splitting on the first `/` would
+/// mangle them. A local branch that happens to be called `origin/x` is kept.
+///
+/// Never fails: anything it cannot resolve (a git error, a missing directory)
+/// comes back as the trimmed input.
+pub fn base_branch_name(repo: &Path, base: &str) -> String {
+    let base = base.trim();
+    if let Some(rest) = base.strip_prefix("refs/heads/") {
+        return rest.to_string();
+    }
+    if base.is_empty() || ref_exists(repo, &format!("refs/heads/{base}")) {
+        return base.to_string();
+    }
+    let unqualified = base
+        .strip_prefix("refs/remotes/")
+        .or_else(|| base.strip_prefix("remotes/"))
+        .unwrap_or(base);
+
+    let remotes = match git_noninteractive(repo, &["remote"]) {
+        Ok(out) if out.status.success() => stdout_trimmed(&out),
+        _ => return base.to_string(),
+    };
+    remotes
+        .lines()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .filter_map(|r| {
+            unqualified
+                .strip_prefix(r)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .filter(|rest| !rest.is_empty())
+                .map(|rest| (r.len(), rest))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, rest)| rest.to_string())
+        .unwrap_or_else(|| base.to_string())
+}
+
 /// Get the diff between two branches (stat format)
 pub fn diff_stat(path: &Path, base: &str, target: &str) -> Result<String> {
     let output = Command::new("git")
