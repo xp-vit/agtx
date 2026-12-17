@@ -863,7 +863,18 @@ impl MergedConfig {
         &self,
         task_profile: Option<&str>,
     ) -> std::result::Result<Vec<(String, String)>, String> {
-        match self.effective_profile(task_profile) {
+        self.named_profile_env(self.effective_profile(task_profile))
+    }
+
+    /// [`profile_env`](Self::profile_env) for an already-resolved profile name
+    /// (a workspace task resolves through its repository's default, see
+    /// `RepoSettings::effective_profile`). Empty for `None`; `Err(name)` for a
+    /// name that is not defined.
+    pub fn named_profile_env(
+        &self,
+        name: Option<&str>,
+    ) -> std::result::Result<Vec<(String, String)>, String> {
+        match name.filter(|n| !n.is_empty()) {
             None => Ok(Vec::new()),
             Some(name) => self.profile_env(name).ok_or_else(|| name.to_string()),
         }

@@ -279,6 +279,12 @@ pub struct RepoSettings {
     pub cleanup_script: Option<String>,
     pub github_url: Option<String>,
     pub skip_worktree: bool,
+    /// The agent profile this repository's tasks launch under unless a task
+    /// names its own: the repository's `default_profile`, else the board's.
+    /// Only a name (profiles are defined in the global config), so it needs no
+    /// trust. An empty value in the repository's config means "no profile",
+    /// overriding the board's.
+    pub default_profile: Option<String>,
     /// Whether this repository's own config is trusted. Always true when it
     /// has none, or for a single-repo task (whose trust the board already
     /// applied to `merged`).
@@ -310,6 +316,7 @@ impl RepoSettings {
             cleanup_script: merged.cleanup_script.clone(),
             github_url: merged.github_url.clone(),
             skip_worktree: merged.skip_worktree,
+            default_profile: merged.default_profile.clone(),
             trusted: true,
         };
         if let Some(cfg) = repo_cfg {
@@ -327,6 +334,9 @@ impl RepoSettings {
             }
             if let Some(v) = cfg.skip_worktree {
                 s.skip_worktree = v;
+            }
+            if let Some(v) = &cfg.default_profile {
+                s.default_profile = Some(v.trim().to_string()).filter(|n| !n.is_empty());
             }
             s.trusted = trusted;
             if trusted {
@@ -350,6 +360,17 @@ impl RepoSettings {
             s.cleanup_script = None;
         }
         s
+    }
+
+    /// The profile a task in this repository launches under: its own, else
+    /// [`default_profile`](Self::default_profile). An empty string counts as
+    /// unset.
+    pub fn effective_profile(&self, task_profile: Option<&str>) -> Option<String> {
+        task_profile
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.default_profile.clone())
     }
 
     /// Load the settings for the repository a task names.

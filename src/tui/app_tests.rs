@@ -2169,19 +2169,23 @@ fn undefined_profiles_are_reported_once_each() {
     bad_done.profile = Some("old".to_string());
     bad_done.status = TaskStatus::Done;
 
-    let warning = undefined_profile_warning(&config, &[ok.clone(), bad.clone(), bad, bad_done])
+    let warning = undefined_profile_warning(&config, &[], &[ok.clone(), bad.clone(), bad, bad_done])
         .expect("a warning");
     assert!(warning.contains("gone, typo"), "{warning}");
     assert!(!warning.contains("old"), "a Done task never launches again: {warning}");
-    assert!(profile_env_for(&config, &Task::new("d", "claude", "p")).is_empty());
+    assert!(profile_env_for(&config, "d", None).is_empty());
     assert_eq!(
-        profile_env_for(&config, &ok),
+        profile_env_for(&config, &ok.id, ok.profile.as_deref()),
         vec![("CLAUDE_CONFIG_DIR".to_string(), "/c".to_string())]
     );
 
     global.default_profile = None;
     let config = MergedConfig::merge(&global, &ProjectConfig::default());
-    assert_eq!(undefined_profile_warning(&config, &[ok]), None);
+    assert_eq!(undefined_profile_warning(&config, &[], &[ok.clone()]), None);
+    // A workspace repository's own default is checked too.
+    let warning = undefined_profile_warning(&config, &["repo-only".to_string()], &[ok])
+        .expect("a warning");
+    assert!(warning.contains("repo-only"), "{warning}");
 }
 
 /// Test setup_task_worktree sets correct task fields
@@ -19477,6 +19481,53 @@ fn setup_params_route_a_workspace_task_to_its_repo_and_an_epic_to_scratch() {
     // A plain task does not.
     let p = app.setup_params(&task, "claude", &None, ws.path(), String::new(), None);
     assert!(p.epic_repos.is_empty());
+}
+
+/// On a workspace a repository's own `default_profile` beats the board's, and a
+/// task's own profile beats both — for the stamped name and the window env.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_workspace_repo_default_profile_is_used_for_its_tasks() {
+    let ws = ws_on_disk();
+    std::fs::create_dir_all(ws.path().join("api/.agtx")).unwrap();
+    std::fs::write(ws.path().join("api/.agtx/config.toml"), "default_profile = \"work\"\n")
+        .unwrap();
+    let mut app = App::new_for_test(
+        Some(ws.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let dirs = |d: &str| [("claude".to_string(), d.to_string())].into_iter().collect();
+    app.state.config.profiles = [
+        ("board".to_string(), dirs("/b")),
+        ("work".to_string(), dirs("/w")),
+        ("mine".to_string(), dirs("/m")),
+    ]
+    .into_iter()
+    .collect();
+    app.state.config.default_profile = Some("board".to_string());
+    let env = |dir: &str| vec![("CLAUDE_CONFIG_DIR".to_string(), dir.to_string())];
+
+    let mut api = Task::new("API change", "claude", "ws");
+    api.repo_path = Some("api".to_string());
+    let p = app.setup_params(&api, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.profile.as_deref(), Some("work"));
+    assert!(p.profile_env.ends_with(&env("/w")), "{:?}", p.profile_env);
+    assert_eq!(app.task_profile_env(&api), env("/w"));
+
+    let mut web = Task::new("Web change", "claude", "ws");
+    web.repo_path = Some("web".to_string());
+    let p = app.setup_params(&web, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.profile.as_deref(), Some("board"), "no repo default: the board's");
+    assert_eq!(app.task_profile_env(&web), env("/b"));
+
+    api.profile = Some("mine".to_string());
+    let p = app.setup_params(&api, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.profile.as_deref(), Some("mine"));
+    assert_eq!(app.task_profile_env(&api), env("/m"));
 }
 
 /// Editing a Backlog task never moves it to another repository behind the

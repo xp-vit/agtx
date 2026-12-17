@@ -208,7 +208,7 @@ pub struct CreateTaskParams {
     pub repo: Option<String>,
     /// The agent profile (account) the task launches under.
     #[schemars(
-        description = "Agent profile (account) the task launches under: a name from get_config's profiles. Omit to follow the board's default_profile."
+        description = "Agent profile (account) the task launches under: a name from get_config's profiles. Omit to follow the repo's (workspace) else the board's default_profile."
     )]
     pub profile: Option<String>,
     /// Priority: none, low, medium, high, urgent (or 0-4).
@@ -336,7 +336,7 @@ pub struct UpdateTaskParams {
     pub repo: Option<String>,
     /// The agent profile (account) the task launches under.
     #[schemars(
-        description = "Agent profile (account) the task launches under, from get_config's profiles. An empty string clears it (the board's default_profile applies). Not once the task has a session: an agent resumes from its profile's session store."
+        description = "Agent profile (account) the task launches under, from get_config's profiles. An empty string clears it (the repo's, else the board's default_profile applies). Not once the task has a session: an agent resumes from its profile's session store."
     )]
     pub profile: Option<String>,
     /// Priority: none, low, medium, high, urgent (or 0-4).
@@ -535,6 +535,10 @@ struct RepoSummary {
     /// Whether the repository's own `.agtx/config.toml` is trusted (its
     /// scripts and `copy_files` run).
     trusted: bool,
+    /// The profile this repository's tasks launch under when they name none:
+    /// its own `default_profile`, else the board's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_profile: Option<String>,
 }
 
 /// The board, plus the one fact that says whether any of it is live.
@@ -637,8 +641,8 @@ struct TaskDetail {
     /// The agent profile the task names; absent means the board's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     profile: Option<String>,
-    /// The profile it launches (or launched) under: `profile`, else the
-    /// board's `default_profile`. Absent means the agents' own default homes.
+    /// The profile it launches (or launched) under: `profile`, else its
+    /// workspace repository's `default_profile`, else the board's. Absent means the agents' own default homes.
     #[serde(skip_serializing_if = "Option::is_none")]
     effective_profile: Option<String>,
     /// An epic's derived state: backlog, researching, tracking or done.
@@ -1160,6 +1164,20 @@ impl AgtxMcpServer {
         Some(crate::config::MergedConfig::merge(&global, &project))
     }
 
+    /// The profile `task` launches under: its own, else its workspace
+    /// repository's `default_profile`, else the board's.
+    fn task_effective_profile(&self, project_id: Option<&str>, task: &Task) -> Option<String> {
+        let path = self.resolve_project_path(project_id).ok()?;
+        let merged = self.merged_config_for(project_id)?;
+        // `repo_path` names a repository only on a workspace board.
+        let repo = task
+            .repo_path
+            .as_deref()
+            .filter(|_| crate::workspace::is_workspace(&path));
+        crate::workspace::RepoSettings::load(&path, repo, &merged, false)
+            .effective_profile(task.profile.as_deref())
+    }
+
     /// Validate a `profile` argument: `Ok(None)` for absent or empty (follow
     /// the board default), the name when it is defined, else an error naming
     /// the defined profiles.
@@ -1311,6 +1329,7 @@ impl AgtxMcpServer {
                             path: r.rel,
                             base_branch: settings.base_branch,
                             trusted: settings.trusted,
+                            default_profile: settings.default_profile,
                         }
                     })
                     .collect()
@@ -1478,11 +1497,10 @@ impl AgtxMcpServer {
                         kind: t.kind.as_str().to_string(),
                         parent_id: t.parent_id.clone(),
                         repo: t.repo_path.clone(),
-                        effective_profile: self
-                            .merged_config_for(params.project_id.as_deref())
-                            .and_then(|c| {
-                                c.effective_profile(t.profile.as_deref()).map(str::to_string)
-                            }),
+                        effective_profile: self.task_effective_profile(
+                            params.project_id.as_deref(),
+                            &t,
+                        ),
                         profile: t.profile.clone(),
                         epic_state,
                         progress,

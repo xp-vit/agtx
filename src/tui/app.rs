@@ -1629,9 +1629,30 @@ impl App {
         // A profile name that resolves to nothing would launch under the
         // agent's default account; say so rather than let it happen silently.
         if app.state.warning_message.is_none() {
-            if let Some(warning) =
-                undefined_profile_warning(&app.state.config, &app.state.board.tasks)
-            {
+            let repo_defaults: Vec<String> = app
+                .state
+                .workspace
+                .as_ref()
+                .map(|ws| {
+                    ws.repos
+                        .iter()
+                        .filter_map(|r| {
+                            crate::workspace::RepoSettings::load(
+                                &app.board_root(),
+                                Some(&r.rel),
+                                &app.state.config,
+                                app.state.flags.no_init_scripts,
+                            )
+                            .default_profile
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(warning) = undefined_profile_warning(
+                &app.state.config,
+                &repo_defaults,
+                &app.state.board.tasks,
+            ) {
                 app.state.warning_message = Some((warning, Instant::now()));
             }
         }
@@ -1665,7 +1686,7 @@ impl App {
                     app.state.project_path.as_deref().unwrap_or(Path::new(".")),
                     app.state.tmux_ops.as_ref(),
                     agent_ops.as_ref(),
-                    &profile_env_for(&app.state.config, task),
+                    &app.task_profile_env(task),
                 );
             }
         }
@@ -6047,7 +6068,7 @@ impl App {
 
                 let git_ops = Arc::clone(&self.state.git_ops);
                 let agent_ops = self.state.agent_registry.get(&agent_name);
-                let profile_env = profile_env_for(&self.state.config, &task);
+                let profile_env = self.task_profile_env(&task);
                 std::thread::spawn(move || {
                     let result = generate_pr_description(
                         &inputs,
@@ -7977,14 +7998,21 @@ impl App {
             .and_then(|id| self.state.board.tasks.iter().find(|t| t.id == id).cloned());
         let stored = editing.as_ref().and_then(|t| t.profile.clone());
         let config = &self.state.config;
-        let default_label = match config.default_profile.as_deref() {
-            Some(name) => format!("Board default ({name})"),
-            None => "Board default (agents' own accounts)".to_string(),
+        let board = config.default_profile.as_deref().unwrap_or("agents' own accounts");
+        // On a workspace a repository may name its own default; the repo is
+        // picked on an earlier step, so the label names both.
+        let (default_label, default_help) = if self.state.workspace.is_some() {
+            (
+                format!("Default (repo's, else {board})"),
+                "Follow the repo's default_profile, else the board's",
+            )
+        } else {
+            (format!("Board default ({board})"), "Follow the board's default_profile")
         };
         let mut options = vec![PickOption::new(
             "",
             &default_label,
-            "Follow the board's default_profile",
+            default_help,
             stored.is_none(),
         )];
         for (name, dirs) in &config.profiles {
@@ -8905,7 +8933,7 @@ impl App {
                 task.worktree_path.clone(),
                 project_path.to_path_buf(),
                 plugin,
-                profile_env_for(&self.state.config, task),
+                self.task_profile_env(task),
             );
             task.agent = planning_agent;
             return Ok(false);
@@ -9099,7 +9127,7 @@ impl App {
                 task.worktree_path.clone(),
                 self.state.project_path.clone().unwrap_or_default(),
                 plugin,
-                profile_env_for(&self.state.config, task),
+                self.task_profile_env(task),
             );
             task.agent = running_agent;
         }
@@ -9156,7 +9184,7 @@ impl App {
                 task.worktree_path.clone(),
                 project_path.to_path_buf(),
                 plugin,
-                profile_env_for(&self.state.config, task),
+                self.task_profile_env(task),
             );
         }
         task.agent = review_agent.clone();
@@ -9546,7 +9574,7 @@ impl App {
         let agent_hooks = self.state.config.agent_hooks;
         let auto_trust = self.state.config.auto_trust;
         let task_id = epic.id.clone();
-        let profile_env = profile_env_for(&self.state.config, &epic);
+        let profile_env = self.task_profile_env(&epic);
         std::thread::spawn(move || {
             if let Some(old) = old_target {
                 if tmux_ops.window_exists(&old).unwrap_or(false) {
@@ -10501,7 +10529,7 @@ impl App {
                 task.worktree_path.clone(),
                 project_path.clone(),
                 plugin,
-                profile_env_for(&self.state.config, &task),
+                self.task_profile_env(&task),
             );
             task.agent = agent_switch_agent;
             task.status = TaskStatus::Running;
@@ -10631,7 +10659,7 @@ impl App {
                         let running_agent_clone = running_agent.clone();
                         let current_agent_clone = task.agent.clone();
                         let wt_path = task.worktree_path.clone();
-                        let profile_env = profile_env_for(&self.state.config, &task);
+                        let profile_env = self.task_profile_env(&task);
                         std::thread::spawn(move || {
                             let agent_ops = agent_registry.get(&running_agent_clone);
                             ensure_window_or_recover(
@@ -10722,7 +10750,7 @@ impl App {
                         .as_ref()
                         .map_or_else(Vec::new, |p| p.auto_dismiss.clone());
                     let wt_path = task.worktree_path.clone();
-                    let profile_env = profile_env_for(&self.state.config, &task);
+                    let profile_env = self.task_profile_env(&task);
                     let auto_trust = self.state.config.auto_trust;
                     std::thread::spawn(move || {
                         let agent_ops = agent_registry.get(&planning_agent_clone);
@@ -10814,7 +10842,7 @@ impl App {
                         let planning_agent_clone = planning_agent.clone();
                         let current_agent_clone = task.agent.clone();
                         let wt_path = task.worktree_path.clone();
-                        let profile_env = profile_env_for(&self.state.config, &task);
+                        let profile_env = self.task_profile_env(&task);
                         std::thread::spawn(move || {
                             let agent_ops = agent_registry.get(&planning_agent_clone);
                             ensure_window_or_recover(
@@ -11290,7 +11318,7 @@ impl App {
                 task.worktree_path.clone(),
                 self.state.project_path.clone().unwrap_or_default(),
                 plugin,
-                profile_env_for(&self.state.config, task),
+                self.task_profile_env(task),
             );
         }
         task.agent = review_agent;
@@ -11522,7 +11550,7 @@ impl App {
                         project_path,
                         self.state.tmux_ops.as_ref(),
                         agent_ops.as_ref(),
-                        &profile_env_for(&self.state.config, task),
+                        &self.task_profile_env(task),
                     );
                     // Clear stale phase status so it gets re-evaluated
                     self.state.phase_status_cache.remove(&task.id);
@@ -11670,6 +11698,18 @@ impl App {
         )
     }
 
+    /// The profile `task` launches under: its own, else its repository's
+    /// `default_profile`, else the board's (see `RepoSettings::effective_profile`).
+    fn task_profile(&self, task: &Task) -> Option<String> {
+        self.repo_settings(task)
+            .effective_profile(task.profile.as_deref())
+    }
+
+    /// The window environment for [`task_profile`](Self::task_profile).
+    fn task_profile_env(&self, task: &Task) -> Vec<(String, String)> {
+        profile_env_for(&self.state.config, &task.id, self.task_profile(task).as_deref())
+    }
+
     /// The arguments every route into a fresh worktree shares — planning,
     /// research and Backlog → Running. Only the phase's own prompt and launch
     /// command differ, so those are the caller's.
@@ -11685,6 +11725,7 @@ impl App {
         let config = &self.state.config;
         let no_init_scripts = self.state.flags.no_init_scripts;
         let repo = self.repo_settings(task);
+        let profile = repo.effective_profile(task.profile.as_deref());
         // A workspace epic with no repository spans them all: it gets a plain
         // directory under the workspace instead of a worktree in any one.
         let mode = match &self.state.workspace {
@@ -11718,10 +11759,8 @@ impl App {
             all_phase_agents: collect_phase_agents(config, task),
             referenced_tasks: self.reference_infos(task),
             skill_cmd,
-            profile: config
-                .effective_profile(task.profile.as_deref())
-                .map(str::to_string),
-            profile_env: profile_env_for(config, task),
+            profile_env: profile_env_for(config, &task.id, profile.as_deref()),
+            profile,
         }
     }
 
@@ -16649,16 +16688,20 @@ fn agtx_task_env(
     env
 }
 
-/// The window environment for `task`'s agent profile (see
-/// `MergedConfig::task_profile_env`). A profile name that is not defined in the
-/// global config yields nothing — the agent's own default home — and a log
-/// warning; `undefined_profile_warning` tells the user on the board.
-fn profile_env_for(config: &MergedConfig, task: &Task) -> Vec<(String, String)> {
-    match config.task_profile_env(task.profile.as_deref()) {
+/// The window environment for the profile a task resolved to (see
+/// `App::task_profile`). A profile name that is not defined in the global
+/// config yields nothing — the agent's own default home — and a log warning;
+/// `undefined_profile_warning` tells the user on the board.
+fn profile_env_for(
+    config: &MergedConfig,
+    task_id: &str,
+    profile: Option<&str>,
+) -> Vec<(String, String)> {
+    match config.named_profile_env(profile) {
         Ok(env) => env,
         Err(name) => {
             tracing::warn!(
-                task_id = %task.id,
+                task_id = %task_id,
                 profile = %name,
                 "Profile is not defined in the global config; launching with the agent's default home"
             );
@@ -16668,13 +16711,19 @@ fn profile_env_for(config: &MergedConfig, task: &Task) -> Vec<(String, String)> 
 }
 
 /// The board warning for profile names that resolve to nothing: the board's
-/// `default_profile`, and any profile named by a task that has not finished.
-/// `None` when every name in use is defined.
-fn undefined_profile_warning(config: &MergedConfig, tasks: &[Task]) -> Option<String> {
+/// `default_profile`, each workspace repository's (`repo_defaults`), and any
+/// profile named by a task that has not finished. `None` when every name in
+/// use is defined.
+fn undefined_profile_warning(
+    config: &MergedConfig,
+    repo_defaults: &[String],
+    tasks: &[Task],
+) -> Option<String> {
     let mut missing: Vec<&str> = config
         .default_profile
         .as_deref()
         .into_iter()
+        .chain(repo_defaults.iter().map(String::as_str))
         .chain(
             tasks
                 .iter()
