@@ -1145,6 +1145,35 @@ pub(super) fn collect_task_diff(
 /// name GitHub expects. `None` (or blank) passes no `--base`, so `gh` uses the
 /// repository's default branch.
 #[allow(clippy::too_many_arguments)]
+/// The revision a PR's commits are counted against: the configured base as
+/// stored (a revision such as `origin/main`), else `origin/HEAD`, the remote
+/// default branch `gh pr create` targets when no `--base` is given.
+pub(super) fn pr_count_base(base: Option<&str>) -> String {
+    base.map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or("origin/HEAD")
+        .to_string()
+}
+
+/// `Some(count_base)` when the worktree holds nothing a PR could carry: no
+/// uncommitted changes and no commits ahead of the base. `None` when there is
+/// something to carry, or when the count fails (`gh` then decides).
+pub(super) fn nothing_to_pr(
+    git_ops: &dyn GitOperations,
+    worktree_path: &Path,
+    base: Option<&str>,
+) -> Option<String> {
+    if git_ops.has_changes(worktree_path) {
+        return None;
+    }
+    let count_base = pr_count_base(base);
+    match git_ops.commits_ahead(worktree_path, &count_base) {
+        Ok(0) => Some(count_base),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_pr_with_content(
     task: &Task,
     project_path: &Path,
@@ -1172,6 +1201,20 @@ pub(super) fn create_pr_with_content(
             agent_ops.co_author_string()
         );
         git_ops.commit(worktree_path, &commit_msg)?;
+    }
+
+    // Refuse a branch with nothing to carry before pushing it: GitHub rejects
+    // the PR anyway, and the push would leave an empty branch on the remote.
+    // A failed count is not a refusal: `gh` decides, as it would without this.
+    if let Some(branch) = &task.branch_name {
+        let count_base = pr_count_base(base);
+        if let Ok(0) = git_ops.commits_ahead(worktree_path, &count_base) {
+            anyhow::bail!(
+                "{branch} has no commits that {count_base} lacks, so there is nothing \
+                 to open a pull request for.\n\nMove the task to Review without a PR \
+                 ([n] when asked), or to Done."
+            );
+        }
     }
 
     // Push the branch

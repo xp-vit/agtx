@@ -1500,3 +1500,19 @@ fn base_branch_name_returns_the_input_when_git_cannot_answer() {
     let missing = std::path::Path::new("/nonexistent/agtx/base-branch-name");
     assert_eq!(git::base_branch_name(missing, "origin/main"), "origin/main");
 }
+
+#[test]
+fn commits_ahead_counts_head_against_the_base() {
+    let repo = setup_git_repo();
+    assert_eq!(RealGitOps.commits_ahead(repo.path(), "main").unwrap(), 0);
+
+    git_in(repo.path(), &["checkout", "-b", "task/x"]);
+    std::fs::write(repo.path().join("a.txt"), "a").unwrap();
+    git_in(repo.path(), &["add", "."]);
+    git_in(repo.path(), &["commit", "-m", "Work"]);
+    assert_eq!(RealGitOps.commits_ahead(repo.path(), "main").unwrap(), 1);
+
+    assert!(RealGitOps.commits_ahead(repo.path(), "no-such-base").is_err());
+    assert!(RealGitOps.commits_ahead(repo.path(), "-x").is_err());
+    assert!(RealGitOps.commits_ahead(repo.path(), "").is_err());
+}
