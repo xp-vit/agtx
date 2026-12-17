@@ -588,7 +588,7 @@ struct AppState {
     // PR creation status popup
     pr_status_popup: Option<PrStatusPopup>,
     // Channel for receiving PR creation results
-    pr_creation_rx: Option<mpsc::Receiver<Result<(i32, String), String>>>,
+    pr_creation_rx: Option<mpsc::Receiver<PrResult>>,
     // Confirmation popup for moving to Done with open PR
     done_confirm_popup: Option<DoneConfirmPopup>,
     // Confirmation popup for moving task when phase is incomplete
@@ -885,6 +885,22 @@ enum VoicePhase {
     Recording(Box<dyn crate::voice::ActiveRecording>),
     /// The recorder stopped; a thread is turning the audio into text.
     Transcribing(mpsc::Receiver<Result<String>>),
+}
+
+/// What a PR thread (create, or push to an existing PR) reports back. The
+/// thread does git and provider work only; the main thread records the
+/// outcome and moves the task to Review (`finish_pr_result`).
+#[derive(Debug)]
+struct PrResult {
+    task_id: String,
+    outcome: Result<PrOutcome, String>,
+}
+
+#[derive(Debug)]
+struct PrOutcome {
+    /// `Some` for a newly created PR, `None` for a push to an existing one.
+    pr_number: Option<i32>,
+    pr_url: String,
 }
 
 /// State for PR creation status popup (loading/success/error)
@@ -2106,23 +2122,8 @@ impl App {
         // Check for PR creation completion
         if let Some(ref rx) = self.state.pr_creation_rx {
             if let Ok(result) = rx.try_recv() {
-                match result {
-                    Ok((_, pr_url)) => {
-                        self.state.pr_status_popup = Some(PrStatusPopup {
-                            status: PrCreationStatus::Success,
-                            pr_url: Some(pr_url),
-                            error_message: None,
-                        });
-                    }
-                    Err(err) => {
-                        self.state.pr_status_popup = Some(PrStatusPopup {
-                            status: PrCreationStatus::Error,
-                            pr_url: None,
-                            error_message: Some(err),
-                        });
-                    }
-                }
                 self.state.pr_creation_rx = None;
+                self.finish_pr_result(result);
                 self.refresh_tasks()?;
                 changed = true;
             }
@@ -6118,15 +6119,71 @@ impl App {
     }
 
     fn move_running_to_review_without_pr(&mut self, task_id: &str) -> Result<()> {
-        if let Some(db) = &self.state.db {
-            if let Some(mut task) = db.get_task(task_id)? {
-                task.status = TaskStatus::Review;
-                task.updated_at = chrono::Utc::now();
-                db.update_task(&task)?;
-                self.refresh_tasks()?;
+        let task = match &self.state.db {
+            Some(db) => db.get_task(task_id)?,
+            None => None,
+        };
+        // Read fresh: an MCP request may have moved the task while the dialog
+        // was open, and it has then already been sent the review.
+        if let Some(mut task) = task {
+            if task.status == TaskStatus::Running {
+                self.enter_review(&mut task)?;
             }
         }
-        Ok(())
+        self.refresh_tasks()
+    }
+
+    /// Records a PR thread's result. On success the task enters Review (and
+    /// only then is the review sent); on failure it stays in Running.
+    fn finish_pr_result(&mut self, result: PrResult) {
+        let outcome = match result.outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.state.pr_status_popup = Some(PrStatusPopup {
+                    status: PrCreationStatus::Error,
+                    pr_url: None,
+                    error_message: Some(err),
+                });
+                return;
+            }
+        };
+        let recorded = self.record_pr_and_enter_review(&result.task_id, &outcome);
+        self.state.pr_status_popup = Some(match recorded {
+            Ok(()) => PrStatusPopup {
+                status: PrCreationStatus::Success,
+                pr_url: Some(outcome.pr_url),
+                error_message: None,
+            },
+            // The PR exists; say where, and that the task was not updated.
+            Err(e) => PrStatusPopup {
+                status: PrCreationStatus::Error,
+                pr_url: Some(outcome.pr_url),
+                error_message: Some(format!("PR created, but the task was not updated: {e}")),
+            },
+        });
+    }
+
+    fn record_pr_and_enter_review(&mut self, task_id: &str, outcome: &PrOutcome) -> Result<()> {
+        let Some(db) = &self.state.db else {
+            return Ok(());
+        };
+        let Some(mut task) = db.get_task(task_id)? else {
+            anyhow::bail!("task {task_id} no longer exists");
+        };
+        if let Some(number) = outcome.pr_number {
+            task.pr_number = Some(number);
+            task.pr_url = Some(outcome.pr_url.clone());
+        }
+        if task.status == TaskStatus::Running {
+            self.enter_review(&mut task)
+        } else {
+            // Moved meanwhile (an MCP request): keep its state, record the PR.
+            if outcome.pr_number.is_some() {
+                task.updated_at = chrono::Utc::now();
+                db.update_task(&task)?;
+            }
+            Ok(())
+        }
     }
 
     fn handle_pr_confirm_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
@@ -6199,7 +6256,7 @@ impl App {
         pr_title: &str,
         pr_body: &str,
     ) -> Result<()> {
-        if let (Some(db), Some(project_path)) = (&self.state.db, self.state.project_path.clone()) {
+        if let Some(db) = &self.state.db {
             if let Some(task) = db.get_task(task_id)? {
                 // Keep tmux window open - session_name stays set for resume
 
@@ -6212,7 +6269,6 @@ impl App {
 
                 // Clone data for background thread
                 let task_clone = task.clone();
-                let project_path_clone = project_path.clone();
                 let repo_root = self.task_repo_root(&task);
                 let base = self.configured_base(&task);
                 let pr_title_clone = pr_title.to_string();
@@ -6240,24 +6296,16 @@ impl App {
                         git_provider_ops.as_ref(),
                         agent_ops.as_ref(),
                     );
-                    match result {
-                        Ok((pr_number, pr_url)) => {
-                            // Update task in database from background thread
-                            // Keep session_name so popup can still be opened in Review
-                            if let Ok(db) = crate::db::Database::open_project(&project_path_clone) {
-                                let mut updated_task = task_clone;
-                                updated_task.pr_number = Some(pr_number);
-                                updated_task.pr_url = Some(pr_url.clone());
-                                updated_task.status = TaskStatus::Review;
-                                updated_task.updated_at = chrono::Utc::now();
-                                let _ = db.update_task(&updated_task);
-                            }
-                            let _ = tx.send(Ok((pr_number, pr_url)));
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e.to_string()));
-                        }
-                    }
+                    let outcome = result
+                        .map(|(pr_number, pr_url)| PrOutcome {
+                            pr_number: Some(pr_number),
+                            pr_url,
+                        })
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(PrResult {
+                        task_id: task_clone.id,
+                        outcome,
+                    });
                 });
             }
         }
@@ -8776,7 +8824,7 @@ impl App {
                     self.transition_to_running(&mut task)?
                 }
                 (TaskStatus::Running, TaskStatus::Review) => {
-                    self.transition_to_review(&mut task, &project_path)?
+                    self.transition_to_review(&mut task)?
                 }
                 (TaskStatus::Review, TaskStatus::Done) => {
                     self.transition_to_done(&mut task, &project_path)?
@@ -9153,61 +9201,11 @@ impl App {
         Ok(false)
     }
 
-    /// Running → Review: send review skill/prompt, then handle PR state.
+    /// Running → Review: asks about a PR, or pushes to the existing one. The
+    /// task enters Review — and is sent the review — only once that dialog is
+    /// answered or the push succeeds (`enter_review`), so Esc cancels the move.
     /// Returns Ok(true) always (PR push or review confirm popup shown).
-    fn transition_to_review(&mut self, task: &mut Task, project_path: &Path) -> Result<bool> {
-        let (review_agent, agent_switch) = needs_agent_switch(&self.state.config, task, "review");
-        if let Some(session_name) = &task.session_name {
-            let plugin = self.load_task_plugin(task);
-            let task_content = task.content_text();
-            let skill_cmd = resolve_skill_command(
-                &plugin,
-                "review",
-                &review_agent,
-                &task_content,
-                task.cycle,
-                &task.id,
-                true,
-            );
-            // Non-collapsed twin for the argv path (see `spawn_send_to_agent`).
-            let skill_cmd_launch = resolve_skill_command(
-                &plugin,
-                "review",
-                &review_agent,
-                &task_content,
-                task.cycle,
-                &task.id,
-                false,
-            );
-            let prompt = resolve_prompt(&plugin, "review", &task_content, &task.id, task.cycle);
-            let prompt_trigger = resolve_prompt_trigger(&plugin, "review");
-            let auto_dismiss = plugin
-                .as_ref()
-                .map_or_else(Vec::new, |p| p.auto_dismiss.clone());
-            spawn_send_to_agent(
-                Arc::clone(&self.state.tmux_ops),
-                Arc::clone(&self.state.agent_registry),
-                task.id.clone(),
-                self.state.config.agent_hooks,
-                self.state.config.auto_trust,
-                session_name.clone(),
-                task.agent.clone(),
-                review_agent.clone(),
-                agent_switch,
-                skill_cmd,
-                skill_cmd_launch,
-                prompt,
-                prompt_trigger,
-                task_content,
-                auto_dismiss,
-                task.worktree_path.clone(),
-                project_path.to_path_buf(),
-                plugin,
-                self.task_profile_env(task),
-            );
-        }
-        task.agent = review_agent.clone();
-
+    fn transition_to_review(&mut self, task: &mut Task) -> Result<bool> {
         // PR already exists (task was resumed from Review) — push new changes
         if task.pr_number.is_some() {
             self.state.pr_status_popup = Some(PrStatusPopup {
@@ -9217,30 +9215,25 @@ impl App {
             });
 
             let task_clone = task.clone();
-            let project_path_clone = project_path.to_path_buf();
             let git_ops = Arc::clone(&self.state.git_ops);
-            let agent_ops = self.state.agent_registry.get(&review_agent);
+            // The commit carries the work done so far, by the running agent.
+            let agent_ops = self.state.agent_registry.get(&task.agent);
 
             let (tx, rx) = mpsc::channel();
             self.state.pr_creation_rx = Some(rx);
 
             std::thread::spawn(move || {
-                let result =
-                    push_changes_to_existing_pr(&task_clone, git_ops.as_ref(), agent_ops.as_ref());
-                match result {
-                    Ok(pr_url) => {
-                        if let Ok(db) = crate::db::Database::open_project(&project_path_clone) {
-                            let mut updated_task = task_clone;
-                            updated_task.status = TaskStatus::Review;
-                            updated_task.updated_at = chrono::Utc::now();
-                            let _ = db.update_task(&updated_task);
-                        }
-                        let _ = tx.send(Ok((0, pr_url)));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e.to_string()));
-                    }
-                }
+                let outcome =
+                    push_changes_to_existing_pr(&task_clone, git_ops.as_ref(), agent_ops.as_ref())
+                        .map(|pr_url| PrOutcome {
+                            pr_number: None,
+                            pr_url,
+                        })
+                        .map_err(|e| e.to_string());
+                let _ = tx.send(PrResult {
+                    task_id: task_clone.id,
+                    outcome,
+                });
             });
 
             return Ok(true);
@@ -11070,7 +11063,7 @@ impl App {
                         task.status.as_str()
                     );
                 }
-                self.mcp_transition_to_review(&mut task)?;
+                self.enter_review(&mut task)?;
             }
             "move_to_done" => {
                 if task.status != TaskStatus::Review {
@@ -11151,7 +11144,7 @@ impl App {
             }
             (TaskStatus::Planning, TaskStatus::Running) => self.transition_to_running(task)?,
             (TaskStatus::Running, TaskStatus::Review) => {
-                self.mcp_transition_to_review(task)?;
+                self.enter_review(task)?;
                 return Ok(());
             }
             (TaskStatus::Review, TaskStatus::Done) => {
@@ -11308,36 +11301,50 @@ impl App {
         self.refresh_tasks()
     }
 
-    /// MCP version of transition_to_review: sends review prompt but skips PR popup.
-    fn mcp_transition_to_review(&mut self, task: &mut Task) -> Result<()> {
+    /// Moves a Running task into Review and sends it the review skill/prompt.
+    /// The one place a task enters Review: after the PR dialog (`n`), after a
+    /// PR is created or pushed to, and for an MCP `move_to_review`. The row is
+    /// written before the send, so a failed write sends nothing and
+    /// `phase_entered_at` predates the review's artifact.
+    fn enter_review(&mut self, task: &mut Task) -> Result<()> {
         let (review_agent, agent_switch) = needs_agent_switch(&self.state.config, task, "review");
+        let running_agent = task.agent.clone();
+        let plugin = self.load_task_plugin(task);
+        let task_content = task.content_text();
+        let skill_cmd = resolve_skill_command(
+            &plugin,
+            "review",
+            &review_agent,
+            &task_content,
+            task.cycle,
+            &task.id,
+            true,
+        );
+        // Non-collapsed twin for the argv path (see `spawn_send_to_agent`).
+        let skill_cmd_launch = resolve_skill_command(
+            &plugin,
+            "review",
+            &review_agent,
+            &task_content,
+            task.cycle,
+            &task.id,
+            false,
+        );
+        let prompt = resolve_prompt(&plugin, "review", &task_content, &task.id, task.cycle);
+        let prompt_trigger = resolve_prompt_trigger(&plugin, "review");
+        let auto_dismiss = plugin
+            .as_ref()
+            .map_or_else(Vec::new, |p| p.auto_dismiss.clone());
+
+        task.agent = review_agent.clone();
+        task.status = TaskStatus::Review;
+        task.updated_at = chrono::Utc::now();
+        task.escalation_note = None;
+        if let Some(db) = &self.state.db {
+            db.update_task(task)?;
+        }
+
         if let Some(session_name) = &task.session_name {
-            let plugin = self.load_task_plugin(task);
-            let task_content = task.content_text();
-            let skill_cmd = resolve_skill_command(
-                &plugin,
-                "review",
-                &review_agent,
-                &task_content,
-                task.cycle,
-                &task.id,
-                true,
-            );
-            // Non-collapsed twin for the argv path (see `spawn_send_to_agent`).
-            let skill_cmd_launch = resolve_skill_command(
-                &plugin,
-                "review",
-                &review_agent,
-                &task_content,
-                task.cycle,
-                &task.id,
-                false,
-            );
-            let prompt = resolve_prompt(&plugin, "review", &task_content, &task.id, task.cycle);
-            let prompt_trigger = resolve_prompt_trigger(&plugin, "review");
-            let auto_dismiss = plugin
-                .as_ref()
-                .map_or_else(Vec::new, |p| p.auto_dismiss.clone());
             spawn_send_to_agent(
                 Arc::clone(&self.state.tmux_ops),
                 Arc::clone(&self.state.agent_registry),
@@ -11345,8 +11352,8 @@ impl App {
                 self.state.config.agent_hooks,
                 self.state.config.auto_trust,
                 session_name.clone(),
-                task.agent.clone(),
-                review_agent.clone(),
+                running_agent,
+                review_agent,
                 agent_switch,
                 skill_cmd,
                 skill_cmd_launch,
@@ -11360,12 +11367,14 @@ impl App {
                 self.task_profile_env(task),
             );
         }
-        task.agent = review_agent;
-        task.status = TaskStatus::Review;
-        task.updated_at = chrono::Utc::now();
-        if let Some(db) = &self.state.db {
-            db.update_task(task)?;
-        }
+
+        // Clear the Running phase's context. Dropping the content hash restarts
+        // the idle timer, so Running's idle time cannot trip the merge-conflict
+        // check the moment the task lands in Review.
+        self.state.stuck_task_notified.remove(&task.id);
+        self.state.stuck_task_idle_since.remove(&task.id);
+        self.state.phase_status_cache.remove(&task.id);
+        self.state.pane_content_hashes.remove(&task.id);
         Ok(())
     }
 

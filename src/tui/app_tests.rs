@@ -8893,7 +8893,7 @@ fn test_transition_to_review_no_pr_sets_review_confirm_popup() {
     task.pr_number = None;
     task.session_name = Some("test-project:task-t1".to_string());
 
-    let result = app.transition_to_review(&mut task, Path::new("/tmp/test-project"));
+    let result = app.transition_to_review(&mut task);
 
     assert!(result.is_ok());
     assert!(result.unwrap());
@@ -8945,7 +8945,7 @@ fn test_transition_to_review_existing_pr_spawns_push() {
     task.worktree_path = Some("/tmp/wt".to_string());
     task.branch_name = Some("task/t1".to_string());
 
-    let result = app.transition_to_review(&mut task, Path::new("/tmp/test-project"));
+    let result = app.transition_to_review(&mut task);
 
     assert!(result.is_ok());
     assert!(result.unwrap());
@@ -21410,6 +21410,7 @@ fn pr_base_through_ctrl_s(config_base: &str, task_base: Option<&str>) -> Option<
     let rx = app.state.pr_creation_rx.take().expect("PR creation started");
     rx.recv_timeout(std::time::Duration::from_secs(10))
         .expect("PR creation finished")
+        .outcome
         .expect("PR creation succeeded");
     let passed = seen.lock().unwrap().take();
     passed.expect("create_pr was called")
@@ -21642,7 +21643,7 @@ fn review_popup_for_ahead(ahead: usize) -> App {
     task.worktree_path = Some("/tmp/test-project/.agtx/worktrees/t1".to_string());
     task.branch_name = Some("task/t1".to_string());
     assert!(app
-        .transition_to_review(&mut task, Path::new("/tmp/test-project"))
+        .transition_to_review(&mut task)
         .unwrap());
     app
 }
@@ -21669,4 +21670,346 @@ fn a_branch_with_commits_is_offered_a_pr() {
     let app = review_popup_for_ahead(2);
     let popup = app.state.review_confirm_popup.as_ref().unwrap();
     assert_eq!(popup.nothing_to_pr, None);
+}
+
+// =============================================================================
+// The review is sent only when a task actually enters Review
+// =============================================================================
+
+/// How long a test waits before concluding that no review was sent.
+#[cfg(feature = "test-mocks")]
+const NO_SEND_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+#[cfg(feature = "test-mocks")]
+const SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// An app with a Running task `t1` (window `test-project:task-t1`) in its DB.
+/// A review send runs on a thread whose first tmux call is `window_exists`
+/// (`ensure_window_or_recover`); the mock reports the target on the returned
+/// channel and answers with an error, which ends the recovery check. The rest of
+/// that thread is not exercised (an unexpected mock call there panics the send
+/// thread, never the test).
+#[cfg(feature = "test-mocks")]
+fn review_send_harness(
+    mut git: MockGitOperations,
+    provider: MockGitProviderOperations,
+    pr_number: Option<i32>,
+) -> (App, mpsc::Receiver<String>) {
+    // The branch carries a commit and a clean tree, so the dialog offers a PR
+    // and creating one passes the "nothing to PR" check.
+    git.expect_commits_ahead().returning(|_, _| Ok(1));
+    git.expect_has_changes().returning(|_| false);
+    let (tx, rx) = mpsc::channel::<String>();
+    let tx = std::sync::Mutex::new(tx);
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_window_exists().returning(move |target| {
+        let _ = tx.lock().unwrap().send(target.to_string());
+        Err(anyhow::anyhow!("test: stop the send here"))
+    });
+
+    let mut mock_registry = MockAgentRegistry::new();
+    let mut agent_ops = MockAgentOperations::new();
+    agent_ops
+        .expect_co_author_string()
+        .return_const("Test <t@t.com>".to_string());
+    let ops: Arc<dyn AgentOperations> = Arc::new(agent_ops);
+    mock_registry
+        .expect_get()
+        .returning(move |_| Arc::clone(&ops));
+
+    let mut app = App::new_for_test(
+        Some(PathBuf::from("/tmp/test-project")),
+        Arc::new(mock_tmux),
+        Arc::new(git),
+        Arc::new(provider),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+    app.state.config.phase_agents.review = Some("codex".to_string());
+
+    let mut task = Task::new("My feature", "claude", "test-project");
+    task.id = "t1".to_string();
+    task.status = TaskStatus::Running;
+    task.session_name = Some("test-project:task-t1".to_string());
+    task.worktree_path = Some("/tmp/test-project/.agtx/worktrees/t1".to_string());
+    task.branch_name = Some("task/t1".to_string());
+    if let Some(n) = pr_number {
+        task.pr_number = Some(n);
+        task.pr_url = Some(format!("https://github.com/org/repo/pull/{n}"));
+    }
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+    app.refresh_tasks().unwrap();
+    app.state.board.select_task_by_id("t1");
+    (app, rx)
+}
+
+#[cfg(feature = "test-mocks")]
+fn key_press(code: KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// Pumps background results until the PR thread has reported.
+#[cfg(feature = "test-mocks")]
+fn wait_for_pr_result(app: &mut App) {
+    let deadline = Instant::now() + SEND_WAIT;
+    while app.state.pr_creation_rx.is_some() {
+        assert!(Instant::now() < deadline, "PR thread never reported");
+        app.pump_background_results().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Git mocks for a PR thread: nothing to commit, push succeeds.
+#[cfg(feature = "test-mocks")]
+fn pushing_git() -> MockGitOperations {
+    let mut git = MockGitOperations::new();
+    git.expect_add_all().returning(|_| Ok(()));
+    git.expect_has_changes().returning(|_| false);
+    git.expect_push().returning(|_, _, _| Ok(()));
+    git
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn opening_the_review_dialog_sends_nothing() {
+    let (mut app, sends) = review_send_harness(
+        MockGitOperations::new(),
+        MockGitProviderOperations::new(),
+        None,
+    );
+    let mut task = stored_task(&app, "t1");
+
+    assert!(app.transition_to_review(&mut task).unwrap());
+
+    assert!(app.state.review_confirm_popup.is_some());
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    assert_eq!(task.agent, "claude");
+    assert_eq!(stored_task(&app, "t1").status, TaskStatus::Running);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn esc_in_the_review_dialog_cancels_the_move() {
+    let (mut app, sends) = review_send_harness(
+        MockGitOperations::new(),
+        MockGitProviderOperations::new(),
+        None,
+    );
+    app.state.skip_move_confirm = true;
+
+    app.move_task_right().unwrap();
+    assert!(app.state.review_confirm_popup.is_some());
+    app.handle_review_confirm_key(key_press(KeyCode::Esc))
+        .unwrap();
+
+    assert!(app.state.review_confirm_popup.is_none());
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    let task = stored_task(&app, "t1");
+    assert_eq!(task.status, TaskStatus::Running);
+    assert_eq!(task.agent, "claude");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn esc_in_the_pr_editor_cancels_the_move() {
+    // PR description generation runs on its own thread and is not exercised.
+    let (mut app, sends) = review_send_harness(
+        MockGitOperations::new(),
+        MockGitProviderOperations::new(),
+        None,
+    );
+    app.state.skip_move_confirm = true;
+
+    app.move_task_right().unwrap();
+    app.handle_review_confirm_key(key_press(KeyCode::Char('y')))
+        .unwrap();
+    assert!(app.state.pr_confirm_popup.is_some());
+    app.handle_pr_confirm_key(key_press(KeyCode::Esc)).unwrap();
+
+    assert!(app.state.pr_confirm_popup.is_none());
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    assert_eq!(stored_task(&app, "t1").status, TaskStatus::Running);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn review_without_pr_sends_the_review_once_to_the_task_window() {
+    let (mut app, sends) = review_send_harness(
+        MockGitOperations::new(),
+        MockGitProviderOperations::new(),
+        None,
+    );
+    app.state.review_confirm_popup = Some(ReviewConfirmPopup {
+        task_id: "t1".to_string(),
+        task_title: "My feature".to_string(),
+        nothing_to_pr: None,
+    });
+
+    app.handle_review_confirm_key(key_press(KeyCode::Char('n')))
+        .unwrap();
+
+    assert_eq!(
+        sends.recv_timeout(SEND_WAIT).unwrap(),
+        "test-project:task-t1"
+    );
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    let task = stored_task(&app, "t1");
+    assert_eq!(task.status, TaskStatus::Review);
+    assert_eq!(task.agent, "codex");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn review_without_pr_skips_a_task_already_in_review() {
+    let (mut app, sends) = review_send_harness(
+        MockGitOperations::new(),
+        MockGitProviderOperations::new(),
+        None,
+    );
+    // An MCP request moved it while the dialog was open.
+    let mut task = stored_task(&app, "t1");
+    task.status = TaskStatus::Review;
+    app.state.db.as_ref().unwrap().update_task(&task).unwrap();
+    app.state.review_confirm_popup = Some(ReviewConfirmPopup {
+        task_id: "t1".to_string(),
+        task_title: "My feature".to_string(),
+        nothing_to_pr: None,
+    });
+
+    app.handle_review_confirm_key(key_press(KeyCode::Char('n')))
+        .unwrap();
+
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    assert_eq!(stored_task(&app, "t1").agent, "claude");
+}
+
+#[cfg(feature = "test-mocks")]
+fn submit_pr(app: &mut App) {
+    app.state.pr_confirm_popup = Some(PrConfirmPopup {
+        task_id: "t1".to_string(),
+        pr_title: "Add feature".to_string(),
+        pr_body: "Details".to_string(),
+        editing_title: false,
+        generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
+    });
+    app.handle_pr_confirm_key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn created_pr_moves_the_task_to_review_and_then_sends() {
+    let mut provider = MockGitProviderOperations::new();
+    provider
+        .expect_create_pr()
+        .returning(|_, _, _, _, _| Ok((7, "https://github.com/org/repo/pull/7".to_string())));
+    let (mut app, sends) = review_send_harness(pushing_git(), provider, None);
+
+    submit_pr(&mut app);
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    wait_for_pr_result(&mut app);
+
+    assert_eq!(
+        sends.recv_timeout(SEND_WAIT).unwrap(),
+        "test-project:task-t1"
+    );
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    let task = stored_task(&app, "t1");
+    assert_eq!(task.status, TaskStatus::Review);
+    assert_eq!(task.agent, "codex");
+    assert_eq!(task.pr_number, Some(7));
+    assert_eq!(
+        task.pr_url.as_deref(),
+        Some("https://github.com/org/repo/pull/7")
+    );
+    let popup = app.state.pr_status_popup.as_ref().unwrap();
+    assert_eq!(popup.status, PrCreationStatus::Success);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn failed_pr_leaves_the_task_in_running_and_sends_nothing() {
+    let mut provider = MockGitProviderOperations::new();
+    provider
+        .expect_create_pr()
+        .returning(|_, _, _, _, _| Err(anyhow::anyhow!("gh: not authenticated")));
+    let (mut app, sends) = review_send_harness(pushing_git(), provider, None);
+
+    submit_pr(&mut app);
+    wait_for_pr_result(&mut app);
+
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    let task = stored_task(&app, "t1");
+    assert_eq!(task.status, TaskStatus::Running);
+    assert_eq!(task.agent, "claude");
+    assert_eq!(task.pr_number, None);
+    let popup = app.state.pr_status_popup.as_ref().unwrap();
+    assert_eq!(popup.status, PrCreationStatus::Error);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn push_to_existing_pr_sends_the_review_after_the_push() {
+    let (mut app, sends) =
+        review_send_harness(pushing_git(), MockGitProviderOperations::new(), Some(42));
+    let mut task = stored_task(&app, "t1");
+
+    assert!(app.transition_to_review(&mut task).unwrap());
+    wait_for_pr_result(&mut app);
+
+    assert_eq!(
+        sends.recv_timeout(SEND_WAIT).unwrap(),
+        "test-project:task-t1"
+    );
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    let task = stored_task(&app, "t1");
+    assert_eq!(task.status, TaskStatus::Review);
+    assert_eq!(task.agent, "codex");
+    assert_eq!(task.pr_number, Some(42));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn failed_push_to_existing_pr_sends_nothing() {
+    let mut git = MockGitOperations::new();
+    git.expect_add_all().returning(|_| Ok(()));
+    git.expect_has_changes().returning(|_| false);
+    git.expect_push()
+        .returning(|_, _, _| Err(anyhow::anyhow!("rejected")));
+    let (mut app, sends) = review_send_harness(git, MockGitProviderOperations::new(), Some(42));
+    let mut task = stored_task(&app, "t1");
+
+    app.transition_to_review(&mut task).unwrap();
+    wait_for_pr_result(&mut app);
+
+    assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
+    assert_eq!(stored_task(&app, "t1").status, TaskStatus::Running);
+    let popup = app.state.pr_status_popup.as_ref().unwrap();
+    assert_eq!(popup.status, PrCreationStatus::Error);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn mcp_move_to_review_sends_and_saves() {
+    let (mut app, sends) = review_send_harness(
+        MockGitOperations::new(),
+        MockGitProviderOperations::new(),
+        None,
+    );
+
+    let req = crate::db::TransitionRequest::new("t1", "move_to_review");
+    app.execute_transition_request(&req).unwrap();
+
+    assert_eq!(
+        sends.recv_timeout(SEND_WAIT).unwrap(),
+        "test-project:task-t1"
+    );
+    let task = stored_task(&app, "t1");
+    assert_eq!(task.status, TaskStatus::Review);
+    assert_eq!(task.agent, "codex");
 }
