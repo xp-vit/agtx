@@ -354,3 +354,43 @@ fn setting_a_value_to_itself_is_not_a_change() {
     ed.set(FieldId::DefaultAgent, current);
     assert!(!ed.dirty);
 }
+
+/// The profile fields offer exactly the profiles the global file defines, and
+/// both write through to their own file's `default_profile`.
+#[test]
+fn profile_fields_offer_the_defined_profiles() {
+    let mut global = GlobalConfig::default();
+    global
+        .profiles
+        .insert("work".to_string(), Default::default());
+    let mut ed = ConfigEditor::open(
+        global,
+        Some(ProjectConfig::default()),
+        &["claude".to_string()],
+        &["agtx".to_string()],
+    );
+    for id in [FieldId::DefaultProfile, FieldId::ProjectDefaultProfile] {
+        let kind = ed
+            .sections
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .find(|f| f.id == id)
+            .unwrap()
+            .kind
+            .clone();
+        let FieldKind::Choice(choices) = kind else {
+            panic!("{id:?} is not a choice")
+        };
+        let values: Vec<&str> = choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["", "work"], "{id:?}");
+    }
+    ed.set(FieldId::DefaultProfile, FieldValue::Text("work".to_string()));
+    ed.set(FieldId::ProjectDefaultProfile, FieldValue::Text("work".to_string()));
+    assert_eq!(ed.global.default_profile.as_deref(), Some("work"));
+    assert_eq!(
+        ed.project.as_ref().unwrap().default_profile.as_deref(),
+        Some("work")
+    );
+    ed.set(FieldId::DefaultProfile, FieldValue::Text(String::new()));
+    assert_eq!(ed.global.default_profile, None);
+}

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Global configuration (stored in ~/.config/agtx/)
@@ -60,6 +61,22 @@ pub struct GlobalConfig {
     /// cloned repository supplies — must never be able to name one.
     #[serde(default)]
     pub voice: VoiceConfig,
+
+    /// Profile a task launches under when neither the task nor its board names
+    /// one. Unset means the agents' own default config homes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile: Option<String>,
+
+    /// Named agent profiles: `[profiles.<name>]` maps an agent name to that
+    /// agent's config home (`claude = "~/.claude-work"`). The directory is handed
+    /// to the agent through its `AgentSpec::profile_env` variable on the task's
+    /// tmux window.
+    ///
+    /// Global only: a profile directory holds the agent's settings — hooks
+    /// included, which run commands — so a project config, which a cloned
+    /// repository supplies, may only *name* a profile defined here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// How dictation records and transcribes. See `crate::voice`.
@@ -145,6 +162,8 @@ impl Default for GlobalConfig {
             auto_trust: false,
             update_check: default_update_check(),
             voice: VoiceConfig::default(),
+            default_profile: None,
+            profiles: BTreeMap::new(),
         }
     }
 }
@@ -361,6 +380,10 @@ pub struct ProjectConfig {
     /// A workspace's repositories, as paths relative to it. Unset means every
     /// direct child directory that is a git repository.
     pub repos: Option<Vec<String>>,
+
+    /// Profile this board's tasks launch under unless a task names its own.
+    /// Only a name: profiles are defined in the global config.
+    pub default_profile: Option<String>,
 }
 
 /// Serialise `value` over the TOML already at `path`, keeping everything agtx
@@ -555,7 +578,7 @@ fn merge_table_named(
 /// Optional keys on `GlobalConfig`. Everything else it writes is required, so
 /// it is always re-emitted and can never need deleting.
 const GLOBAL_MANAGED: ManagedKeys = ManagedKeys {
-    root: &[],
+    root: &["default_profile"],
     nested: &[("agents", &["research", "planning", "running", "review"])],
 };
 
@@ -577,6 +600,7 @@ const PROJECT_MANAGED: ManagedKeys = ManagedKeys {
         "skip_worktree",
         "workspace",
         "repos",
+        "default_profile",
     ],
     nested: &[("agents", &["research", "planning", "running", "review"])],
 };
@@ -695,6 +719,21 @@ pub fn determine_first_run_action(
     FirstRunAction::NewUserPrompt
 }
 
+/// Expand a leading `~` or `$HOME` in a profile directory. tmux sets a
+/// window's environment verbatim, so nothing downstream would expand it.
+/// `None` for a path that is still relative afterwards.
+pub fn expand_home(dir: &str, home: Option<&str>) -> Option<String> {
+    let dir = dir.trim();
+    let expanded = if dir == "~" || dir == "$HOME" {
+        home?.to_string()
+    } else if let Some(rest) = dir.strip_prefix("~/").or_else(|| dir.strip_prefix("$HOME/")) {
+        format!("{}/{}", home?.trim_end_matches('/'), rest)
+    } else {
+        dir.to_string()
+    };
+    Path::new(&expanded).is_absolute().then_some(expanded)
+}
+
 /// Merged configuration (global + project)
 #[derive(Debug, Clone)]
 pub struct MergedConfig {
@@ -720,6 +759,10 @@ pub struct MergedConfig {
     pub update_check: bool,
     /// Global-only, for the reason given on `GlobalConfig::voice`.
     pub voice: VoiceConfig,
+    /// The board's default profile: the project's, else the global one.
+    pub default_profile: Option<String>,
+    /// Global-only, for the reason given on `GlobalConfig::profiles`.
+    pub profiles: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl MergedConfig {
@@ -759,10 +802,81 @@ impl MergedConfig {
             auto_trust: global.auto_trust,
             update_check: global.update_check,
             voice: global.voice.clone(),
+            default_profile: project
+                .default_profile
+                .clone()
+                .or_else(|| global.default_profile.clone())
+                .filter(|name| !name.is_empty()),
+            profiles: global.profiles.clone(),
             branch_prefix: project
                 .branch_prefix
                 .clone()
                 .unwrap_or_else(|| global.worktree.branch_prefix.clone()),
+        }
+    }
+
+    /// Names of the defined profiles, sorted.
+    pub fn profile_names(&self) -> Vec<&str> {
+        self.profiles.keys().map(String::as_str).collect()
+    }
+
+    /// Whether `name` is a defined profile.
+    pub fn has_profile(&self, name: &str) -> bool {
+        self.profiles.contains_key(name)
+    }
+
+    /// The profile a task launches under: its own, else the board's default.
+    /// An empty string counts as unset.
+    pub fn effective_profile<'a>(&'a self, task_profile: Option<&'a str>) -> Option<&'a str> {
+        task_profile
+            .filter(|name| !name.is_empty())
+            .or(self.default_profile.as_deref())
+    }
+
+    /// The environment a window runs under for profile `name`: one
+    /// `(VAR, absolute dir)` per agent the profile names that has a
+    /// `profile_env` variable. Agents agtx knows no variable for are skipped,
+    /// and so is a directory that is not absolute after `~`/`$HOME` expansion
+    /// (it would resolve per worktree).
+    ///
+    /// `None` when no profile by that name is defined — distinct from a
+    /// defined profile that yields nothing, so a caller can warn.
+    pub fn profile_env(&self, name: &str) -> Option<Vec<(String, String)>> {
+        let dirs = self.profiles.get(name)?;
+        let home = std::env::var("HOME").ok();
+        Some(
+            dirs.iter()
+                .filter_map(|(agent, dir)| {
+                    let var = crate::agent::spec::profile_env_var(agent)?;
+                    let path = expand_home(dir, home.as_deref())?;
+                    Some((var.to_string(), path))
+                })
+                .collect(),
+        )
+    }
+
+    /// [`profile_env`](Self::profile_env) for the profile a task resolves to.
+    /// Empty when no profile resolves; `Err(name)` for a name that is not
+    /// defined, so the caller can tell the user rather than launch silently
+    /// under the default account.
+    pub fn task_profile_env(
+        &self,
+        task_profile: Option<&str>,
+    ) -> std::result::Result<Vec<(String, String)>, String> {
+        self.named_profile_env(self.effective_profile(task_profile))
+    }
+
+    /// [`profile_env`](Self::profile_env) for an already-resolved profile name
+    /// (a workspace task resolves through its repository's default, see
+    /// `RepoSettings::effective_profile`). Empty for `None`; `Err(name)` for a
+    /// name that is not defined.
+    pub fn named_profile_env(
+        &self,
+        name: Option<&str>,
+    ) -> std::result::Result<Vec<(String, String)>, String> {
+        match name.filter(|n| !n.is_empty()) {
+            None => Ok(Vec::new()),
+            Some(name) => self.profile_env(name).ok_or_else(|| name.to_string()),
         }
     }
 
@@ -1143,6 +1257,7 @@ mod managed_keys_tests {
             skip_worktree: Some(false),
             workspace: Some(true),
             repos: Some(vec!["svc-a".into()]),
+            default_profile: Some("work".into()),
         };
         let mut doc = toml_edit::ser::to_document(&config).unwrap();
         // The writer expands inline tables before merging, so the guard has to

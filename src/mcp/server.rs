@@ -206,6 +206,11 @@ pub struct CreateTaskParams {
         description = "Workspace boards only: the repository this task runs in (a path or name from list_repos). Required for a task, optional for an epic; must be omitted on a single-repo project."
     )]
     pub repo: Option<String>,
+    /// The agent profile (account) the task launches under.
+    #[schemars(
+        description = "Agent profile (account) the task launches under: a name from get_config's profiles. Omit to follow the repo's (workspace) else the board's default_profile."
+    )]
+    pub profile: Option<String>,
     /// Priority: none, low, medium, high, urgent (or 0-4).
     #[schemars(
         description = "Priority: \"none\" (default), \"low\", \"medium\", \"high\" or \"urgent\" (or 0-4). The board, list_tasks and the dependency graph sort by priority first (urgent on top)."
@@ -259,6 +264,11 @@ pub struct BatchTask {
         description = "Workspace boards only: the repository this task runs in (from list_repos). Overrides the batch-level repo; defaults to the parent epic's repo."
     )]
     pub repo: Option<String>,
+    /// The agent profile (account) the task launches under.
+    #[schemars(
+        description = "Agent profile (account) for this task, from get_config's profiles. Overrides the batch-level profile."
+    )]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -278,6 +288,11 @@ pub struct CreateTasksBatchParams {
         description = "Workspace boards only: the repository for every task in the batch that does not name its own."
     )]
     pub repo: Option<String>,
+    /// The agent profile (account) the task launches under.
+    #[schemars(
+        description = "Agent profile (account) for every task in the batch that does not name its own, from get_config's profiles."
+    )]
+    pub profile: Option<String>,
     /// Project ID (required in global mode — call list_projects first to get IDs).
     #[schemars(
         description = "Project ID. Required in global mode. Call list_projects first to get project IDs."
@@ -319,6 +334,11 @@ pub struct UpdateTaskParams {
         description = "Workspace boards only: the repository this task runs in (from list_repos). An empty string clears it, which only an epic may do. Not once the task has a worktree."
     )]
     pub repo: Option<String>,
+    /// The agent profile (account) the task launches under.
+    #[schemars(
+        description = "Agent profile (account) the task launches under, from get_config's profiles. An empty string clears it (the repo's, else the board's default_profile applies). Not once the task has a session: an agent resumes from its profile's session store."
+    )]
+    pub profile: Option<String>,
     /// Priority: none, low, medium, high, urgent (or 0-4).
     #[schemars(
         description = "Priority: \"none\" (default), \"low\", \"medium\", \"high\" or \"urgent\" (or 0-4). Allowed in any status (other fields are Backlog-only). The board, list_tasks and the dependency graph sort by priority first (urgent on top)."
@@ -414,6 +434,9 @@ struct TaskSummary {
     /// The workspace repository the task runs in.
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
+    /// The agent profile the task names. Absent means the board's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
     /// An epic's derived state: backlog, researching, tracking or done.
     #[serde(skip_serializing_if = "Option::is_none")]
     epic_state: Option<String>,
@@ -488,6 +511,14 @@ struct EffectiveConfig {
     workspace: bool,
     /// A workspace's repositories, as paths relative to it. Empty otherwise.
     repos: Vec<String>,
+    /// The profile a task launches under when it names none: the project's
+    /// `default_profile`, else the global one. Absent means the agents' own
+    /// default config homes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_profile: Option<String>,
+    /// Defined agent profiles (global config only): name → agent → config
+    /// directory. What `profile` on create_task / update_task takes.
+    profiles: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 /// One repository of a workspace, as `list_repos` reports it.
@@ -504,6 +535,10 @@ struct RepoSummary {
     /// Whether the repository's own `.agtx/config.toml` is trusted (its
     /// scripts and `copy_files` run).
     trusted: bool,
+    /// The profile this repository's tasks launch under when they name none:
+    /// its own `default_profile`, else the board's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_profile: Option<String>,
 }
 
 /// The board, plus the one fact that says whether any of it is live.
@@ -603,6 +638,13 @@ struct TaskDetail {
     /// The workspace repository the task runs in.
     #[serde(skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
+    /// The agent profile the task names; absent means the board's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<String>,
+    /// The profile it launches (or launched) under: `profile`, else its
+    /// workspace repository's `default_profile`, else the board's. Absent means the agents' own default homes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective_profile: Option<String>,
     /// An epic's derived state: backlog, researching, tracking or done.
     #[serde(skip_serializing_if = "Option::is_none")]
     epic_state: Option<String>,
@@ -875,6 +917,7 @@ impl AgtxMcpServer {
                     kind: t.kind.as_str().to_string(),
                     parent_id: t.parent_id,
                     repo: t.repo_path,
+                    profile: t.profile,
                     epic_state,
                     children,
                     priority: (t.priority != crate::db::TaskPriority::None)
@@ -1113,6 +1156,45 @@ impl AgtxMcpServer {
         }
     }
 
+    /// The merged config of the board `project_id` resolves to.
+    fn merged_config_for(&self, project_id: Option<&str>) -> Option<crate::config::MergedConfig> {
+        let path = self.resolve_project_path(project_id).ok()?;
+        let global = GlobalConfig::load().unwrap_or_default();
+        let project = ProjectConfig::load(&path).unwrap_or_default();
+        Some(crate::config::MergedConfig::merge(&global, &project))
+    }
+
+    /// The profile `task` launches under: its own, else its workspace
+    /// repository's `default_profile`, else the board's.
+    fn task_effective_profile(&self, project_id: Option<&str>, task: &Task) -> Option<String> {
+        let path = self.resolve_project_path(project_id).ok()?;
+        let merged = self.merged_config_for(project_id)?;
+        // `repo_path` names a repository only on a workspace board.
+        let repo = task
+            .repo_path
+            .as_deref()
+            .filter(|_| crate::workspace::is_workspace(&path));
+        crate::workspace::RepoSettings::load(&path, repo, &merged, false)
+            .effective_profile(task.profile.as_deref())
+    }
+
+    /// Validate a `profile` argument: `Ok(None)` for absent or empty (follow
+    /// the board default), the name when it is defined, else an error naming
+    /// the defined profiles.
+    fn resolve_profile_param(
+        &self,
+        project_id: Option<&str>,
+        given: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let Some(name) = given.map(str::trim).filter(|n| !n.is_empty()) else {
+            return Ok(None);
+        };
+        let config = self
+            .merged_config_for(project_id)
+            .ok_or_else(|| "Error: could not resolve the project's config".to_string())?;
+        validate_profile(&config, name)
+    }
+
     /// Get the default agent and plugin from merged config.
     fn config_defaults_for(&self, project_id: Option<&str>) -> (String, Option<String>) {
         let global = GlobalConfig::load().unwrap_or_default();
@@ -1211,6 +1293,8 @@ impl AgtxMcpServer {
             repos: workspace
                 .map(|w| w.repos.into_iter().map(|r| r.rel).collect())
                 .unwrap_or_default(),
+            default_profile: merged.default_profile,
+            profiles: merged.profiles,
         };
         serde_json::to_string_pretty(&cfg).unwrap_or_else(|e| format!("Error serializing: {}", e))
     }
@@ -1245,6 +1329,7 @@ impl AgtxMcpServer {
                             path: r.rel,
                             base_branch: settings.base_branch,
                             trusted: settings.trusted,
+                            default_profile: settings.default_profile,
                         }
                     })
                     .collect()
@@ -1412,6 +1497,11 @@ impl AgtxMcpServer {
                         kind: t.kind.as_str().to_string(),
                         parent_id: t.parent_id.clone(),
                         repo: t.repo_path.clone(),
+                        effective_profile: self.task_effective_profile(
+                            params.project_id.as_deref(),
+                            &t,
+                        ),
+                        profile: t.profile.clone(),
                         epic_state,
                         progress,
                         children,
@@ -1903,11 +1993,19 @@ impl AgtxMcpServer {
             Err(e) => return e,
         };
 
+        let profile = match self
+            .resolve_profile_param(params.project_id.as_deref(), params.profile.as_deref())
+        {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+
         let mut task = Task::new(&params.title, &default_agent, &project_name);
         task.description = params.description;
         task.kind = kind;
         task.parent_id = parent_id;
         task.repo_path = repo_path;
+        task.profile = profile;
         // An epic always runs the built-in flow.
         task.plugin = if kind == TaskKind::Epic {
             Some(crate::core::actions::EPIC_PLUGIN.to_string())
@@ -2035,6 +2133,16 @@ impl AgtxMcpServer {
             }
         }
 
+        // Each task's profile: its own, else the batch's.
+        let mut profiles: Vec<Option<String>> = Vec::with_capacity(params.tasks.len());
+        for (i, batch_task) in params.tasks.iter().enumerate() {
+            let given = batch_task.profile.as_deref().or(params.profile.as_deref());
+            match self.resolve_profile_param(params.project_id.as_deref(), given) {
+                Ok(p) => profiles.push(p),
+                Err(e) => return format!("task[{}] '{}': {}", i, batch_task.title, e),
+            }
+        }
+
         let (default_agent, default_plugin) =
             self.config_defaults_for(params.project_id.as_deref());
         let project_name = self.project_name_for(params.project_id.as_deref());
@@ -2050,6 +2158,7 @@ impl AgtxMcpServer {
             }
             task.priority = priorities[i];
             task.repo_path = repo_path;
+            task.profile = profiles[i].clone();
             task.description = batch_task.description.clone();
             task.plugin = batch_task.plugin.clone().or_else(|| default_plugin.clone());
             task.base_branch = batch_task.base_branch.clone();
@@ -2128,7 +2237,8 @@ impl AgtxMcpServer {
             || params.referenced_tasks.is_some()
             || params.base_branch.is_some()
             || params.parent_id.is_some()
-            || params.repo.is_some();
+            || params.repo.is_some()
+            || params.profile.is_some();
 
         if task.status != TaskStatus::Backlog {
             // Priority is ordering, not content: it may change in any column.
@@ -2221,6 +2331,21 @@ impl AgtxMcpServer {
                 Err(e) => return e,
             }
             updated_fields.push("repo".to_string());
+        }
+        if let Some(profile) = params.profile {
+            // An agent resumes from its profile's session store: a session
+            // started under one profile cannot move to another.
+            if task.session_name.is_some() {
+                return format!(
+                    "Error: task '{}' already has a session; its profile can no longer change",
+                    task.title
+                );
+            }
+            match self.resolve_profile_param(params.project_id.as_deref(), Some(&profile)) {
+                Ok(p) => task.profile = p,
+                Err(e) => return e,
+            }
+            updated_fields.push("profile".to_string());
         }
 
         if updated_fields.is_empty() {
@@ -2415,6 +2540,27 @@ fn filtered_stdio() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
     });
 
     (rmcp_reader, rmcp_writer)
+}
+
+/// `Ok(Some(name))` when `name` is a profile defined in `config`, else an
+/// error naming the defined ones.
+fn validate_profile(
+    config: &crate::config::MergedConfig,
+    name: &str,
+) -> Result<Option<String>, String> {
+    if config.has_profile(name) {
+        return Ok(Some(name.to_string()));
+    }
+    let defined = config.profile_names();
+    Err(format!(
+        "Error: unknown profile '{}'. Defined profiles: {} (add [profiles.<name>] to the global config)",
+        name,
+        if defined.is_empty() {
+            "none".to_string()
+        } else {
+            defined.join(", ")
+        }
+    ))
 }
 
 #[cfg(test)]
@@ -2652,5 +2798,72 @@ mod epic_tests {
         })));
         assert!(out.starts_with("Error"), "{out}");
         assert_eq!(db.get_task(&base_id).unwrap().unwrap().title, "Base");
+    }
+
+    #[test]
+    fn validate_profile_accepts_defined_names_only() {
+        let global: GlobalConfig =
+            toml::from_str("[profiles.work]\nclaude = \"/c\"\n[profiles.home]\nclaude = \"/h\"\n")
+                .unwrap();
+        let config = crate::config::MergedConfig::merge(&global, &ProjectConfig::default());
+        assert_eq!(validate_profile(&config, "work"), Ok(Some("work".to_string())));
+        let err = validate_profile(&config, "nope").unwrap_err();
+        assert!(err.contains("home, work"), "{err}");
+        let none = crate::config::MergedConfig::merge(
+            &GlobalConfig::default(),
+            &ProjectConfig::default(),
+        );
+        assert!(validate_profile(&none, "work").unwrap_err().contains("none"));
+    }
+
+    /// The tool-level rules that hold whatever the global config defines: an
+    /// unknown name is refused everywhere, an empty one clears, and a task with
+    /// a session cannot change profile.
+    #[test]
+    fn profile_through_the_tools() {
+        let _data = crate::test_support::redirect_data_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        let server = AgtxMcpServer::new(ServerMode::Project(root.clone()));
+        let db = Database::open_project(&root).unwrap();
+        let unknown = "agtx-test-no-such-profile";
+
+        let out = server.create_task(params(serde_json::json!({
+            "title": "t", "profile": unknown
+        })));
+        assert!(out.contains("unknown profile"), "{out}");
+        let out = server.create_tasks_batch(params(serde_json::json!({
+            "profile": unknown, "tasks": [{ "title": "b" }]
+        })));
+        assert!(out.contains("task[0]") && out.contains("unknown profile"), "{out}");
+
+        let out = server.create_task(params(serde_json::json!({ "title": "t", "profile": "" })));
+        assert!(!out.starts_with("Error"), "{out}");
+        let task = db
+            .get_all_tasks()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.title == "t")
+            .unwrap();
+        assert_eq!(task.profile, None);
+
+        let out = server.update_task(params(serde_json::json!({
+            "task_id": task.id, "profile": unknown
+        })));
+        assert!(out.contains("unknown profile"), "{out}");
+
+        let mut started = task.clone();
+        started.session_name = Some("proj:task-t".to_string());
+        db.update_task(&started).unwrap();
+        let out = server.update_task(params(serde_json::json!({
+            "task_id": task.id, "profile": ""
+        })));
+        assert!(out.contains("can no longer change"), "{out}");
     }
 }

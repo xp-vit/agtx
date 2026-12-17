@@ -215,6 +215,9 @@ impl Database {
         let _ = self
             .conn
             .execute("ALTER TABLE tasks ADD COLUMN base_agent TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE tasks ADD COLUMN profile TEXT", []);
         let _ = self.conn.execute(
             "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'",
             [],
@@ -494,7 +497,8 @@ impl Database {
                 base_agent = ?18,
                 kind = ?19,
                 parent_id = ?20,
-                repo_path = ?21
+                repo_path = ?21,
+                profile = ?22
             WHERE id = ?1
             "#,
             params![
@@ -519,6 +523,7 @@ impl Database {
                 task.kind.as_str(),
                 task.parent_id,
                 task.repo_path,
+                task.profile,
             ],
         )?;
         Ok(())
@@ -599,6 +604,7 @@ impl Database {
                 .unwrap_or(TaskStatus::Backlog),
             agent: row.get("agent")?,
             base_agent: row.get("base_agent").ok().flatten(),
+            profile: row.get("profile").ok().flatten(),
             project_id: row.get("project_id")?,
             session_name: row.get("session_name")?,
             worktree_path: row.get("worktree_path")?,
@@ -1370,8 +1376,8 @@ impl Database {
 fn insert_task(conn: &Connection, task: &Task) -> rusqlite::Result<usize> {
     conn.execute(
         r#"
-        INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path, priority, position, archived_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+        INSERT INTO tasks (id, title, description, status, agent, project_id, session_name, worktree_path, branch_name, pr_number, pr_url, plugin, cycle, referenced_tasks, escalation_note, base_branch, created_at, updated_at, phase_entered_at, base_agent, kind, parent_id, repo_path, priority, position, archived_at, profile)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
         "#,
         params![
             task.id,
@@ -1400,6 +1406,7 @@ fn insert_task(conn: &Connection, task: &Task) -> rusqlite::Result<usize> {
             task.priority.as_i64(),
             task.position,
             task.archived_at.map(|t| t.to_rfc3339()),
+            task.profile,
         ],
     )
 }

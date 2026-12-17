@@ -17,8 +17,11 @@ use super::{Agent, McpConfigKind};
 #[cfg_attr(feature = "test-mocks", automock)]
 pub trait AgentOperations: Send + Sync {
     /// Generate text using the agent's print/non-interactive mode
-    /// Used for tasks like generating PR descriptions
-    fn generate_text(&self, working_dir: &Path, prompt: &str) -> Result<String>;
+    /// Used for tasks like generating PR descriptions. `env` is added to the
+    /// child's environment — the task's agent profile, so the headless run
+    /// uses the same account as the task's window.
+    fn generate_text(&self, working_dir: &Path, prompt: &str, env: &[(String, String)])
+        -> Result<String>;
 
     /// Get the co-author string for git commits
     /// e.g., "Claude <noreply@anthropic.com>"
@@ -63,12 +66,18 @@ impl CodingAgent {
 }
 
 impl AgentOperations for CodingAgent {
-    fn generate_text(&self, working_dir: &Path, prompt: &str) -> Result<String> {
+    fn generate_text(
+        &self,
+        working_dir: &Path,
+        prompt: &str,
+        env: &[(String, String)],
+    ) -> Result<String> {
         let (cmd, args) = self.agent.headless_invocation(prompt);
 
         let output = std::process::Command::new(cmd)
             .current_dir(working_dir)
             .args(&args)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .output()?;
 
         if !output.status.success() {

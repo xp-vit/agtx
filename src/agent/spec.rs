@@ -274,6 +274,12 @@ pub struct AgentSpec {
     pub resume: ResumeArgs,
     /// Flags for the one-shot print invocation used to generate PR descriptions.
     pub headless_args: &'static [&'static str],
+    /// Environment variable that points this agent at an alternative config
+    /// home — its account, settings and session store — or `None` when agtx
+    /// knows no such variable. An agtx *profile* (`[profiles.<name>]` in the
+    /// global config) names one directory per agent; this is the variable
+    /// that directory is handed through, on the task's tmux window.
+    pub profile_env: Option<&'static str>,
 
     // ── skills & commands ────────────────────────────────────────────────
     /// `(base_dir, namespace_subdir)` relative to the worktree, or `None` for an
@@ -364,6 +370,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         launch_prompt_verified: true,
         resume: ResumeArgs::Append(&["--continue"]),
         headless_args: &["--print"],
+        profile_env: Some("CLAUDE_CONFIG_DIR"),
         skill_dir: Some((".claude/commands", "agtx")),
         skill_layout: SkillLayout::CommandFile,
         skill_scan_dir: Some(".claude/commands"),
@@ -457,6 +464,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         // `codex resume` is its own subcommand and rejects the launch flags.
         resume: ResumeArgs::Replace(&["resume", "--last"]),
         headless_args: &["exec", "--sandbox", "workspace-write"],
+        profile_env: Some("CODEX_HOME"),
         skill_dir: Some((".codex/skills", "")),
         skill_layout: SkillLayout::SkillDir,
         skill_scan_dir: Some(".codex/skills"),
@@ -549,6 +557,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         launch_prompt_verified: false,
         resume: ResumeArgs::Append(&["--continue"]),
         headless_args: &["-p"],
+        profile_env: None,
         skill_dir: Some((".github/agents", "agtx")),
         skill_layout: SkillLayout::CommandFile,
         skill_scan_dir: Some(".github/agents"),
@@ -597,6 +606,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         launch_prompt_verified: true,
         resume: ResumeArgs::Append(&["--resume"]),
         headless_args: &["-p"],
+        profile_env: None,
         skill_dir: Some((".gemini/commands", "agtx")),
         skill_layout: SkillLayout::GeminiToml,
         skill_scan_dir: Some(".gemini/commands"),
@@ -647,6 +657,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         launch_prompt_verified: true,
         resume: ResumeArgs::Append(&["--continue"]),
         headless_args: &[],
+        profile_env: None,
         skill_dir: Some((".opencode/command", "")),
         skill_layout: SkillLayout::OpenCodeFlat,
         // Deliberately not `.opencode/command`: agtx deploys into the worktree
@@ -691,6 +702,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         launch_prompt_verified: true,
         resume: ResumeArgs::Append(&["--continue"]),
         headless_args: &["--print", "--yolo"],
+        profile_env: None,
         skill_dir: Some((".cursor/skills", "")),
         skill_layout: SkillLayout::SkillDir,
         skill_scan_dir: Some(".cursor/skills"),
@@ -747,6 +759,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         launch_prompt_verified: true,
         resume: ResumeArgs::Append(&["--continue"]),
         headless_args: &["-p"],
+        profile_env: None,
         skill_dir: Some((".grok/skills", "")),
         skill_layout: SkillLayout::SkillDir,
         skill_scan_dir: Some(".grok/skills"),
@@ -792,6 +805,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         launch_prompt_verified: true,
         resume: ResumeArgs::Append(&["--continue"]),
         headless_args: &["-p"],
+        profile_env: None,
         // Antigravity reads workspace skills from the vendor-neutral `.agents/`
         // tree, not from an agent-specific dotdir.
         skill_dir: Some((".agents/skills", "")),
@@ -872,6 +886,7 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
         // `--no-approve` for the headless lane: a one-shot PR description has no
         // need of the repo's own skills or extensions, so it declines them.
         headless_args: &["--no-approve", "-p"],
+        profile_env: None,
         // Project skills live in `.pi/skills/<name>/SKILL.md`, loaded only once
         // the project is trusted — which is what `--approve` above buys.
         skill_dir: Some((".pi/skills", "")),
@@ -916,6 +931,12 @@ pub const AGENT_SPECS: &[AgentSpec] = &[
     // aider  — "AI pair programming in your terminal", Aider <noreply@aider.chat>
     // cline  — "AI coding assistant for VS Code",      Cline <noreply@cline.bot>
 ];
+
+/// The environment variable that selects `agent`'s config home, when agtx
+/// knows one (see [`AgentSpec::profile_env`]).
+pub fn profile_env_var(agent: &str) -> Option<&'static str> {
+    spec(agent).and_then(|s| s.profile_env)
+}
 
 /// Look up an agent's spec by name. `None` for agents agtx has not been taught,
 /// which fall back to generic behaviour throughout.
