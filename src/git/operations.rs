@@ -71,6 +71,10 @@ pub trait GitOperations: Send + Sync {
     /// Push branch to origin
     fn push(&self, worktree_path: &Path, branch: &str, set_upstream: bool) -> Result<()>;
 
+    /// Commits on HEAD that `base` lacks (`git rev-list --count base..HEAD`).
+    /// Err when `base` cannot be resolved or is not a safe revision.
+    fn commits_ahead(&self, worktree_path: &Path, base: &str) -> Result<usize>;
+
     /// Fetch from origin and check if the feature branch has merge conflicts with the default branch.
     /// Uses `git merge-tree --write-tree` (Git 2.38+) which does NOT modify the working tree.
     /// Returns Ok(true) if conflicts exist, Ok(false) if clean merge.
@@ -327,6 +331,13 @@ impl GitOperations for RealGitOps {
             }
         }
         Ok(())
+    }
+
+    fn commits_ahead(&self, worktree_path: &Path, base: &str) -> Result<usize> {
+        if !is_safe_rev(base) {
+            anyhow::bail!("Refusing to count commits against base '{base}'");
+        }
+        super::commits_ahead(worktree_path, base, "HEAD")
     }
 
     fn push(&self, worktree_path: &Path, branch: &str, set_upstream: bool) -> Result<()> {
