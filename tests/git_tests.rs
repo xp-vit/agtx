@@ -1431,3 +1431,72 @@ fn test_pr_context_is_taken_against_the_merge_base() {
     }
     assert!(!p.join("pwned").exists());
 }
+
+// =============================================================================
+// base_branch_name — the branch a stored base revision stands for
+// =============================================================================
+
+/// A repo with the given remotes. A remote need not be reachable: only its
+/// name matters to `base_branch_name`.
+fn repo_with_remotes(remotes: &[&str]) -> TempDir {
+    let repo = setup_git_repo();
+    for r in remotes {
+        git_in(repo.path(), &["remote", "add", r, "https://example.invalid/r.git"]);
+    }
+    repo
+}
+
+#[test]
+fn base_branch_name_drops_the_remote_of_a_remote_tracking_base() {
+    let repo = repo_with_remotes(&["origin"]);
+    let p = repo.path();
+    assert_eq!(git::base_branch_name(p, "origin/main"), "main");
+    assert_eq!(git::base_branch_name(p, " origin/main "), "main");
+    assert_eq!(git::base_branch_name(p, "origin/feature/x"), "feature/x");
+    assert_eq!(git::base_branch_name(p, "refs/remotes/origin/main"), "main");
+    assert_eq!(git::base_branch_name(p, "remotes/origin/main"), "main");
+    assert_eq!(git::base_branch_name(p, "refs/heads/main"), "main");
+}
+
+#[test]
+fn base_branch_name_keeps_plain_branch_names_with_slashes() {
+    let repo = repo_with_remotes(&["origin"]);
+    let p = repo.path();
+    assert_eq!(git::base_branch_name(p, "main"), "main");
+    assert_eq!(git::base_branch_name(p, "task/x"), "task/x");
+    assert_eq!(git::base_branch_name(p, "phase-7/x"), "phase-7/x");
+    // The remote alone is not a branch.
+    assert_eq!(git::base_branch_name(p, "origin/"), "origin/");
+}
+
+#[test]
+fn base_branch_name_only_strips_a_real_remote() {
+    let repo = repo_with_remotes(&[]);
+    assert_eq!(git::base_branch_name(repo.path(), "origin/main"), "origin/main");
+}
+
+#[test]
+fn base_branch_name_handles_other_and_overlapping_remotes() {
+    let repo = repo_with_remotes(&["upstream", "up"]);
+    let p = repo.path();
+    // `git remote add` refuses a name nested under another remote, but one
+    // written to the config directly is still listed by `git remote`.
+    git_in(p, &["config", "remote.up/stream.url", "https://example.invalid/r.git"]);
+    assert!(git_in(p, &["remote"]).lines().any(|r| r == "up/stream"));
+    assert_eq!(git::base_branch_name(p, "upstream/dev"), "dev");
+    assert_eq!(git::base_branch_name(p, "up/stream/main"), "main");
+    assert_eq!(git::base_branch_name(p, "up/main"), "main");
+}
+
+#[test]
+fn base_branch_name_prefers_a_local_branch_that_looks_remote() {
+    let repo = repo_with_remotes(&["origin"]);
+    git_in(repo.path(), &["branch", "origin/x"]);
+    assert_eq!(git::base_branch_name(repo.path(), "origin/x"), "origin/x");
+}
+
+#[test]
+fn base_branch_name_returns_the_input_when_git_cannot_answer() {
+    let missing = std::path::Path::new("/nonexistent/agtx/base-branch-name");
+    assert_eq!(git::base_branch_name(missing, "origin/main"), "origin/main");
+}

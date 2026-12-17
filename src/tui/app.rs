@@ -6025,16 +6025,24 @@ impl App {
     /// `main`. Resolved against the task's repository, which in a workspace is
     /// not the board root.
     fn pr_base_branch(&self, task: &Task) -> String {
+        if let Some(b) = self.configured_base(task) {
+            return b;
+        }
+        git::detect_main_branch(&self.task_repo_root(task)).unwrap_or_else(|_| "main".to_string())
+    }
+
+    /// The base a task's settings name: the task's recorded base, else its
+    /// repository's configured one. `None` when neither is set — detection is a
+    /// local guess, so a PR then targets the remote's default branch instead.
+    fn configured_base(&self, task: &Task) -> Option<String> {
         if let Some(b) = task.base_branch.as_deref().map(str::trim) {
             if !b.is_empty() {
-                return b.to_string();
+                return Some(b.to_string());
             }
         }
         let settings = self.repo_settings(task);
-        if !settings.base_branch.trim().is_empty() {
-            return settings.base_branch.trim().to_string();
-        }
-        git::detect_main_branch(&self.task_repo_root(task)).unwrap_or_else(|_| "main".to_string())
+        let b = settings.base_branch.trim();
+        (!b.is_empty()).then(|| b.to_string())
     }
 
     fn move_running_to_review_without_pr(&mut self, task_id: &str) -> Result<()> {
@@ -6134,6 +6142,7 @@ impl App {
                 let task_clone = task.clone();
                 let project_path_clone = project_path.clone();
                 let repo_root = self.task_repo_root(&task);
+                let base = self.configured_base(&task);
                 let pr_title_clone = pr_title.to_string();
                 let pr_body_clone = pr_body.to_string();
                 let git_ops = Arc::clone(&self.state.git_ops);
@@ -6152,6 +6161,7 @@ impl App {
                     let result = create_pr_with_content(
                         &task_clone,
                         &repo_root,
+                        base.as_deref(),
                         &pr_title_clone,
                         &pr_body_clone,
                         git_ops.as_ref(),
@@ -11023,10 +11033,27 @@ impl App {
         // the board root.
         let repo_root = self.task_repo_root(task);
         let project_path = repo_root.as_path();
-        let base = match task.base_branch.as_deref() {
+        // The recorded base is a revision (`origin/main` is a fine thing to cut
+        // a worktree from); the merge lands on a branch, which is a name.
+        let base_rev = match task.base_branch.as_deref() {
             Some(b) if !b.trim().is_empty() => b.trim().to_string(),
             _ => crate::git::detect_main_branch(project_path)?,
         };
+        let base = crate::git::base_branch_name(project_path, &base_rev);
+        let nothing_to_merge = || {
+            anyhow::anyhow!(
+                "Branch '{branch}' has no commits — nothing to merge into '{base}', \
+                 and the task stays in Review. If the agent wrote files, they are \
+                 uncommitted in the worktree and would be destroyed by Done: tell it \
+                 to commit, then retry."
+            )
+        };
+        // Measured against the revision the branch was cut from: a local base
+        // that is behind it would otherwise count the upstream commits the
+        // branch inherited as the task's own, and an empty branch would merge.
+        if base != base_rev && crate::git::commits_ahead(project_path, &base_rev, &branch)? == 0 {
+            return Err(nothing_to_merge());
+        }
 
         let message = format!("Merge task '{}' ({})", task.title, branch);
         match crate::git::merge_task_branch(project_path, &base, &branch, &message)? {
@@ -11034,14 +11061,7 @@ impl App {
                 tracing::info!(task_id = %task.id, %branch, %base, "Merged task branch");
                 self.force_move_to_done(&task.id)
             }
-            crate::git::MergeOutcome::NothingToMerge => {
-                anyhow::bail!(
-                    "Branch '{branch}' has no commits — nothing to merge into '{base}', \
-                     and the task stays in Review. If the agent wrote files, they are \
-                     uncommitted in the worktree and would be destroyed by Done: tell it \
-                     to commit, then retry."
-                );
-            }
+            crate::git::MergeOutcome::NothingToMerge => Err(nothing_to_merge()),
             crate::git::MergeOutcome::Conflicts(files) => {
                 self.send_to_conflict_resolution(task, &base, &files)?;
                 let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();

@@ -472,6 +472,7 @@ fn test_create_pr_with_content_success() {
     let result = create_pr_with_content(
         &task,
         Path::new("/project"),
+        None,
         "Test PR",
         "Test body",
         &mock_git,
@@ -538,6 +539,7 @@ fn test_create_pr_with_content_no_changes() {
     let result = create_pr_with_content(
         &task,
         Path::new("/project"),
+        None,
         "PR Title",
         "PR Body",
         &mock_git,
@@ -603,6 +605,7 @@ fn test_create_pr_with_content_push_failure() {
     let result = create_pr_with_content(
         &task,
         Path::new("/project"),
+        None,
         "PR",
         "Body",
         &mock_git,
@@ -21023,4 +21026,254 @@ fn a_narrow_column_drops_the_breakdown_but_keeps_the_count() {
     let has_full = headers.contains("?1 \u{25b6}1");
     let has_none = !headers.contains("?1");
     assert!(has_full || has_none, "{headers:?}");
+}
+
+// =============================================================================
+// PR base and merge base: a stored `origin/main` is a revision, GitHub and the
+// project checkout want the branch name `main`
+// =============================================================================
+
+/// A task's PR base is handed to `gh pr create --base`, which wants a branch
+/// name: `origin/main` there fails with "Base ref must be a branch".
+#[cfg(feature = "test-mocks")]
+fn pr_base_passed_for(base: Option<&str>) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_at(dir.path());
+    std::process::Command::new("git")
+        .current_dir(dir.path())
+        .args(["remote", "add", "origin", "https://example.invalid/r.git"])
+        .output()
+        .unwrap();
+
+    let mut mock_git = MockGitOperations::new();
+    mock_git.expect_add_all().returning(|_| Ok(()));
+    mock_git.expect_has_changes().returning(|_| false);
+    mock_git.expect_push().returning(|_, _, _| Ok(()));
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let seen_in = Arc::clone(&seen);
+    let mut mock_provider = MockGitProviderOperations::new();
+    mock_provider
+        .expect_create_pr()
+        .times(1)
+        .returning(move |_, _, _, _, base| {
+            *seen_in.lock().unwrap() = Some(base);
+            Ok((1, "https://github.com/pr/1".to_string()))
+        });
+
+    let mut task = Task::new("Feature", "claude", "p1");
+    task.branch_name = Some("task/feature".to_string());
+    task.worktree_path = Some(dir.path().to_string_lossy().to_string());
+    create_pr_with_content(
+        &task,
+        dir.path(),
+        base,
+        "T",
+        "B",
+        &mock_git,
+        &mock_provider,
+        &MockAgentOperations::new(),
+    )
+    .unwrap();
+    let passed = seen.lock().unwrap().take();
+    passed.expect("create_pr was called")
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_remote_tracking_pr_base_is_passed_as_a_branch_name() {
+    assert_eq!(pr_base_passed_for(Some("origin/main")), Some("main".to_string()));
+    assert_eq!(pr_base_passed_for(Some("main")), Some("main".to_string()));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_missing_or_blank_pr_base_leaves_the_choice_to_gh() {
+    assert_eq!(pr_base_passed_for(None), None);
+    assert_eq!(pr_base_passed_for(Some("  ")), None);
+}
+
+/// Ctrl+s in the PR popup with `config_base` configured and the task carrying
+/// `task_base`: the base `create_pr` really receives, on the background thread.
+#[cfg(feature = "test-mocks")]
+fn pr_base_through_ctrl_s(config_base: &str, task_base: Option<&str>) -> Option<String> {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_at(dir.path());
+
+    let mut mock_git = MockGitOperations::new();
+    mock_git.expect_add_all().returning(|_| Ok(()));
+    mock_git.expect_has_changes().returning(|_| false);
+    mock_git.expect_push().returning(|_, _, _| Ok(()));
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let seen_in = Arc::clone(&seen);
+    let mut mock_provider = MockGitProviderOperations::new();
+    mock_provider
+        .expect_create_pr()
+        .returning(move |_, _, _, _, base| {
+            *seen_in.lock().unwrap() = Some(base);
+            Ok((1, "https://github.com/pr/1".to_string()))
+        });
+    let mut mock_registry = MockAgentRegistry::new();
+    let ops: Arc<dyn AgentOperations> = Arc::new(MockAgentOperations::new());
+    mock_registry
+        .expect_get()
+        .returning(move |_| Arc::clone(&ops));
+
+    let mut app = App::new_for_test(
+        Some(dir.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(mock_git),
+        Arc::new(mock_provider),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+    app.state.config.base_branch = config_base.to_string();
+
+    let mut task = Task::new("Feature", "claude", "p1");
+    task.status = TaskStatus::Running;
+    task.branch_name = Some("task/feature".to_string());
+    task.base_branch = task_base.map(str::to_string);
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+
+    app.state.pr_confirm_popup = Some(PrConfirmPopup {
+        task_id: task.id.clone(),
+        pr_title: "T".to_string(),
+        pr_body: "B".to_string(),
+        editing_title: false,
+        generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
+    });
+    app.handle_pr_confirm_key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('s'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+
+    let rx = app.state.pr_creation_rx.take().expect("PR creation started");
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("PR creation finished")
+        .expect("PR creation succeeded");
+    let passed = seen.lock().unwrap().take();
+    passed.expect("create_pr was called")
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_pr_for_a_task_with_no_base_targets_the_configured_base() {
+    assert_eq!(pr_base_through_ctrl_s("dev", None), Some("dev".to_string()));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_tasks_own_pr_base_wins_over_the_configured_one() {
+    assert_eq!(
+        pr_base_through_ctrl_s("dev", Some("task/parent")),
+        Some("task/parent".to_string())
+    );
+}
+
+/// A repo on `main` whose `origin` remote-tracking ref is `origin/main`.
+#[cfg(feature = "test-mocks")]
+fn repo_tracking_origin_main(dir: &std::path::Path) -> impl Fn(&[&str]) + '_ {
+    init_repo_at(dir);
+    let git = move |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["remote", "add", "origin", "https://example.invalid/r.git"]);
+    git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    git
+}
+
+#[cfg(feature = "test-mocks")]
+fn stored_task(app: &App, id: &str) -> Task {
+    app.state.db.as_ref().unwrap().get_task(id).unwrap().unwrap()
+}
+
+#[cfg(feature = "test-mocks")]
+fn branch_tip(dir: &std::path::Path, rev: &str) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `merge_task_branch` compares the base with the checkout's branch name, so
+/// a base recorded as `origin/main` must be turned into `main` first, or the
+/// merge is refused forever.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn merging_a_task_based_on_origin_main_lands_on_main() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let git = repo_tracking_origin_main(dir.path());
+    git(&["checkout", "-q", "-b", "task/thing", "origin/main"]);
+    std::fs::write(dir.path().join("feature.txt"), "work\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "task work"]);
+    git(&["checkout", "-q", "main"]);
+
+    let mut app = make_test_app_with_dirty_worktree(dir.path(), false);
+    let mut task = Task::new("the thing", "claude", "p1");
+    task.status = TaskStatus::Review;
+    task.branch_name = Some("task/thing".to_string());
+    task.base_branch = Some("origin/main".to_string());
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+
+    let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
+    app.execute_transition_request(&req).unwrap();
+
+    assert_eq!(stored_task(&app, &task.id).status, TaskStatus::Done);
+    assert!(dir.path().join("feature.txt").exists(), "merged into main");
+}
+
+/// Local `main` behind `origin/main`, and a branch cut from `origin/main` with
+/// nothing of its own: measured against local `main` it looks one commit ahead,
+/// and would "merge" the upstream commit and reach Done with no work landed.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_empty_branch_on_a_newer_origin_main_is_not_merged() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let git = repo_tracking_origin_main(dir.path());
+    std::fs::write(dir.path().join("upstream.txt"), "pushed by someone\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "upstream work"]);
+    git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    git(&["branch", "task/empty", "origin/main"]);
+    let main_before = branch_tip(dir.path(), "main");
+
+    let mut app = make_test_app_with_dirty_worktree(dir.path(), false);
+    let mut task = Task::new("produced nothing", "claude", "p1");
+    task.status = TaskStatus::Review;
+    task.branch_name = Some("task/empty".to_string());
+    task.base_branch = Some("origin/main".to_string());
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+
+    let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
+    let err = app
+        .execute_transition_request(&req)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("no commits"), "{err}");
+    assert!(err.contains("'main'"), "names the branch, not the ref: {err}");
+    assert_eq!(stored_task(&app, &task.id).status, TaskStatus::Review);
+    assert_eq!(branch_tip(dir.path(), "main"), main_before, "main untouched");
 }
