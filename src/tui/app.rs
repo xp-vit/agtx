@@ -1217,6 +1217,9 @@ struct TrustConfirmPopup {
 struct ReviewConfirmPopup {
     task_id: String,
     task_title: String,
+    /// The base the branch has no commits ahead of, when the worktree holds
+    /// nothing a PR could carry. Then only "move without a PR" is offered.
+    nothing_to_pr: Option<String>,
 }
 
 /// State for plugin selection popup
@@ -3317,10 +3320,16 @@ impl App {
                 horizontal: 2,
                 vertical: 2,
             });
-            let text = format!(
-                "Moving task to Review:\n\n\"{}\"\n\nDo you want to create a Pull Request?\n\n[y] Yes, create PR    [n] No, just move    [Esc] Cancel",
-                popup.task_title
-            );
+            let text = match &popup.nothing_to_pr {
+                Some(base) => format!(
+                    "Moving task to Review:\n\n\"{}\"\n\nNo commits ahead of {base}: there is nothing to open a Pull Request for.\n\n[n] Move to Review    [Esc] Cancel",
+                    popup.task_title
+                ),
+                None => format!(
+                    "Moving task to Review:\n\n\"{}\"\n\nDo you want to create a Pull Request?\n\n[y] Yes, create PR    [n] No, just move    [Esc] Cancel",
+                    popup.task_title
+                ),
+            };
             let content = Paragraph::new(text)
                 .style(Style::default().fg(Color::White))
                 .alignment(ratatui::layout::Alignment::Center)
@@ -5163,7 +5172,7 @@ impl App {
     fn handle_review_confirm_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
         if let Some(popup) = self.state.review_confirm_popup.clone() {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                KeyCode::Char('y') | KeyCode::Char('Y') if popup.nothing_to_pr.is_none() => {
                     // Yes - create PR and move to review
                     self.state.review_confirm_popup = None;
                     self.move_running_to_review_with_pr(&popup.task_id)?;
@@ -9237,10 +9246,20 @@ impl App {
             return Ok(true);
         }
 
-        // No PR yet — show confirmation popup
+        // No PR yet — show confirmation popup. A branch with nothing to carry
+        // is told so here, before an agent writes a description for nothing.
+        let nothing_to_pr = match (&task.worktree_path, &task.branch_name) {
+            (Some(wt), Some(_)) => nothing_to_pr(
+                &*self.state.git_ops,
+                Path::new(wt),
+                self.configured_base(task).as_deref(),
+            ),
+            _ => None,
+        };
         self.state.review_confirm_popup = Some(ReviewConfirmPopup {
             task_id: task.id.clone(),
             task_title: task.title.clone(),
+            nothing_to_pr,
         });
         Ok(true)
     }

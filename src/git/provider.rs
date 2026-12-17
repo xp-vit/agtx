@@ -94,7 +94,7 @@ impl GitProviderOperations for RealGitHubOps {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("Failed to create PR: {}", stderr);
+            anyhow::bail!("gh pr create failed: {}", stderr.trim());
         }
 
         let pr_url = String::from_utf8_lossy(&output.stdout).trim().to_string();

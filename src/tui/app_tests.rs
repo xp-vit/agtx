@@ -446,6 +446,7 @@ fn test_create_pr_with_content_success() {
         .returning(|_, _| Ok(()));
 
     // Expect: push with upstream
+    mock_git.expect_commits_ahead().returning(|_, _| Ok(1));
     mock_git
         .expect_push()
         .withf(|path: &Path, branch: &str, set_upstream: &bool| {
@@ -536,6 +537,7 @@ fn test_create_pr_with_content_no_changes() {
 
     // commit should NOT be called (no expectation set)
 
+    mock_git.expect_commits_ahead().returning(|_, _| Ok(1));
     mock_git.expect_push().returning(|_, _, _| Ok(()));
 
     mock_git_provider
@@ -605,6 +607,7 @@ fn test_create_pr_with_content_push_failure() {
         .return_const("Claude <claude@anthropic.com>".to_string());
 
     // Push fails
+    mock_git.expect_commits_ahead().returning(|_, _| Ok(1));
     mock_git
         .expect_push()
         .returning(|_, _, _| Err(anyhow::anyhow!("Permission denied")));
@@ -9759,6 +9762,7 @@ fn test_handle_review_confirm_y_starts_pr_generation() {
     app.state.review_confirm_popup = Some(ReviewConfirmPopup {
         task_id: "t1".to_string(),
         task_title: "My feature".to_string(),
+        nothing_to_pr: None,
     });
 
     let key =
@@ -9904,6 +9908,7 @@ fn test_handle_review_confirm_n_moves_without_pr() {
     app.state.review_confirm_popup = Some(ReviewConfirmPopup {
         task_id: "t1".to_string(),
         task_title: "My feature".to_string(),
+        nothing_to_pr: None,
     });
 
     let key =
@@ -9931,6 +9936,7 @@ fn test_handle_review_confirm_esc_cancels() {
     app.state.review_confirm_popup = Some(ReviewConfirmPopup {
         task_id: "t1".to_string(),
         task_title: "Some task".to_string(),
+        nothing_to_pr: None,
     });
 
     let key = crossterm::event::KeyEvent::new(KeyCode::Esc, crossterm::event::KeyModifiers::NONE);
@@ -21295,6 +21301,7 @@ fn pr_base_passed_for(base: Option<&str>) -> Option<String> {
     let mut mock_git = MockGitOperations::new();
     mock_git.expect_add_all().returning(|_| Ok(()));
     mock_git.expect_has_changes().returning(|_| false);
+    mock_git.expect_commits_ahead().returning(|_, _| Ok(1));
     mock_git.expect_push().returning(|_, _, _| Ok(()));
     let seen = Arc::new(std::sync::Mutex::new(None));
     let seen_in = Arc::clone(&seen);
@@ -21351,6 +21358,7 @@ fn pr_base_through_ctrl_s(config_base: &str, task_base: Option<&str>) -> Option<
     let mut mock_git = MockGitOperations::new();
     mock_git.expect_add_all().returning(|_| Ok(()));
     mock_git.expect_has_changes().returning(|_| false);
+    mock_git.expect_commits_ahead().returning(|_, _| Ok(1));
     mock_git.expect_push().returning(|_, _, _| Ok(()));
     let seen = Arc::new(std::sync::Mutex::new(None));
     let seen_in = Arc::clone(&seen);
@@ -21523,4 +21531,142 @@ fn an_empty_branch_on_a_newer_origin_main_is_not_merged() {
     assert!(err.contains("'main'"), "names the branch, not the ref: {err}");
     assert_eq!(stored_task(&app, &task.id).status, TaskStatus::Review);
     assert_eq!(branch_tip(dir.path(), "main"), main_before, "main untouched");
+}
+
+// --- refusing a PR with nothing to carry ---
+
+/// `create_pr_with_content` with `commits_ahead` answering `ahead`: the result,
+/// and the base the count was taken against. `push`/`create_pr` are allowed
+/// `calls` times each.
+#[cfg(feature = "test-mocks")]
+fn create_pr_with_ahead(
+    base: Option<&str>,
+    ahead: Result<usize, String>,
+    calls: usize,
+) -> (Result<(i32, String)>, String) {
+    let mut mock_git = MockGitOperations::new();
+    mock_git.expect_add_all().returning(|_| Ok(()));
+    mock_git.expect_has_changes().returning(|_| false);
+    let counted = Arc::new(std::sync::Mutex::new(String::new()));
+    let counted_in = Arc::clone(&counted);
+    mock_git
+        .expect_commits_ahead()
+        .times(1)
+        .returning(move |_, b| {
+            *counted_in.lock().unwrap() = b.to_string();
+            ahead.clone().map_err(|e| anyhow::anyhow!(e))
+        });
+    mock_git
+        .expect_push()
+        .times(calls)
+        .returning(|_, _, _| Ok(()));
+    let mut mock_provider = MockGitProviderOperations::new();
+    mock_provider
+        .expect_create_pr()
+        .times(calls)
+        .returning(|_, _, _, _, _| Ok((1, "https://github.com/pr/1".to_string())));
+
+    let mut task = Task::new("Feature", "claude", "p1");
+    task.branch_name = Some("task/feature".to_string());
+    task.worktree_path = Some("/tmp/worktree".to_string());
+    let result = create_pr_with_content(
+        &task,
+        Path::new("/tmp/project"),
+        base,
+        "T",
+        "B",
+        &mock_git,
+        &mock_provider,
+        &MockAgentOperations::new(),
+    );
+    let counted = counted.lock().unwrap().clone();
+    (result, counted)
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn create_pr_refuses_a_branch_with_no_commits_and_does_not_push() {
+    let (result, _) = create_pr_with_ahead(Some("main"), Ok(0), 0);
+    let err = result.unwrap_err().to_string();
+    assert!(err.contains("task/feature"), "{err}");
+    assert!(err.contains("Review without a PR"), "{err}");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn create_pr_proceeds_when_the_commit_count_fails() {
+    let (result, _) = create_pr_with_ahead(Some("main"), Err("bad base".into()), 1);
+    assert!(result.is_ok());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_prs_commits_are_counted_against_the_raw_base_else_origin_head() {
+    assert_eq!(create_pr_with_ahead(Some("origin/main"), Ok(1), 1).1, "origin/main");
+    assert_eq!(create_pr_with_ahead(Some(" dev "), Ok(1), 1).1, "dev");
+    assert_eq!(create_pr_with_ahead(None, Ok(1), 1).1, "origin/HEAD");
+    assert_eq!(create_pr_with_ahead(Some("  "), Ok(1), 1).1, "origin/HEAD");
+}
+
+/// Running → Review for a task with a worktree whose branch is `ahead` commits
+/// past its base and has no uncommitted changes.
+#[cfg(feature = "test-mocks")]
+fn review_popup_for_ahead(ahead: usize) -> App {
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_send_keys().returning(|_, _| Ok(()));
+    mock_tmux.expect_send_key().returning(|_, _| Ok(()));
+    mock_tmux
+        .expect_capture_pane()
+        .returning(|_| Ok(String::new()));
+    let mut mock_registry = MockAgentRegistry::new();
+    mock_registry
+        .expect_get()
+        .returning(|_| Arc::new(MockAgentOperations::new()));
+    let mut mock_git = MockGitOperations::new();
+    mock_git.expect_has_changes().returning(|_| false);
+    mock_git
+        .expect_commits_ahead()
+        .returning(move |_, _| Ok(ahead));
+
+    let mut app = App::new_for_test(
+        Some(PathBuf::from("/tmp/test-project")),
+        Arc::new(mock_tmux),
+        Arc::new(mock_git),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+
+    let mut task = make_test_task("t1", "Verify", TaskStatus::Running);
+    task.session_name = Some("test-project:task-t1".to_string());
+    task.worktree_path = Some("/tmp/test-project/.agtx/worktrees/t1".to_string());
+    task.branch_name = Some("task/t1".to_string());
+    assert!(app
+        .transition_to_review(&mut task, Path::new("/tmp/test-project"))
+        .unwrap());
+    app
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_branch_with_no_commits_is_offered_only_a_move_without_pr() {
+    let mut app = review_popup_for_ahead(0);
+    let popup = app.state.review_confirm_popup.as_ref().unwrap();
+    assert_eq!(popup.nothing_to_pr.as_deref(), Some("origin/HEAD"));
+
+    app.handle_review_confirm_key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('y'),
+        crossterm::event::KeyModifiers::NONE,
+    ))
+    .unwrap();
+    assert!(app.state.review_confirm_popup.is_some(), "y is ignored");
+    assert!(app.state.pr_confirm_popup.is_none());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_branch_with_commits_is_offered_a_pr() {
+    let app = review_popup_for_ahead(2);
+    let popup = app.state.review_confirm_popup.as_ref().unwrap();
+    assert_eq!(popup.nothing_to_pr, None);
 }
