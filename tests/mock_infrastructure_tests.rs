@@ -153,9 +153,9 @@ fn test_agent_operations_mock() {
 
     mock_agent
         .expect_generate_text()
-        .withf(|_: &Path, prompt: &str| prompt.contains("PR description"))
+        .withf(|_: &Path, prompt: &str, _: &[(String, String)]| prompt.contains("PR description"))
         .times(1)
-        .returning(|_, _| Ok("This PR adds a new feature for testing.".to_string()));
+        .returning(|_, _, _| Ok("This PR adds a new feature for testing.".to_string()));
 
     mock_agent
         .expect_co_author_string()
@@ -165,6 +165,7 @@ fn test_agent_operations_mock() {
         .generate_text(
             Path::new("/tmp"),
             "Generate a PR description for this change",
+            &[],
         )
         .unwrap();
 

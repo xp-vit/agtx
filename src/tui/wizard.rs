@@ -168,6 +168,7 @@ pub enum WizardStep {
     Epic,
     Repo,
     Agent,
+    Profile,
     Plugin,
     Prompt,
 }
@@ -179,6 +180,7 @@ impl WizardStep {
             Self::Epic => "Epic",
             Self::Repo => "Repo",
             Self::Agent => "Agent",
+            Self::Profile => "Profile",
             Self::Plugin => "Plugin",
             Self::Prompt => "Prompt",
         }
@@ -186,7 +188,10 @@ impl WizardStep {
 
     /// Whether this step is a list rather than a text field.
     pub fn is_list(self) -> bool {
-        matches!(self, Self::Epic | Self::Repo | Self::Agent | Self::Plugin)
+        matches!(
+            self,
+            Self::Epic | Self::Repo | Self::Agent | Self::Profile | Self::Plugin
+        )
     }
 }
 
@@ -199,6 +204,7 @@ pub struct WizardState {
     epic_step: bool,
     repo_step: bool,
     agent_step: bool,
+    profile_step: bool,
     plugin_step: bool,
     pub title: TextInput,
     pub prompt: TextInput,
@@ -209,6 +215,9 @@ pub struct WizardState {
     /// `RepoEntry::rel`, or [`NO_REPO`]. Empty outside a workspace.
     pub repo: ListPick,
     pub agent: ListPick,
+    /// The agent profile the task launches under. Option names: a profile
+    /// name, or `""` for the board's default.
+    pub profile: ListPick,
     pub plugin: ListPick,
     /// `Some(id)` when editing an existing task, `None` when creating.
     pub editing_task_id: Option<String>,
@@ -233,12 +242,14 @@ impl WizardState {
             epic_step: false,
             repo_step: false,
             agent_step: false,
+            profile_step: false,
             plugin_step: false,
             title: TextInput::new(),
             prompt: TextInput::new(),
             epic: ListPick::default(),
             repo: ListPick::default(),
             agent: ListPick::default(),
+            profile: ListPick::default(),
             plugin: ListPick::default(),
             editing_task_id: None,
             referenced_task_ids: HashSet::new(),
@@ -278,6 +289,9 @@ impl WizardState {
         if self.agent_step {
             steps.push(WizardStep::Agent);
         }
+        if self.profile_step {
+            steps.push(WizardStep::Profile);
+        }
         // An epic always runs the built-in flow, so there is no plugin to pick.
         if self.plugin_step && !self.makes_epic() {
             steps.push(WizardStep::Plugin);
@@ -311,6 +325,7 @@ impl WizardState {
             WizardStep::Epic => self.epic_step = enabled,
             WizardStep::Repo => self.repo_step = enabled,
             WizardStep::Agent => self.agent_step = enabled,
+            WizardStep::Profile => self.profile_step = enabled,
             WizardStep::Plugin => self.plugin_step = enabled,
             _ => return,
         }
@@ -325,6 +340,7 @@ impl WizardState {
             WizardStep::Epic => Some(&self.epic),
             WizardStep::Repo => Some(&self.repo),
             WizardStep::Agent => Some(&self.agent),
+            WizardStep::Profile => Some(&self.profile),
             WizardStep::Plugin => Some(&self.plugin),
             _ => None,
         }
@@ -335,6 +351,7 @@ impl WizardState {
             WizardStep::Epic => Some(&mut self.epic),
             WizardStep::Repo => Some(&mut self.repo),
             WizardStep::Agent => Some(&mut self.agent),
+            WizardStep::Profile => Some(&mut self.profile),
             WizardStep::Plugin => Some(&mut self.plugin),
             _ => None,
         }
@@ -420,6 +437,28 @@ impl WizardState {
             .selected_option()
             .map(|o| o.name.as_str())
             .filter(|name| !name.is_empty())
+    }
+
+    /// The profile picked, as stored on the task. `None` follows the board's
+    /// default.
+    pub fn profile_name(&self) -> Option<&str> {
+        self.profile
+            .selected_option()
+            .map(|o| o.name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+
+    pub fn profile_label(&self) -> &str {
+        self.profile
+            .selected_option()
+            .map(|o| o.label.as_str())
+            .unwrap_or("")
+    }
+
+    /// Whether the profile step is part of this run. A task's profile is
+    /// written only through a step the user saw.
+    pub fn offers_profile(&self) -> bool {
+        self.profile_step
     }
 
     /// The task being saved is itself an epic.

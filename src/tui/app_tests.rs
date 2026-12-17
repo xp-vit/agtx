@@ -223,7 +223,7 @@ fn test_generate_pr_description_with_diff_and_agent() {
     let mut mock_agent = MockAgentOperations::new();
     mock_agent
         .expect_generate_text()
-        .withf(|path: &Path, prompt: &str| {
+        .withf(|path: &Path, prompt: &str, _: &[(String, String)]| {
             path == Path::new("/tmp/worktree")
                 && prompt.contains("Add login feature")
                 && prompt.contains("Users must be able to sign in.")
@@ -231,7 +231,7 @@ fn test_generate_pr_description_with_diff_and_agent() {
                 && prompt.contains("+fn login() {}")
         })
         .times(1)
-        .returning(|_, _| {
+        .returning(|_, _, _| {
             Ok("Here is the description:\n## Summary\nThis PR implements user authentication.".to_string())
         });
 
@@ -239,6 +239,7 @@ fn test_generate_pr_description_with_diff_and_agent() {
         &pr_inputs("Add login feature", Some("/tmp/worktree")),
         &mock_git,
         &mock_agent,
+        &[],
     );
 
     assert_eq!(title, "Add login feature");
@@ -255,7 +256,7 @@ fn test_generate_pr_description_without_worktree() {
     let mock_agent = MockAgentOperations::new();
 
     let (title, body) =
-        generate_pr_description(&pr_inputs("Simple task", None), &mock_git, &mock_agent);
+        generate_pr_description(&pr_inputs("Simple task", None), &mock_git, &mock_agent, &[]);
 
     assert_eq!(title, "Simple task");
     assert_eq!(body, "Users must be able to sign in.");
@@ -269,12 +270,13 @@ fn test_generate_pr_description_with_empty_diff() {
     let mut mock_agent = MockAgentOperations::new();
     mock_agent
         .expect_generate_text()
-        .returning(|_, _| Ok("Minor documentation update.".to_string()));
+        .returning(|_, _, _| Ok("Minor documentation update.".to_string()));
 
     let (title, body) = generate_pr_description(
         &pr_inputs("Update docs", Some("/tmp/worktree")),
         &mock_git,
         &mock_agent,
+        &[],
     );
 
     assert_eq!(title, "Update docs");
@@ -289,12 +291,13 @@ fn test_generate_pr_description_agent_failure() {
     let mut mock_agent = MockAgentOperations::new();
     mock_agent
         .expect_generate_text()
-        .returning(|_, _| Err(anyhow::anyhow!("Agent not available")));
+        .returning(|_, _, _| Err(anyhow::anyhow!("Agent not available")));
 
     let (title, body) = generate_pr_description(
         &pr_inputs("Fix bug", Some("/tmp/worktree")),
         &mock_git,
         &mock_agent,
+        &[],
     );
 
     assert_eq!(title, "Fix bug");
@@ -312,12 +315,13 @@ fn test_generate_pr_description_empty_answer_falls_back() {
     let mut mock_agent = MockAgentOperations::new();
     mock_agent
         .expect_generate_text()
-        .returning(|_, _| Ok("  ".to_string()));
+        .returning(|_, _, _| Ok("  ".to_string()));
 
     let (_, body) = generate_pr_description(
         &pr_inputs("Fix bug", Some("/tmp/worktree")),
         &mock_git,
         &mock_agent,
+        &[],
     );
     assert!(body.starts_with("## Summary\nUsers must be able to sign in."));
 }
@@ -393,6 +397,7 @@ fn test_create_pr_with_content_success() {
         status: TaskStatus::Running,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: Some("test-session".to_string()),
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -472,6 +477,7 @@ fn test_create_pr_with_content_success() {
     let result = create_pr_with_content(
         &task,
         Path::new("/project"),
+        None,
         "Test PR",
         "Test body",
         &mock_git,
@@ -500,6 +506,7 @@ fn test_create_pr_with_content_no_changes() {
         status: TaskStatus::Running,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: Some("test-session".to_string()),
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -538,6 +545,7 @@ fn test_create_pr_with_content_no_changes() {
     let result = create_pr_with_content(
         &task,
         Path::new("/project"),
+        None,
         "PR Title",
         "PR Body",
         &mock_git,
@@ -566,6 +574,7 @@ fn test_create_pr_with_content_push_failure() {
         status: TaskStatus::Running,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: None,
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -603,6 +612,7 @@ fn test_create_pr_with_content_push_failure() {
     let result = create_pr_with_content(
         &task,
         Path::new("/project"),
+        None,
         "PR",
         "Body",
         &mock_git,
@@ -638,6 +648,7 @@ fn test_push_changes_to_existing_pr_success() {
         status: TaskStatus::Review,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: Some("test-session".to_string()),
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -701,6 +712,7 @@ fn test_push_changes_to_existing_pr_no_changes() {
         status: TaskStatus::Review,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: None,
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -747,6 +759,7 @@ fn test_push_changes_to_existing_pr_no_url() {
         status: TaskStatus::Review,
         agent: "claude".to_string(),
         base_agent: Some("claude".to_string()),
+        profile: None,
         project_id: "proj-1".to_string(),
         session_name: None,
         worktree_path: Some("/tmp/worktree".to_string()),
@@ -2051,6 +2064,8 @@ fn test_setup_task_worktree_success() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2064,6 +2079,116 @@ fn test_setup_task_worktree_success() {
     assert!(task.worktree_path.is_some());
     assert!(task.branch_name.is_some());
     assert!(task.branch_name.as_ref().unwrap().starts_with("task/"));
+}
+
+/// A task's profile reaches the agent through its tmux window's environment,
+/// beside the hook variables, and setup stamps the resolved name on the task.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn setup_task_worktree_puts_the_profile_on_the_window() {
+    use crate::db::Task;
+
+    let mut mock_tmux = MockTmuxOperations::new();
+    let mut mock_git = MockGitOperations::new();
+    let mut mock_agent = MockAgentOperations::new();
+    mock_agent
+        .expect_prompt_injection()
+        .returning(|| crate::agent::PromptInjection::Unknown);
+    mock_git
+        .expect_create_worktree()
+        .returning(|_, slug, _, _, _| Ok(format!("/project/.agtx/worktrees/{}", slug)));
+    mock_git
+        .expect_initialize_worktree()
+        .returning(|_, _, _, _, _| vec![]);
+    mock_agent
+        .expect_build_interactive_command()
+        .returning(|_| "claude".to_string());
+    mock_tmux.expect_has_session().returning(|_| true);
+    mock_tmux
+        .expect_create_window()
+        .withf(|_, _, _, _, _, env: &[(String, String)]| {
+            env.iter().any(|(k, _)| k == "AGTX_TASK_ID")
+                && env.contains(&(
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    "/home/u/.claude-work".to_string(),
+                ))
+        })
+        .times(1)
+        .returning(|_, _, _, _, _, _| Ok(()));
+
+    let mut task = Task::new("Profiled", "claude", "project-1");
+    assert_eq!(task.profile, None);
+    setup_task_worktree(
+        &mut task,
+        &SetupParams {
+            repo_root: std::path::PathBuf::from("/project"),
+            board_root: std::path::PathBuf::from("/project"),
+            tmux_project_name: "my-project".to_string(),
+            prompt: String::new(),
+            base_branch: "main".to_string(),
+            worktree_dir: ".agtx/worktrees".to_string(),
+            branch_prefix: "task".to_string(),
+            copy_files: None,
+            init_script: None,
+            skip_init_scripts: false,
+            mode: WorktreeMode::Git,
+            epic_repos: Vec::new(),
+            workspace: false,
+            agent_hooks: false,
+            plugin: None,
+            agent: "claude".to_string(),
+            all_phase_agents: vec!["claude".to_string()],
+            referenced_tasks: Vec::new(),
+            skill_cmd: None,
+            profile: Some("work".to_string()),
+            profile_env: vec![(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "/home/u/.claude-work".to_string(),
+            )],
+        },
+        &mock_tmux,
+        &mock_git,
+        &mock_agent,
+    )
+    .unwrap();
+    assert_eq!(task.profile.as_deref(), Some("work"));
+}
+
+#[test]
+fn undefined_profiles_are_reported_once_each() {
+    use crate::config::{GlobalConfig, MergedConfig, ProjectConfig};
+    use crate::db::Task;
+    let mut global: GlobalConfig = toml::from_str(
+        "default_profile = \"gone\"\n[profiles.work]\nclaude = \"/c\"\n",
+    )
+    .unwrap();
+    let config = MergedConfig::merge(&global, &ProjectConfig::default());
+
+    let mut ok = Task::new("a", "claude", "p");
+    ok.profile = Some("work".to_string());
+    let mut bad = Task::new("b", "claude", "p");
+    bad.profile = Some("typo".to_string());
+    let mut bad_done = Task::new("c", "claude", "p");
+    bad_done.profile = Some("old".to_string());
+    bad_done.status = TaskStatus::Done;
+
+    let warning = undefined_profile_warning(&config, &[], &[ok.clone(), bad.clone(), bad, bad_done])
+        .expect("a warning");
+    assert!(warning.contains("gone, typo"), "{warning}");
+    assert!(!warning.contains("old"), "a Done task never launches again: {warning}");
+    assert!(profile_env_for(&config, "d", None).is_empty());
+    assert_eq!(
+        profile_env_for(&config, &ok.id, ok.profile.as_deref()),
+        vec![("CLAUDE_CONFIG_DIR".to_string(), "/c".to_string())]
+    );
+
+    global.default_profile = None;
+    let config = MergedConfig::merge(&global, &ProjectConfig::default());
+    assert_eq!(undefined_profile_warning(&config, &[], &[ok.clone()]), None);
+    // A workspace repository's own default is checked too.
+    let warning = undefined_profile_warning(&config, &["repo-only".to_string()], &[ok])
+        .expect("a warning");
+    assert!(warning.contains("repo-only"), "{warning}");
 }
 
 /// Test setup_task_worktree sets correct task fields
@@ -2117,6 +2242,8 @@ fn test_setup_task_worktree_sets_task_fields() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2198,6 +2325,8 @@ fn test_setup_task_worktree_worktree_creation_fails() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2267,6 +2396,8 @@ fn test_setup_task_worktree_tmux_window_fails() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2332,6 +2463,8 @@ fn test_setup_task_worktree_creates_session_when_missing() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -2400,6 +2533,8 @@ fn test_setup_task_worktree_passes_init_config() {
             all_phase_agents: vec!["claude".to_string()],
             referenced_tasks: Vec::new(),
             skill_cmd: None,
+            profile: None,
+            profile_env: Vec::new(),
         },
         &mock_tmux,
         &mock_git,
@@ -9594,7 +9729,7 @@ fn test_handle_review_confirm_y_starts_pr_generation() {
     let mut mock_agent_ops = MockAgentOperations::new();
     mock_agent_ops
         .expect_generate_text()
-        .returning(|_, _| Ok(String::new()));
+        .returning(|_, _, _| Ok(String::new()));
     let ops_arc: Arc<dyn AgentOperations> = Arc::new(mock_agent_ops);
     mock_registry
         .expect_get()
@@ -9657,7 +9792,7 @@ fn test_pr_generation_uses_the_tasks_agent() {
     let mut mock_agent_ops = MockAgentOperations::new();
     mock_agent_ops
         .expect_generate_text()
-        .returning(|_, _| Ok(String::new()));
+        .returning(|_, _, _| Ok(String::new()));
     let ops_arc: Arc<dyn AgentOperations> = Arc::new(mock_agent_ops);
     mock_registry
         .expect_get()
@@ -19115,6 +19250,8 @@ fn ws_params(repo_root: &Path, board_root: &Path, mode: WorktreeMode) -> SetupPa
         all_phase_agents: vec!["claude".to_string()],
         referenced_tasks: Vec::new(),
         skill_cmd: None,
+        profile: None,
+        profile_env: Vec::new(),
     }
 }
 
@@ -19347,6 +19484,53 @@ fn setup_params_route_a_workspace_task_to_its_repo_and_an_epic_to_scratch() {
     // A plain task does not.
     let p = app.setup_params(&task, "claude", &None, ws.path(), String::new(), None);
     assert!(p.epic_repos.is_empty());
+}
+
+/// On a workspace a repository's own `default_profile` beats the board's, and a
+/// task's own profile beats both — for the stamped name and the window env.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_workspace_repo_default_profile_is_used_for_its_tasks() {
+    let ws = ws_on_disk();
+    std::fs::create_dir_all(ws.path().join("api/.agtx")).unwrap();
+    std::fs::write(ws.path().join("api/.agtx/config.toml"), "default_profile = \"work\"\n")
+        .unwrap();
+    let mut app = App::new_for_test(
+        Some(ws.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+    let dirs = |d: &str| [("claude".to_string(), d.to_string())].into_iter().collect();
+    app.state.config.profiles = [
+        ("board".to_string(), dirs("/b")),
+        ("work".to_string(), dirs("/w")),
+        ("mine".to_string(), dirs("/m")),
+    ]
+    .into_iter()
+    .collect();
+    app.state.config.default_profile = Some("board".to_string());
+    let env = |dir: &str| vec![("CLAUDE_CONFIG_DIR".to_string(), dir.to_string())];
+
+    let mut api = Task::new("API change", "claude", "ws");
+    api.repo_path = Some("api".to_string());
+    let p = app.setup_params(&api, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.profile.as_deref(), Some("work"));
+    assert!(p.profile_env.ends_with(&env("/w")), "{:?}", p.profile_env);
+    assert_eq!(app.task_profile_env(&api), env("/w"));
+
+    let mut web = Task::new("Web change", "claude", "ws");
+    web.repo_path = Some("web".to_string());
+    let p = app.setup_params(&web, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.profile.as_deref(), Some("board"), "no repo default: the board's");
+    assert_eq!(app.task_profile_env(&web), env("/b"));
+
+    api.profile = Some("mine".to_string());
+    let p = app.setup_params(&api, "claude", &None, ws.path(), String::new(), None);
+    assert_eq!(p.profile.as_deref(), Some("mine"));
+    assert_eq!(app.task_profile_env(&api), env("/m"));
 }
 
 /// Editing a Backlog task never moves it to another repository behind the
@@ -21025,6 +21209,323 @@ fn a_narrow_column_drops_the_breakdown_but_keeps_the_count() {
     assert!(has_full || has_none, "{headers:?}");
 }
 
+// --- wizard profile step ---
+
+#[cfg(feature = "test-mocks")]
+fn with_profiles(app: &mut App) {
+    let mut dirs = std::collections::BTreeMap::new();
+    dirs.insert("claude".to_string(), "/c-work".to_string());
+    app.state.config.profiles.insert("work".to_string(), dirs);
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_profile_step_appears_only_when_profiles_are_defined() {
+    let mut app = make_test_app_with_agents();
+    press_key(&mut app, KeyCode::Char('o'));
+    assert!(!app.state.wizard.as_ref().unwrap().steps().contains(&WizardStep::Profile));
+    press_key(&mut app, KeyCode::Esc);
+
+    with_profiles(&mut app);
+    press_key(&mut app, KeyCode::Char('o'));
+    let steps = app.state.wizard.as_ref().unwrap().steps();
+    let at = |s| steps.iter().position(|x| *x == s).unwrap();
+    assert!(at(WizardStep::Agent) < at(WizardStep::Profile));
+    assert!(at(WizardStep::Profile) < at(WizardStep::Prompt));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn the_profile_picked_in_the_wizard_is_stored_on_the_task() {
+    let mut app = make_test_app_with_agents();
+    with_profiles(&mut app);
+    press_key(&mut app, KeyCode::Char('o'));
+    type_str(&mut app, "Profiled");
+    advance_to(&mut app, WizardStep::Profile);
+    // First row is the board default; the next is "work".
+    assert_eq!(app.state.wizard.as_ref().unwrap().profile_name(), None);
+    press_key(&mut app, KeyCode::Char('j'));
+    app.handle_key(key_event(KeyCode::Char('s'), KeyModifiers::CONTROL))
+        .unwrap();
+
+    let tasks = app.state.db.as_ref().unwrap().get_all_tasks().unwrap();
+    let task = tasks.iter().find(|t| t.title == "Profiled").unwrap();
+    assert_eq!(task.profile.as_deref(), Some("work"));
+}
+
+/// An agent resumes from its profile's session store, so a task that has a
+/// session is not offered the step — and an edit leaves its profile alone.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_task_with_a_session_keeps_its_profile_through_an_edit() {
+    let mut app = make_test_app_with_agents();
+    with_profiles(&mut app);
+    let db = app.state.db.as_ref().unwrap();
+    let mut task = Task::new("Started", "claude", "p");
+    task.profile = Some("work".to_string());
+    task.session_name = Some("proj:task-started".to_string());
+    db.create_task(&task).unwrap();
+    app.refresh_tasks().unwrap();
+
+    app.state.wizard = Some(crate::tui::wizard::WizardState::editing(&task.id, "Started"));
+    app.seed_wizard_lists();
+    assert!(!app.state.wizard.as_ref().unwrap().steps().contains(&WizardStep::Profile));
+    app.save_task().unwrap();
+    let saved = app.state.db.as_ref().unwrap().get_task(&task.id).unwrap().unwrap();
+    assert_eq!(saved.profile.as_deref(), Some("work"));
+}
+
+// =============================================================================
+// PR base and merge base: a stored `origin/main` is a revision, GitHub and the
+// project checkout want the branch name `main`
+// =============================================================================
+
+/// A task's PR base is handed to `gh pr create --base`, which wants a branch
+/// name: `origin/main` there fails with "Base ref must be a branch".
+#[cfg(feature = "test-mocks")]
+fn pr_base_passed_for(base: Option<&str>) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_at(dir.path());
+    std::process::Command::new("git")
+        .current_dir(dir.path())
+        .args(["remote", "add", "origin", "https://example.invalid/r.git"])
+        .output()
+        .unwrap();
+
+    let mut mock_git = MockGitOperations::new();
+    mock_git.expect_add_all().returning(|_| Ok(()));
+    mock_git.expect_has_changes().returning(|_| false);
+    mock_git.expect_push().returning(|_, _, _| Ok(()));
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let seen_in = Arc::clone(&seen);
+    let mut mock_provider = MockGitProviderOperations::new();
+    mock_provider
+        .expect_create_pr()
+        .times(1)
+        .returning(move |_, _, _, _, base| {
+            *seen_in.lock().unwrap() = Some(base);
+            Ok((1, "https://github.com/pr/1".to_string()))
+        });
+
+    let mut task = Task::new("Feature", "claude", "p1");
+    task.branch_name = Some("task/feature".to_string());
+    task.worktree_path = Some(dir.path().to_string_lossy().to_string());
+    create_pr_with_content(
+        &task,
+        dir.path(),
+        base,
+        "T",
+        "B",
+        &mock_git,
+        &mock_provider,
+        &MockAgentOperations::new(),
+    )
+    .unwrap();
+    let passed = seen.lock().unwrap().take();
+    passed.expect("create_pr was called")
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_remote_tracking_pr_base_is_passed_as_a_branch_name() {
+    assert_eq!(pr_base_passed_for(Some("origin/main")), Some("main".to_string()));
+    assert_eq!(pr_base_passed_for(Some("main")), Some("main".to_string()));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_missing_or_blank_pr_base_leaves_the_choice_to_gh() {
+    assert_eq!(pr_base_passed_for(None), None);
+    assert_eq!(pr_base_passed_for(Some("  ")), None);
+}
+
+/// Ctrl+s in the PR popup with `config_base` configured and the task carrying
+/// `task_base`: the base `create_pr` really receives, on the background thread.
+#[cfg(feature = "test-mocks")]
+fn pr_base_through_ctrl_s(config_base: &str, task_base: Option<&str>) -> Option<String> {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    init_repo_at(dir.path());
+
+    let mut mock_git = MockGitOperations::new();
+    mock_git.expect_add_all().returning(|_| Ok(()));
+    mock_git.expect_has_changes().returning(|_| false);
+    mock_git.expect_push().returning(|_, _, _| Ok(()));
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let seen_in = Arc::clone(&seen);
+    let mut mock_provider = MockGitProviderOperations::new();
+    mock_provider
+        .expect_create_pr()
+        .returning(move |_, _, _, _, base| {
+            *seen_in.lock().unwrap() = Some(base);
+            Ok((1, "https://github.com/pr/1".to_string()))
+        });
+    let mut mock_registry = MockAgentRegistry::new();
+    let ops: Arc<dyn AgentOperations> = Arc::new(MockAgentOperations::new());
+    mock_registry
+        .expect_get()
+        .returning(move |_| Arc::clone(&ops));
+
+    let mut app = App::new_for_test(
+        Some(dir.path().to_path_buf()),
+        Arc::new(MockTmuxOperations::new()),
+        Arc::new(mock_git),
+        Arc::new(mock_provider),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+    app.state.config.base_branch = config_base.to_string();
+
+    let mut task = Task::new("Feature", "claude", "p1");
+    task.status = TaskStatus::Running;
+    task.branch_name = Some("task/feature".to_string());
+    task.base_branch = task_base.map(str::to_string);
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+
+    app.state.pr_confirm_popup = Some(PrConfirmPopup {
+        task_id: task.id.clone(),
+        pr_title: "T".to_string(),
+        pr_body: "B".to_string(),
+        editing_title: false,
+        generating: false,
+        agent: "claude".to_string(),
+        body_scroll: None,
+        body_view: Cell::new((0, 0)),
+    });
+    app.handle_pr_confirm_key(crossterm::event::KeyEvent::new(
+        KeyCode::Char('s'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+
+    let rx = app.state.pr_creation_rx.take().expect("PR creation started");
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("PR creation finished")
+        .outcome
+        .expect("PR creation succeeded");
+    let passed = seen.lock().unwrap().take();
+    passed.expect("create_pr was called")
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_pr_for_a_task_with_no_base_targets_the_configured_base() {
+    assert_eq!(pr_base_through_ctrl_s("dev", None), Some("dev".to_string()));
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_tasks_own_pr_base_wins_over_the_configured_one() {
+    assert_eq!(
+        pr_base_through_ctrl_s("dev", Some("task/parent")),
+        Some("task/parent".to_string())
+    );
+}
+
+/// A repo on `main` whose `origin` remote-tracking ref is `origin/main`.
+#[cfg(feature = "test-mocks")]
+fn repo_tracking_origin_main(dir: &std::path::Path) -> impl Fn(&[&str]) + '_ {
+    init_repo_at(dir);
+    let git = move |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["remote", "add", "origin", "https://example.invalid/r.git"]);
+    git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    git
+}
+
+#[cfg(feature = "test-mocks")]
+fn stored_task(app: &App, id: &str) -> Task {
+    app.state.db.as_ref().unwrap().get_task(id).unwrap().unwrap()
+}
+
+#[cfg(feature = "test-mocks")]
+fn branch_tip(dir: &std::path::Path, rev: &str) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", rev])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `merge_task_branch` compares the base with the checkout's branch name, so
+/// a base recorded as `origin/main` must be turned into `main` first, or the
+/// merge is refused forever.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn merging_a_task_based_on_origin_main_lands_on_main() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let git = repo_tracking_origin_main(dir.path());
+    git(&["checkout", "-q", "-b", "task/thing", "origin/main"]);
+    std::fs::write(dir.path().join("feature.txt"), "work\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "task work"]);
+    git(&["checkout", "-q", "main"]);
+
+    let mut app = make_test_app_with_dirty_worktree(dir.path(), false);
+    let mut task = Task::new("the thing", "claude", "p1");
+    task.status = TaskStatus::Review;
+    task.branch_name = Some("task/thing".to_string());
+    task.base_branch = Some("origin/main".to_string());
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+
+    let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
+    app.execute_transition_request(&req).unwrap();
+
+    assert_eq!(stored_task(&app, &task.id).status, TaskStatus::Done);
+    assert!(dir.path().join("feature.txt").exists(), "merged into main");
+}
+
+/// Local `main` behind `origin/main`, and a branch cut from `origin/main` with
+/// nothing of its own: measured against local `main` it looks one commit ahead,
+/// and would "merge" the upstream commit and reach Done with no work landed.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn an_empty_branch_on_a_newer_origin_main_is_not_merged() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let git = repo_tracking_origin_main(dir.path());
+    std::fs::write(dir.path().join("upstream.txt"), "pushed by someone\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "upstream work"]);
+    git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    git(&["reset", "-q", "--hard", "HEAD~1"]);
+    git(&["branch", "task/empty", "origin/main"]);
+    let main_before = branch_tip(dir.path(), "main");
+
+    let mut app = make_test_app_with_dirty_worktree(dir.path(), false);
+    let mut task = Task::new("produced nothing", "claude", "p1");
+    task.status = TaskStatus::Review;
+    task.branch_name = Some("task/empty".to_string());
+    task.base_branch = Some("origin/main".to_string());
+    app.state.db.as_ref().unwrap().create_task(&task).unwrap();
+
+    let req = TransitionRequest::new(&task.id, "move_to_done_and_merge");
+    let err = app
+        .execute_transition_request(&req)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("no commits"), "{err}");
+    assert!(err.contains("'main'"), "names the branch, not the ref: {err}");
+    assert_eq!(stored_task(&app, &task.id).status, TaskStatus::Review);
+    assert_eq!(branch_tip(dir.path(), "main"), main_before, "main untouched");
+}
+
 // =============================================================================
 // The review is sent only when a task actually enters Review
 // =============================================================================
@@ -21092,11 +21593,6 @@ fn review_send_harness(
 }
 
 #[cfg(feature = "test-mocks")]
-fn stored_task(app: &App) -> Task {
-    app.state.db.as_ref().unwrap().get_task("t1").unwrap().unwrap()
-}
-
-#[cfg(feature = "test-mocks")]
 fn key_press(code: KeyCode) -> crossterm::event::KeyEvent {
     crossterm::event::KeyEvent::new(code, KeyModifiers::NONE)
 }
@@ -21130,14 +21626,14 @@ fn opening_the_review_dialog_sends_nothing() {
         MockGitProviderOperations::new(),
         None,
     );
-    let mut task = stored_task(&app);
+    let mut task = stored_task(&app, "t1");
 
     assert!(app.transition_to_review(&mut task).unwrap());
 
     assert!(app.state.review_confirm_popup.is_some());
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
     assert_eq!(task.agent, "claude");
-    assert_eq!(stored_task(&app).status, TaskStatus::Running);
+    assert_eq!(stored_task(&app, "t1").status, TaskStatus::Running);
 }
 
 #[test]
@@ -21157,7 +21653,7 @@ fn esc_in_the_review_dialog_cancels_the_move() {
 
     assert!(app.state.review_confirm_popup.is_none());
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    let task = stored_task(&app);
+    let task = stored_task(&app, "t1");
     assert_eq!(task.status, TaskStatus::Running);
     assert_eq!(task.agent, "claude");
 }
@@ -21181,7 +21677,7 @@ fn esc_in_the_pr_editor_cancels_the_move() {
 
     assert!(app.state.pr_confirm_popup.is_none());
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    assert_eq!(stored_task(&app).status, TaskStatus::Running);
+    assert_eq!(stored_task(&app, "t1").status, TaskStatus::Running);
 }
 
 #[test]
@@ -21205,7 +21701,7 @@ fn review_without_pr_sends_the_review_once_to_the_task_window() {
         "test-project:task-t1"
     );
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    let task = stored_task(&app);
+    let task = stored_task(&app, "t1");
     assert_eq!(task.status, TaskStatus::Review);
     assert_eq!(task.agent, "codex");
 }
@@ -21219,7 +21715,7 @@ fn review_without_pr_skips_a_task_already_in_review() {
         None,
     );
     // An MCP request moved it while the dialog was open.
-    let mut task = stored_task(&app);
+    let mut task = stored_task(&app, "t1");
     task.status = TaskStatus::Review;
     app.state.db.as_ref().unwrap().update_task(&task).unwrap();
     app.state.review_confirm_popup = Some(ReviewConfirmPopup {
@@ -21231,7 +21727,7 @@ fn review_without_pr_skips_a_task_already_in_review() {
         .unwrap();
 
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    assert_eq!(stored_task(&app).agent, "claude");
+    assert_eq!(stored_task(&app, "t1").agent, "claude");
 }
 
 #[cfg(feature = "test-mocks")]
@@ -21271,7 +21767,7 @@ fn created_pr_moves_the_task_to_review_and_then_sends() {
         "test-project:task-t1"
     );
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    let task = stored_task(&app);
+    let task = stored_task(&app, "t1");
     assert_eq!(task.status, TaskStatus::Review);
     assert_eq!(task.agent, "codex");
     assert_eq!(task.pr_number, Some(7));
@@ -21296,7 +21792,7 @@ fn failed_pr_leaves_the_task_in_running_and_sends_nothing() {
     wait_for_pr_result(&mut app);
 
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    let task = stored_task(&app);
+    let task = stored_task(&app, "t1");
     assert_eq!(task.status, TaskStatus::Running);
     assert_eq!(task.agent, "claude");
     assert_eq!(task.pr_number, None);
@@ -21309,7 +21805,7 @@ fn failed_pr_leaves_the_task_in_running_and_sends_nothing() {
 fn push_to_existing_pr_sends_the_review_after_the_push() {
     let (mut app, sends) =
         review_send_harness(pushing_git(), MockGitProviderOperations::new(), Some(42));
-    let mut task = stored_task(&app);
+    let mut task = stored_task(&app, "t1");
 
     assert!(app.transition_to_review(&mut task).unwrap());
     wait_for_pr_result(&mut app);
@@ -21319,7 +21815,7 @@ fn push_to_existing_pr_sends_the_review_after_the_push() {
         "test-project:task-t1"
     );
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    let task = stored_task(&app);
+    let task = stored_task(&app, "t1");
     assert_eq!(task.status, TaskStatus::Review);
     assert_eq!(task.agent, "codex");
     assert_eq!(task.pr_number, Some(42));
@@ -21334,13 +21830,13 @@ fn failed_push_to_existing_pr_sends_nothing() {
     git.expect_push()
         .returning(|_, _, _| Err(anyhow::anyhow!("rejected")));
     let (mut app, sends) = review_send_harness(git, MockGitProviderOperations::new(), Some(42));
-    let mut task = stored_task(&app);
+    let mut task = stored_task(&app, "t1");
 
     app.transition_to_review(&mut task).unwrap();
     wait_for_pr_result(&mut app);
 
     assert!(sends.recv_timeout(NO_SEND_WAIT).is_err());
-    assert_eq!(stored_task(&app).status, TaskStatus::Running);
+    assert_eq!(stored_task(&app, "t1").status, TaskStatus::Running);
     let popup = app.state.pr_status_popup.as_ref().unwrap();
     assert_eq!(popup.status, PrCreationStatus::Error);
 }
@@ -21361,7 +21857,7 @@ fn mcp_move_to_review_sends_and_saves() {
         sends.recv_timeout(SEND_WAIT).unwrap(),
         "test-project:task-t1"
     );
-    let task = stored_task(&app);
+    let task = stored_task(&app, "t1");
     assert_eq!(task.status, TaskStatus::Review);
     assert_eq!(task.agent, "codex");
 }

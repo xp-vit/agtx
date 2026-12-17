@@ -773,6 +773,11 @@ pub(super) struct SetupParams {
     pub(super) referenced_tasks: Vec<ReferencedTaskInfo>,
     /// The launch-lane skill command; `None` keeps the send-after-ready path.
     pub(super) skill_cmd: Option<String>,
+    /// The agent profile the task resolves to (its own, else the board's), and
+    /// the window environment it selects. Resolved by the caller: setup runs on
+    /// a thread with no config.
+    pub(super) profile: Option<String>,
+    pub(super) profile_env: Vec<(String, String)>,
 }
 
 /// Set up a worktree and tmux window for a task.
@@ -810,6 +815,8 @@ pub(super) fn setup_task_worktree(
         all_phase_agents,
         referenced_tasks,
         skill_cmd,
+        profile,
+        profile_env,
     } = params;
     let (repo_root, board_root) = (repo_root.as_path(), board_root.as_path());
     let (skip_init_scripts, agent_hooks) = (*skip_init_scripts, *agent_hooks);
@@ -1025,8 +1032,9 @@ pub(super) fn setup_task_worktree(
         &worktree_path_str,
         Some(agent_cmd),
         true,
-        &agtx_task_env(&task.id, &worktree_path_str),
+        &agtx_task_env(&task.id, &worktree_path_str, profile_env),
     )?;
+    task.profile = profile.clone();
 
     task.session_name = Some(target.clone());
     task.worktree_path = Some(worktree_path_str);
@@ -1139,9 +1147,16 @@ pub(super) fn collect_task_diff(
 }
 
 /// Create a PR with provided title and body, return (pr_number, pr_url)
+///
+/// `base` is the branch the PR targets as the task or its repository records
+/// it — possibly a revision like `origin/main`, which is turned into the branch
+/// name GitHub expects. `None` (or blank) passes no `--base`, so `gh` uses the
+/// repository's default branch.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_pr_with_content(
     task: &Task,
     project_path: &Path,
+    base: Option<&str>,
     pr_title: &str,
     pr_body: &str,
     git_ops: &dyn GitOperations,
@@ -1172,13 +1187,17 @@ pub(super) fn create_pr_with_content(
         git_ops.push(worktree_path, branch, true)?;
     }
 
-    // Create PR (use base_branch for stacked PRs)
+    // Create PR (the base may be a stacked task's branch)
+    let base = base
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| crate::git::base_branch_name(project_path, b));
     git_provider_ops.create_pr(
         project_path,
         pr_title,
         pr_body,
         task.branch_name.as_deref().unwrap_or(""),
-        task.base_branch.clone(),
+        base,
     )
 }
 

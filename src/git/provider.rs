@@ -27,6 +27,8 @@ pub trait GitProviderOperations: Send + Sync {
     /// Create a pull/merge request
     /// Returns (pr_number, pr_url)
     /// If `base_branch` is Some, uses `--base` to target that branch (for stacked PRs).
+    /// It must be a branch name (`main`), not a revision like `origin/main` —
+    /// see [`crate::git::base_branch_name`].
     fn create_pr(
         &self,
         project_path: &Path,

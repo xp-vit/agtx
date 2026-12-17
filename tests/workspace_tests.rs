@@ -211,6 +211,67 @@ fn an_untrusted_repository_loses_its_dangerous_fields_only() {
 }
 
 #[test]
+fn a_repository_names_its_own_default_profile() {
+    let merged = merged_with(&ProjectConfig {
+        default_profile: Some("board".into()),
+        ..Default::default()
+    });
+
+    // No repo config, or one silent on it: the board's.
+    let s = RepoSettings::resolve("/p".into(), &merged, None, true, false);
+    assert_eq!(s.default_profile.as_deref(), Some("board"));
+    let s = RepoSettings::resolve("/ws/a".into(), &merged, Some(&ProjectConfig::default()), true, false);
+    assert_eq!(s.default_profile.as_deref(), Some("board"));
+
+    // The repo's own wins, trusted or not — it is only a name.
+    let repo = ProjectConfig {
+        default_profile: Some("work".into()),
+        ..Default::default()
+    };
+    for trusted in [true, false] {
+        let s = RepoSettings::resolve("/ws/a".into(), &merged, Some(&repo), trusted, false);
+        assert_eq!(s.default_profile.as_deref(), Some("work"));
+    }
+
+    // An empty value opts the repo out of the board's profile.
+    let repo = ProjectConfig {
+        default_profile: Some(" ".into()),
+        ..Default::default()
+    };
+    let s = RepoSettings::resolve("/ws/a".into(), &merged, Some(&repo), true, false);
+    assert_eq!(s.default_profile, None);
+
+    // A task's own profile beats both; an empty one does not count.
+    let repo = ProjectConfig {
+        default_profile: Some("work".into()),
+        ..Default::default()
+    };
+    let s = RepoSettings::resolve("/ws/a".into(), &merged, Some(&repo), true, false);
+    assert_eq!(s.effective_profile(Some("mine")).as_deref(), Some("mine"));
+    assert_eq!(s.effective_profile(Some("")).as_deref(), Some("work"));
+    assert_eq!(s.effective_profile(None).as_deref(), Some("work"));
+}
+
+#[test]
+fn load_reads_a_repositorys_default_profile_from_disk() {
+    let root = workspace_with(&["api", "web"], "workspace = true\n");
+    std::fs::create_dir_all(root.path().join("api/.agtx")).unwrap();
+    std::fs::write(
+        root.path().join("api/.agtx/config.toml"),
+        "default_profile = \"work\"\n",
+    )
+    .unwrap();
+    let merged = merged_with(&ProjectConfig {
+        default_profile: Some("board".into()),
+        ..Default::default()
+    });
+    let api = RepoSettings::load(root.path(), Some("api"), &merged, false);
+    assert_eq!(api.default_profile.as_deref(), Some("work"));
+    let web = RepoSettings::load(root.path(), Some("web"), &merged, false);
+    assert_eq!(web.default_profile.as_deref(), Some("board"));
+}
+
+#[test]
 fn a_repo_is_required_for_a_workspace_task_and_refused_elsewhere() {
     let root = workspace_with(&["api", "web"], "workspace = true\n");
     let ws = Workspace::load(root.path()).unwrap();

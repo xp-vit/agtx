@@ -117,6 +117,7 @@ fn test_merged_config_project_overrides() {
         skip_worktree: None,
         workspace: None,
         repos: None,
+        default_profile: None,
     };
 
     let merged = MergedConfig::merge(&global, &project);
@@ -750,7 +751,38 @@ fn a_fresh_global_config_is_written_as_sections() {
     GlobalConfig::default().save().unwrap();
     let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
 
+    // Profiles are hand-written: a save by agtx keeps every `[profiles.*]`
+    // table and the comments in it. Same env var as above, so same test —
+    // two tests setting it would race.
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "default_agent = \"claude\"\ndefault_profile = \"work\"\n\n# my accounts\n[profiles.work]\n# the day job\nclaude = \"~/.claude-work\"\ncodex = \"~/.codex-work\"\n\n[profiles.home]\nclaude = \"~/.claude-home\"\n",
+    )
+    .unwrap();
+    let mut loaded = GlobalConfig::load().unwrap();
+    assert_eq!(loaded.default_profile.as_deref(), Some("work"));
+    assert_eq!(loaded.profiles.len(), 2);
+    loaded.fullscreen_on_enter = true;
+    loaded.save().unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let reloaded = GlobalConfig::load().unwrap();
+    // Clearing the default removes the key; the profiles stay.
+    let mut cleared = reloaded.clone();
+    cleared.default_profile = None;
+    cleared.save().unwrap();
+    let cleared_text = std::fs::read_to_string(&path).unwrap();
+
     std::env::remove_var("AGTX_CONFIG_DIR");
+
+    assert!(saved.contains("# my accounts"), "{saved}");
+    assert!(saved.contains("# the day job"), "{saved}");
+    assert!(saved.contains("[profiles.work]"), "{saved}");
+    assert!(!saved.contains("profiles = {"), "{saved}");
+    assert_eq!(reloaded.profiles, loaded.profiles);
+    assert_eq!(reloaded.default_profile.as_deref(), Some("work"));
+    assert!(!cleared_text.contains("default_profile"), "{cleared_text}");
+    assert!(cleared_text.contains("[profiles.home]"), "{cleared_text}");
 
     assert!(text.contains("[worktree]"), "{text}");
     assert!(text.contains("[theme]"), "{text}");
@@ -892,4 +924,112 @@ fn an_edited_repo_list_keeps_its_comment_and_empty_stays_empty() {
     let text = std::fs::read_to_string(dir.path().join(".agtx/config.toml")).unwrap();
     assert!(text.contains("repos = []"), "{text}");
     assert_eq!(ProjectConfig::load(dir.path()).unwrap().repos, Some(vec![]));
+}
+
+// === Agent profiles ===
+
+fn profiled_global() -> GlobalConfig {
+    let toml_str = r#"
+default_profile = "home"
+
+[profiles.work]
+claude = "/opt/claude-work"
+codex = "~/.codex-work"
+gemini = "/ignored/no-env-var"
+
+[profiles.home]
+claude = "$HOME/.claude-home"
+
+[profiles.relative]
+claude = "claude-dir"
+"#;
+    toml::from_str(toml_str).unwrap()
+}
+
+#[test]
+fn profiles_parse_from_the_global_config() {
+    let global = profiled_global();
+    assert_eq!(global.default_profile.as_deref(), Some("home"));
+    let merged = MergedConfig::merge(&global, &ProjectConfig::default());
+    assert_eq!(merged.profile_names(), vec!["home", "relative", "work"]);
+    assert!(merged.has_profile("work"));
+    assert!(!merged.has_profile("nope"));
+}
+
+#[test]
+fn a_task_profile_beats_the_board_default_which_beats_the_global_one() {
+    let global = profiled_global();
+    let merged = MergedConfig::merge(&global, &ProjectConfig::default());
+    assert_eq!(merged.effective_profile(None), Some("home"));
+    assert_eq!(merged.effective_profile(Some("")), Some("home"));
+    assert_eq!(merged.effective_profile(Some("work")), Some("work"));
+
+    let project = ProjectConfig {
+        default_profile: Some("work".to_string()),
+        ..ProjectConfig::default()
+    };
+    let merged = MergedConfig::merge(&global, &project);
+    assert_eq!(merged.default_profile.as_deref(), Some("work"));
+    assert_eq!(merged.effective_profile(None), Some("work"));
+
+    let none = MergedConfig::merge(&GlobalConfig::default(), &ProjectConfig::default());
+    assert_eq!(none.effective_profile(None), None);
+    assert_eq!(none.task_profile_env(None), Ok(Vec::new()));
+}
+
+#[test]
+fn profile_env_maps_agents_to_their_variables_and_expands_home() {
+    let merged = MergedConfig::merge(&profiled_global(), &ProjectConfig::default());
+    let home = std::env::var("HOME").unwrap();
+
+    let work = merged.profile_env("work").unwrap();
+    assert_eq!(
+        work,
+        vec![
+            ("CLAUDE_CONFIG_DIR".to_string(), "/opt/claude-work".to_string()),
+            ("CODEX_HOME".to_string(), format!("{home}/.codex-work")),
+        ],
+        "gemini has no profile variable and is skipped"
+    );
+    assert_eq!(
+        merged.profile_env("home").unwrap(),
+        vec![(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            format!("{home}/.claude-home")
+        )]
+    );
+    // A relative directory would resolve per worktree: dropped.
+    assert_eq!(merged.profile_env("relative").unwrap(), Vec::new());
+    // An undefined name is an error the caller can report, not an empty env.
+    assert_eq!(merged.profile_env("nope"), None);
+    assert_eq!(merged.task_profile_env(Some("nope")), Err("nope".to_string()));
+}
+
+#[test]
+fn expand_home_handles_tilde_and_home_var() {
+    use agtx::config::expand_home;
+    assert_eq!(expand_home("~", Some("/h")), Some("/h".to_string()));
+    assert_eq!(expand_home("~/x", Some("/h/")), Some("/h/x".to_string()));
+    assert_eq!(expand_home("$HOME/x", Some("/h")), Some("/h/x".to_string()));
+    assert_eq!(expand_home("/abs", None), Some("/abs".to_string()));
+    assert_eq!(expand_home("~/x", None), None);
+    assert_eq!(expand_home("rel", Some("/h")), None);
+}
+
+#[test]
+fn a_project_default_profile_survives_a_save_and_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = ProjectConfig {
+        default_profile: Some("work".to_string()),
+        ..ProjectConfig::default()
+    };
+    config.save(dir.path()).unwrap();
+    assert_eq!(
+        ProjectConfig::load(dir.path()).unwrap().default_profile.as_deref(),
+        Some("work")
+    );
+    config.default_profile = None;
+    config.save(dir.path()).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(".agtx/config.toml")).unwrap();
+    assert!(!text.contains("default_profile"), "{text}");
 }

@@ -635,7 +635,10 @@ cleanup_script = "scripts/cleanup_worktree.sh"
 ```
 
 `base_branch` controls which branch new task worktrees are created from. If omitted or empty, agtx
-auto-detects `main`, `master`, or falls back to the current branch.
+auto-detects `main`, `master`, or falls back to the current branch. It is also the branch a PR
+targets when the task has no base of its own; with neither set, the PR goes to the repository's
+default branch on GitHub. A remote-tracking value such as `origin/main` is accepted: worktrees are
+cut from the fetched tip, and PRs and merges use the branch name `main`.
 
 ### Per-Phase Agent Configuration
 
