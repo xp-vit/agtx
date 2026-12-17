@@ -1138,13 +1138,6 @@ pub(super) fn collect_task_diff(
     }
 }
 
-/// Create a PR with provided title and body, return (pr_number, pr_url)
-///
-/// `base` is the branch the PR targets as the task or its repository records
-/// it — possibly a revision like `origin/main`, which is turned into the branch
-/// name GitHub expects. `None` (or blank) passes no `--base`, so `gh` uses the
-/// repository's default branch.
-#[allow(clippy::too_many_arguments)]
 /// The revision a PR's commits are counted against: the configured base as
 /// stored (a revision such as `origin/main`), else `origin/HEAD`, the remote
 /// default branch `gh pr create` targets when no `--base` is given.
@@ -1173,6 +1166,12 @@ pub(super) fn nothing_to_pr(
     }
 }
 
+/// Create a PR with provided title and body, return (pr_number, pr_url)
+///
+/// `base` is the branch the PR targets as the task or its repository records
+/// it — possibly a revision like `origin/main`, which is turned into the branch
+/// name GitHub expects. `None` (or blank) passes no `--base`, so `gh` uses the
+/// repository's default branch.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create_pr_with_content(
     task: &Task,
