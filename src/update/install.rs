@@ -52,6 +52,9 @@ pub fn managed_by(exe: &Path) -> Option<ManagedBy> {
 /// binary stale and the link pointing at a different file than the user thinks.
 pub fn target_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("could not determine the running binary's path")?;
+    // A binary replaced while running reads as `<path> (deleted)`; the file to
+    // replace is the one installed at `<path>` now.
+    let exe = PathBuf::from(crate::exe::strip_deleted_suffix(&exe.to_string_lossy()));
     Ok(exe.canonicalize().unwrap_or(exe))
 }
 

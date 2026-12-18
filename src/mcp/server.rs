@@ -92,7 +92,7 @@ pub struct MoveTaskParams {
     pub task_id: String,
     /// Action: "research", "move_forward", "move_to_planning", "move_to_running", "move_to_review", "move_to_done", "resume", "escalate_to_user"
     #[schemars(
-        description = "Action: research (start research for backlog task), move_forward, move_to_planning, move_to_running, move_to_review, move_to_done, resume, escalate_to_user"
+        description = "Action: research (start research for backlog task; on one that already has a session, close it and restart research in the same worktree), move_forward, move_to_planning, move_to_running, move_to_review, move_to_done, resume, escalate_to_user"
     )]
     pub action: String,
     /// Optional reason (used with escalate_to_user action)
@@ -1576,7 +1576,7 @@ impl AgtxMcpServer {
     }
 
     #[tool(
-        description = "Queue a task state transition. The agtx TUI will process it and execute all side effects (worktree creation, agent spawning, etc). Use get_transition_status to check completion — a transition out of Backlog waits for the single worktree-setup slot, so it stays 'pending' until its turn. Actions: research (start research phase for backlog task), move_forward, move_to_planning, move_to_running, move_to_review, move_to_done, move_to_done_and_merge (merge the task branch into its base branch in the project checkout first, and stay in Review if it conflicts — for unattended callers that integrate locally instead of through a PR), resume, escalate_to_user (flag task for user attention with an optional reason)"
+        description = "Queue a task state transition. The agtx TUI will process it and execute all side effects (worktree creation, agent spawning, etc). Use get_transition_status to check completion — a transition out of Backlog waits for the single worktree-setup slot, so it stays 'pending' until its turn. Actions: research (start research phase for backlog task; on a task that already has a session, closes it and restarts research in the same worktree), move_forward, move_to_planning, move_to_running, move_to_review, move_to_done, move_to_done_and_merge (merge the task branch into its base branch in the project checkout first, and stay in Review if it conflicts — for unattended callers that integrate locally instead of through a PR), resume, escalate_to_user (flag task for user attention with an optional reason)"
     )]
     fn move_task(&self, Parameters(params): Parameters<MoveTaskParams>) -> String {
         tracing::info!(tool = "move_task", task_id = %params.task_id, action = %params.action, "MCP tool called");

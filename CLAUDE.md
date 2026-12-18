@@ -85,6 +85,7 @@ src/
 ├── update/{mod.rs, version.rs, check.rs, github.rs, release.rs, install.rs}
 ├── voice/            # Wizard dictation: hold.rs (pure hold detector), recorder.rs, transcribe.rs
 ├── workspace.rs      # Workspaces: one board over a folder of repos (discovery, RepoSettings)
+├── exe.rs            # agtx_binary_path(): current_exe without the " (deleted)" suffix
 ├── join.rs           # Joining a standalone project's board into a workspace (+ joined_redirect)
 └── config/mod.rs     # GlobalConfig, ProjectConfig, MergedConfig, WorkflowPlugin, TrustStore
 
@@ -120,6 +121,7 @@ Backlog → Planning → Running → Review → Done
 ```
 
 - **Backlog**: Task ideas. Also hosts the optional **Research** phase (`R`), which runs in place. No separate `Research` status — `TaskStatus` is `Backlog | Planning | Running | Review | Done`; Backlog's display name is `backlog/research`.
+- **Restarting research** — `R` on a Backlog task that already has a session asks, then closes its window (reaped first, `replace_task_window`) and starts research again in the same worktree (`start_research(.., restart: true)`); MCP `move_task(research)` does the same without asking (`SetupIntent::RestartResearch`). `SetupParams::restart` skips `initialize_worktree` and the plugin `init_script` but redeploys skills, hooks and MCP configs. `Database::stamp_phase_entered` re-stamps the phase so the previous `research.md` does not read Ready (`research_artifact_fresh`).
 - **Planning**: Creates git worktree at `{worktree_dir}/{slug}` (default `.agtx/worktrees/{slug}`), copies files, runs init script, deploys skills, starts agent.
 - **Running**: Agent implementing. **Review**: optionally create PR; tmux window stays open; can resume. **Done**: cleanup worktree + tmux window (branch kept locally), runs `cleanup_script` first.
 - **The review skill is sent when the task enters Review** (`enter_review`), never before: after the PR dialog's `n`, or after a PR is created / pushed to successfully. Esc in either dialog, or a failed PR, leaves the task in Running with nothing sent. MCP `move_to_review` goes through the same helper.
@@ -458,7 +460,7 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | `b` | Browse the repo's files, read-only (also from the sidebar) |
 | `m` | Move task forward (advance workflow) |
 | `M` | Move Backlog task straight to Running |
-| `R` | Start research for a Backlog task (in place) |
+| `R` | Start research for a Backlog task (in place); on one with a session, restart it (asks first) |
 | `s` | Split a researched epic into child tasks (fresh session) |
 | `z` | Collapse / expand the selected epic's lane |
 | `r` | Resume: Review → Running, or Running → Planning |
@@ -646,7 +648,7 @@ The formats are **not interchangeable**, and every mismatch fails silently (a va
 - **Writers merge where the file is shared** — `merge_claude_hooks()` keeps user entries, replaces only agtx's own (matched on `" hook --env"`); `write_hook_config` runs **after** `write_mcp_config`. The hook command is task-agnostic; the task comes from `AGTX_TASK_ID`/`AGTX_WORKTREE` set on the tmux **window** by `create_window` (tmux `-e`); exits silently when absent. `--event <Name>` supplies the event for an agent whose payload carries none (antigravity).
 - **`hook_events(kind)` and `map_hook_event(kind, …)` are two halves of one contract** (same file, both directions asserted). `src/agent/hook_status.rs` is pure (event mapping, atomic write-then-rename, staleness, `merge_event`'s guard against a late `PreToolUse` clearing a fresh `Blocked`). Claude's `Notification` is scoped to `permission_prompt` (unscoped a finished turn would report Blocked immediately).
 - **Precedence** in the refresh thread: fresh artifact with the turn over → `Ready` > window gone → `Exited` > hook status > pane-hash heuristic. **Purely additive** — no status file → the 15s pane-hash heuristic runs unchanged; a `working` record older than `HOOK_STALE_SECS` (300s) is distrusted. **Consumers**: an agent-reported `Blocked` fires the orchestrator stuck-task notification *immediately*, `Idle` keeps its 60s settle; a trust-blocked task is excluded. The merge-conflict trigger fires on `Ready`/`Idle` only.
-- **Binary-path drift**: the absolute `agtx` path is baked into the hook command + every MCP config. `write_skills_to_worktree` records the deploying binary and the board root (two lines) in `.agtx/deployed-by`; `refresh_stale_worktree_configs` re-deploys worktrees whose marker differs (`worktree_configs_stale`) at startup and after a join — a joined repo's worktrees then point `mcp-serve` at the workspace. A one-line marker from before the board line counts as stale (one redeploy after upgrade). **Not wired**: codex, opencode (TypeScript plugin API), copilot (support *unknown*).
+- **Binary-path drift**: the absolute `agtx` path is baked into the hook command + every MCP config. `write_skills_to_worktree` records the deploying binary and the board root (two lines) in `.agtx/deployed-by`; `refresh_stale_worktree_configs` re-deploys worktrees whose marker differs (`worktree_configs_stale`) at startup and after a join — a joined repo's worktrees then point `mcp-serve` at the workspace. A one-line marker from before the board line counts as stale (one redeploy after upgrade). The path comes from `crate::exe::agtx_binary_path()`, which drops the `" (deleted)"` suffix Linux gives `/proc/self/exe` once the running binary is replaced (dev-install, self-update); `hook_command` shell-quotes a path holding anything but plain path characters (agents run hooks via `sh -c`; Claude treats a syntax error's exit 2 as a block). **Not wired**: codex, opencode (TypeScript plugin API), copilot (support *unknown*).
 
 ### Epics and Swimlanes
 An **epic** is a task row with `kind = epic` (`TaskKind`); a child points at it with `parent_id`. Single repo only. `TaskStatus` keeps its five values — an epic's state is **derived** (`epic_state`: Backlog / Researching / Tracking / Done; `EpicProgress`, `ready_to_close`), never stored.

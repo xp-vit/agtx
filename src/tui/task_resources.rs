@@ -778,6 +778,12 @@ pub(super) struct SetupParams {
     /// a thread with no config.
     pub(super) profile: Option<String>,
     pub(super) profile_env: Vec<(String, String)>,
+    /// A restart of a session in a worktree that was already set up (research
+    /// restarted with `R`): the project's `copy_files`/`copy_dirs`/`init_script`
+    /// and the plugin's `init_script` are not run again — they already ran, and
+    /// rerunning them could clobber the agent's work. Skills, hooks, MCP configs
+    /// and references are still redeployed.
+    pub(super) restart: bool,
 }
 
 /// Set up a worktree and tmux window for a task.
@@ -817,6 +823,7 @@ pub(super) fn setup_task_worktree(
         skill_cmd,
         profile,
         profile_env,
+        restart,
     } = params;
     let (repo_root, board_root) = (repo_root.as_path(), board_root.as_path());
     let (skip_init_scripts, agent_hooks) = (*skip_init_scripts, *agent_hooks);
@@ -880,8 +887,9 @@ pub(super) fn setup_task_worktree(
             Some(parts.join(","))
         }
     };
-    // A scratch directory has no repository to copy from or initialise.
-    let init_warnings = if scratch {
+    // A scratch directory has no repository to copy from or initialise; a
+    // restart reuses a worktree that was initialised when it was first set up.
+    let init_warnings = if scratch || *restart {
         Vec::new()
     } else {
         git_ops.initialize_worktree(
@@ -960,7 +968,7 @@ pub(super) fn setup_task_worktree(
 
     // Run plugin init_script (in addition to project init_script)
     // Supports {agent} placeholder for agent-specific initialization
-    if !skip_init_scripts {
+    if !skip_init_scripts && !*restart {
         if let Some(ref p) = plugin {
             if let Some(ref script) = p.init_script {
                 let script = script.replace("{agent}", agent_name);

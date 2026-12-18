@@ -542,6 +542,17 @@ impl Database {
         Ok(())
     }
 
+    /// Re-stamp `phase_entered_at` without a status change — a phase restarted
+    /// in place (research restarted on a Backlog task). `update_task` stamps only
+    /// when the status changes, so it cannot do this.
+    pub fn stamp_phase_entered(&self, task_id: &str, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET phase_entered_at = ?2 WHERE id = ?1",
+            params![task_id, at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     /// Swap two tasks' manual positions, in one transaction — the board's
     /// `J`/`K` reorder. When both hold the same position (two tasks created in
     /// the same millisecond), `b` is first moved one past `a`, so the swap

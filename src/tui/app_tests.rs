@@ -2069,6 +2069,7 @@ fn test_setup_task_worktree_success() {
             skill_cmd: None,
             profile: None,
             profile_env: Vec::new(),
+            restart: false,
         },
         &mock_tmux,
         &mock_git,
@@ -2148,6 +2149,7 @@ fn setup_task_worktree_puts_the_profile_on_the_window() {
                 "CLAUDE_CONFIG_DIR".to_string(),
                 "/home/u/.claude-work".to_string(),
             )],
+            restart: false,
         },
         &mock_tmux,
         &mock_git,
@@ -2247,6 +2249,7 @@ fn test_setup_task_worktree_sets_task_fields() {
             skill_cmd: None,
             profile: None,
             profile_env: Vec::new(),
+            restart: false,
         },
         &mock_tmux,
         &mock_git,
@@ -2330,6 +2333,7 @@ fn test_setup_task_worktree_worktree_creation_fails() {
             skill_cmd: None,
             profile: None,
             profile_env: Vec::new(),
+            restart: false,
         },
         &mock_tmux,
         &mock_git,
@@ -2401,6 +2405,7 @@ fn test_setup_task_worktree_tmux_window_fails() {
             skill_cmd: None,
             profile: None,
             profile_env: Vec::new(),
+            restart: false,
         },
         &mock_tmux,
         &mock_git,
@@ -2468,6 +2473,7 @@ fn test_setup_task_worktree_creates_session_when_missing() {
             skill_cmd: None,
             profile: None,
             profile_env: Vec::new(),
+            restart: false,
         },
         &mock_tmux,
         &mock_git,
@@ -2538,6 +2544,7 @@ fn test_setup_task_worktree_passes_init_config() {
             skill_cmd: None,
             profile: None,
             profile_env: Vec::new(),
+            restart: false,
         },
         &mock_tmux,
         &mock_git,
@@ -10717,7 +10724,7 @@ fn test_start_research_returns_early_if_setup_in_progress() {
     let (_tx, rx) = std::sync::mpsc::channel::<SetupResult>();
     app.state.setup_rx = Some(rx);
 
-    app.start_research("r1").unwrap();
+    app.start_research("r1", false).unwrap();
 
     // setup_rx should still be set (wasn't cleared or replaced)
     assert!(app.state.setup_rx.is_some());
@@ -10732,7 +10739,7 @@ fn test_start_research_warns_when_plugin_has_no_research_command() {
     // start_research stamps plugin from config.workflow_plugin — set openspec which has no research cmd
     app.state.config.workflow_plugin = Some("openspec".to_string());
 
-    app.start_research("r2").unwrap();
+    app.start_research("r2", false).unwrap();
 
     assert!(app.state.warning_message.is_some());
     assert!(app.state.setup_rx.is_none());
@@ -10747,7 +10754,7 @@ fn test_start_research_spawns_setup_rx_for_valid_task() {
     task.plugin = Some("agtx".to_string());
     let mut app = make_app_with_task(&task, mock_tmux, MockGitOperations::new());
 
-    app.start_research("r3").unwrap();
+    app.start_research("r3", false).unwrap();
 
     // Background thread spawned → setup_rx set
     assert!(app.state.setup_rx.is_some());
@@ -10762,7 +10769,7 @@ fn test_start_research_returns_early_for_missing_task() {
     let mut app = make_app_with_task(&task, mock_tmux, MockGitOperations::new());
 
     // Call with a task ID that doesn't exist in DB
-    app.start_research("nonexistent-id").unwrap();
+    app.start_research("nonexistent-id", false).unwrap();
 
     assert!(app.state.setup_rx.is_none());
     assert!(app.state.warning_message.is_none());
@@ -15106,8 +15113,7 @@ fn test_deploy_writes_a_binary_marker() {
     write_skills_to_worktree(&wt, dir.path(), &None, &["claude"], true);
 
     let marker = read_deploy_marker(dir.path()).expect("marker missing");
-    let current = std::env::current_exe()
-        .unwrap()
+    let current = crate::exe::agtx_binary_path()
         .to_string_lossy()
         .to_string();
     assert_eq!(marker, format!("{}\n{}", current, dir.path().display()));
@@ -15124,7 +15130,7 @@ fn a_worktree_deployed_for_another_board_is_stale() {
     let wt = dir.path().to_string_lossy().to_string();
     let repo = dir.path().join("repo");
     write_skills_to_worktree(&wt, &repo, &None, &["claude"], false);
-    let bin = std::env::current_exe().unwrap().to_string_lossy().to_string();
+    let bin = crate::exe::agtx_binary_path().to_string_lossy().to_string();
 
     assert!(!worktree_configs_stale(dir.path(), &bin, &repo));
     assert!(worktree_configs_stale(dir.path(), &bin, dir.path()));
@@ -15174,6 +15180,41 @@ fn test_is_agtx_hook_command_ignores_unrelated_hooks() {
     assert!(!is_agtx_hook_command("my-own-linter --fix"));
     // A user hook that merely mentions agtx must not be treated as ours.
     assert!(!is_agtx_hook_command("echo agtx is running"));
+}
+
+/// A binary replaced while running reads as `<path> (deleted)`. Claude runs
+/// hooks through `sh -c`, and an unquoted `(` is a syntax error (exit 2), which
+/// on `UserPromptSubmit` blocks the prompt. The path must be one shell word.
+#[test]
+fn hook_command_quotes_a_path_the_shell_would_split() {
+    let cmd = hook_command("/a b/agtx (deleted)", "claude");
+    assert_eq!(cmd, "'/a b/agtx (deleted)' hook --env claude");
+    assert!(is_agtx_hook_command(&cmd));
+    let status = std::process::Command::new("sh")
+        .arg("-n")
+        .arg("-c")
+        .arg(format!("{cmd} ; exit 0"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "not valid shell: {cmd}");
+}
+
+#[test]
+fn hook_command_leaves_a_plain_path_unquoted() {
+    assert_eq!(
+        hook_command("/usr/bin/agtx", "claude"),
+        "/usr/bin/agtx hook --env claude"
+    );
+    assert_eq!(
+        hook_command("/home/u/.cargo/bin/agtx-1.0_rc+x", "codex"),
+        "/home/u/.cargo/bin/agtx-1.0_rc+x hook --env codex"
+    );
+}
+
+#[test]
+fn opencode_plugin_escapes_the_binary_path_as_a_js_string() {
+    let js = opencode_plugin(r#"/a"b\c/agtx"#);
+    assert!(js.contains(r#"const AGTX = "/a\"b\\c/agtx""#), "{js}");
 }
 
 /// Claude Code ~2.1 gates `--dangerously-skip-permissions` behind an interactive
@@ -19258,6 +19299,7 @@ fn ws_params(repo_root: &Path, board_root: &Path, mode: WorktreeMode) -> SetupPa
         skill_cmd: None,
         profile: None,
         profile_env: Vec::new(),
+        restart: false,
     }
 }
 
@@ -22012,4 +22054,246 @@ fn mcp_move_to_review_sends_and_saves() {
     let task = stored_task(&app, "t1");
     assert_eq!(task.status, TaskStatus::Review);
     assert_eq!(task.agent, "codex");
+}
+
+// --- restarting research ---
+
+#[cfg(feature = "test-mocks")]
+fn research_task_with_session(app: &mut App, session: Option<&str>) -> Task {
+    let mut task = Task::new("Investigate", "claude", "p");
+    task.plugin = Some("agtx".to_string());
+    task.session_name = session.map(str::to_string);
+    let db = app.state.db.as_ref().unwrap();
+    db.create_task(&task).unwrap();
+    app.refresh_tasks().unwrap();
+    assert!(app.state.board.select_task_by_id(&task.id));
+    task
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn r_on_a_backlog_task_without_a_session_starts_research() {
+    let mut task = Task::new("Investigate", "claude", "p");
+    task.plugin = Some("agtx".to_string());
+    let mut app = make_app_with_task(&task, MockTmuxOperations::new(), MockGitOperations::new());
+    assert!(app.state.board.select_task_by_id(&task.id));
+    press_key(&mut app, KeyCode::Char('R'));
+    assert!(app.state.restart_research_popup.is_none());
+    assert!(app.state.setup_rx.is_some(), "research setup started");
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn r_on_a_task_with_a_session_asks_first_and_n_or_esc_changes_nothing() {
+    let mut app = make_test_app();
+    let task = research_task_with_session(&mut app, Some("p:task-old"));
+    let before = stored(&app, &task.id);
+
+    for cancel in [KeyCode::Char('n'), KeyCode::Esc] {
+        press_key(&mut app, KeyCode::Char('R'));
+        let popup = app.state.restart_research_popup.clone().expect("asks first");
+        assert_eq!(popup.task_id, task.id);
+        assert!(app.state.setup_rx.is_none());
+
+        // Unrelated keys leave the question open.
+        press_key(&mut app, KeyCode::Char('x'));
+        assert!(app.state.restart_research_popup.is_some());
+
+        press_key(&mut app, cancel);
+        assert!(app.state.restart_research_popup.is_none());
+        assert!(app.state.setup_rx.is_none());
+        let after = stored(&app, &task.id);
+        assert_eq!(after.session_name, before.session_name);
+        assert_eq!(after.phase_entered_at, before.phase_entered_at);
+    }
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn r_with_a_setup_running_warns_instead_of_asking() {
+    let mut app = make_test_app();
+    research_task_with_session(&mut app, Some("p:task-old"));
+    let _slot = occupy_setup_slot(&mut app);
+    press_key(&mut app, KeyCode::Char('R'));
+    assert!(app.state.restart_research_popup.is_none());
+    let warning = app.state.warning_message.take().unwrap().0;
+    assert!(warning.contains("already running"), "{warning}");
+}
+
+/// `y` closes the old window, re-stamps the phase and starts a fresh research
+/// session in the same directory — without running the init work again.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn y_restarts_research_killing_the_old_window_and_skipping_init() {
+    let project = tempfile::tempdir().unwrap();
+    let (killed_tx, killed_rx) = mpsc::channel::<String>();
+    let killed_tx = std::sync::Mutex::new(killed_tx);
+    let (created_tx, created_rx) = mpsc::channel::<String>();
+    let created_tx = std::sync::Mutex::new(created_tx);
+    let (init_tx, init_rx) = mpsc::channel::<()>();
+    let init_tx = std::sync::Mutex::new(init_tx);
+
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux
+        .expect_window_exists()
+        .returning(|t| Ok(t == "p:task-old"));
+    mock_tmux.expect_has_session().returning(|_| true);
+    mock_tmux.expect_pane_pid().returning(|_| None);
+    mock_tmux.expect_kill_window().returning(move |t| {
+        let _ = killed_tx.lock().unwrap().send(t.to_string());
+        Ok(())
+    });
+    mock_tmux
+        .expect_create_window()
+        .returning(move |_, name, _, _, _, _| {
+            let _ = created_tx.lock().unwrap().send(name.to_string());
+            Ok(())
+        });
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_initialize_worktree()
+        .returning(move |_, _, _, _, _| {
+            let _ = init_tx.lock().unwrap().send(());
+            vec![]
+        });
+    let mut mock_registry = MockAgentRegistry::new();
+    mock_registry.expect_get().returning(|_| {
+        let mut agent = MockAgentOperations::new();
+        agent
+            .expect_prompt_injection()
+            .returning(|| crate::agent::PromptInjection::Argv);
+        agent
+            .expect_build_interactive_command()
+            .returning(|_| "mock-agent".into());
+        Arc::new(agent)
+    });
+    let mut app = App::new_for_test(
+        Some(project.path().to_path_buf()),
+        Arc::new(mock_tmux),
+        Arc::new(mock_git),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(mock_registry),
+    )
+    .unwrap();
+    app.state.config.skip_worktree = true;
+    let task = research_task_with_session(&mut app, Some("p:task-old"));
+    let before = stored(&app, &task.id).phase_entered_at.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    press_key(&mut app, KeyCode::Char('R'));
+    press_key(&mut app, KeyCode::Char('y'));
+
+    assert!(app.state.restart_research_popup.is_none());
+    assert!(app.state.setup_rx.is_some(), "a fresh setup started");
+    assert!(stored(&app, &task.id).phase_entered_at.unwrap() > before);
+    assert_eq!(
+        killed_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+        "p:task-old"
+    );
+    created_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a new window was opened");
+    assert!(
+        init_rx.try_recv().is_err(),
+        "a restart must not run copy_files / init_script again"
+    );
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn a_restart_skips_the_plugin_init_script_but_redeploys_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plugin = skills::load_bundled_plugin("agtx").unwrap();
+    plugin.init_script = Some("touch init-ran".to_string());
+
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_has_session().returning(|_| true);
+    mock_tmux
+        .expect_create_window()
+        .returning(|_, _, _, _, _, _| Ok(()));
+    let mock_git = MockGitOperations::new(); // initialize_worktree must not be called
+    let mut mock_agent = MockAgentOperations::new();
+    mock_agent
+        .expect_prompt_injection()
+        .returning(|| crate::agent::PromptInjection::Argv);
+    mock_agent
+        .expect_build_interactive_command()
+        .returning(|_| "mock-agent".into());
+
+    let mut task = Task::new("t", "claude", "p");
+    let mut params = ws_params(dir.path(), dir.path(), WorktreeMode::InPlace);
+    params.workspace = false;
+    params.skip_init_scripts = false;
+    params.plugin = Some(plugin);
+    params.restart = true;
+    setup_task_worktree(&mut task, &params, &mock_tmux, &mock_git, &mock_agent).unwrap();
+
+    assert!(!dir.path().join("init-ran").exists());
+    assert!(dir.path().join(".agtx/skills").exists(), "skills redeployed");
+
+    // Without the flag the plugin init_script runs (control).
+    let mut mock_git = MockGitOperations::new();
+    mock_git
+        .expect_initialize_worktree()
+        .returning(|_, _, _, _, _| vec![]);
+    params.restart = false;
+    setup_task_worktree(&mut task, &params, &mock_tmux, &mock_git, &mock_agent).unwrap();
+    assert!(dir.path().join("init-ran").exists());
+}
+
+#[test]
+#[cfg(feature = "test-mocks")]
+fn mcp_research_on_a_task_with_a_session_queues_a_restart() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = make_test_app_at(dir.path());
+    let _slot = occupy_setup_slot(&mut app);
+
+    let mut with_session = Task::new("with session", "claude", "p1");
+    with_session.session_name = Some("p1:task-x".to_string());
+    let fresh = Task::new("fresh", "claude", "p1");
+    for t in [&with_session, &fresh] {
+        app.state.db.as_ref().unwrap().create_task(t).unwrap();
+        let req = TransitionRequest::new(&t.id, "research");
+        app.state
+            .db
+            .as_ref()
+            .unwrap()
+            .create_transition_request(&req)
+            .unwrap();
+        app.execute_transition_request(&req).unwrap();
+    }
+
+    assert_eq!(app.state.setup_queue.len(), 2);
+    assert_eq!(app.state.setup_queue[0].intent, SetupIntent::RestartResearch);
+    assert_eq!(app.state.setup_queue[1].intent, SetupIntent::Research);
+}
+
+#[test]
+fn research_artifact_fresh_compares_against_the_phase_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().to_string_lossy().to_string();
+    let plugin = skills::load_bundled_plugin("agtx");
+    let template = plugin
+        .as_ref()
+        .unwrap()
+        .artifacts
+        .research
+        .clone()
+        .unwrap()
+        .replace("{task_id}", "t1");
+    let path = dir.path().join(&template);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "old research").unwrap();
+    let mtime: chrono::DateTime<chrono::Utc> =
+        std::fs::metadata(&path).unwrap().modified().unwrap().into();
+
+    let later = mtime + chrono::Duration::seconds(10);
+    let earlier = mtime - chrono::Duration::seconds(10);
+    assert!(!research_artifact_fresh(&wt, "t1", &plugin, Some(later)));
+    assert!(research_artifact_fresh(&wt, "t1", &plugin, Some(earlier)));
+    assert!(research_artifact_fresh(&wt, "t1", &plugin, None), "no stamp: existence");
+    std::fs::remove_file(&path).unwrap();
+    assert!(!research_artifact_fresh(&wt, "t1", &plugin, None));
 }

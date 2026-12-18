@@ -106,7 +106,7 @@ impl ServeSession {
     /// Both require pairing: `ServeOptions::is_loopback` counts a tunnel as
     /// exposure even though the bind address says otherwise.
     pub fn start(port: u16, reach: Reach) -> Result<Self> {
-        let exe = std::env::current_exe().context("locating the agtx binary")?;
+        let exe = crate::exe::agtx_binary_path();
         let code = uuid::Uuid::new_v4().simple().to_string();
         // Recorded against every device the child pairs, so a device can be
         // traced back to the session that issued it. Not a lifetime: pairings
