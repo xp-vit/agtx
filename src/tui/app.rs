@@ -605,6 +605,7 @@ struct AppState {
     trust_confirm_popup: Option<TrustConfirmPopup>,
     /// `J` on a workspace's repo row: join that repository's own board into it.
     join_confirm_popup: Option<JoinConfirmPopup>,
+    restart_research_popup: Option<RestartResearchConfirmPopup>,
     /// `x` on a workspace's repo row: take that repository off the board.
     repo_remove_popup: Option<RepoRemovePopup>,
     /// `a` on a workspace's sidebar rows: put a child repository on the board.
@@ -701,6 +702,10 @@ enum SetupIntent {
     /// Research if the task's plugin defines a research command, else planning.
     PluginDefault,
     Research,
+    /// Research on a task that already has a session: close it and start a
+    /// fresh one in the same worktree. Its own intent, so the dependency
+    /// overlay's `PluginDefault` never restarts a running session.
+    RestartResearch,
     Planning,
     Running,
 }
@@ -1152,6 +1157,14 @@ struct JoinConfirmPopup {
     task_count: usize,
 }
 
+/// Confirmation before restarting research on a Backlog task that already has
+/// a session: the restart closes the running agent.
+#[derive(Debug, Clone)]
+struct RestartResearchConfirmPopup {
+    task_id: String,
+    task_title: String,
+}
+
 /// A bordered, centred popup sized to its lines, clamped to `area`.
 fn draw_text_popup(frame: &mut Frame, area: Rect, title: &'static str, lines: Vec<Line<'static>>) {
     let widest = lines.iter().map(|l| l.width()).max().unwrap_or(60);
@@ -1592,6 +1605,7 @@ impl App {
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
+                restart_research_popup: None,
                 repo_remove_popup: None,
                 repo_add_popup: None,
                 phase_status_cache: HashMap::new(),
@@ -1898,6 +1912,7 @@ impl App {
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
+                restart_research_popup: None,
                 repo_remove_popup: None,
                 repo_add_popup: None,
                 phase_status_cache: HashMap::new(),
@@ -3336,6 +3351,24 @@ impl App {
                 .alignment(ratatui::layout::Alignment::Center)
                 .wrap(Wrap { trim: false });
             frame.render_widget(content, inner);
+        }
+
+        if let Some(ref popup) = state.restart_research_popup {
+            let lines: Vec<Line<'static>> = vec![
+                Line::from(Span::styled(
+                    format!("Restart research on \"{}\"?", popup.task_title),
+                    Style::default().fg(Color::White).bold(),
+                )),
+                Line::from(String::new()),
+                Line::from("The current agent session is closed. The worktree and its files".to_string()),
+                Line::from("are kept; init scripts and copy_files are not run again.".to_string()),
+                Line::from(String::new()),
+                Line::from(Span::styled(
+                    "[y] restart   [n/Esc] cancel".to_string(),
+                    Style::default().fg(hex_to_color(&state.config.theme.color_accent)),
+                )),
+            ];
+            draw_text_popup(frame, area, " Restart Research ", lines);
         }
 
         // Join confirmation popup
@@ -5008,6 +5041,10 @@ impl App {
             return self.handle_join_confirm_key(key);
         }
 
+        if self.state.restart_research_popup.is_some() {
+            return self.handle_restart_research_confirm_key(key);
+        }
+
         if self.state.repo_remove_popup.is_some() {
             return self.handle_repo_remove_key(key);
         }
@@ -5353,6 +5390,70 @@ impl App {
             repo_root,
             task_count,
         });
+    }
+
+    /// `R` on a Backlog task: start research, or — when the task already has a
+    /// session — ask before restarting it, since that closes the running agent.
+    fn research_key(&mut self) -> Result<()> {
+        let Some(task) = self.state.board.selected_task() else {
+            return Ok(());
+        };
+        if task.status != TaskStatus::Backlog {
+            return Ok(());
+        }
+        let task_id = task.id.clone();
+        if task.session_name.is_none() {
+            return self.start_research(&task_id, false);
+        }
+        if self.state.setup_rx.is_some() {
+            self.state.warning_message = Some((
+                "A worktree setup is already running — try again shortly".to_string(),
+                Instant::now(),
+            ));
+            return Ok(());
+        }
+        self.state.restart_research_popup = Some(RestartResearchConfirmPopup {
+            task_id,
+            task_title: task.title.clone(),
+        });
+        Ok(())
+    }
+
+    /// Restarting closes a live agent, so it takes a deliberate `y`.
+    fn handle_restart_research_confirm_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+    ) -> Result<()> {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {}
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.state.restart_research_popup = None;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        let Some(popup) = self.state.restart_research_popup.take() else {
+            return Ok(());
+        };
+        // Re-check: the task may have moved on while the popup was open.
+        let task = self
+            .state
+            .db
+            .as_ref()
+            .and_then(|db| db.get_task(&popup.task_id).ok().flatten());
+        match task {
+            Some(t) if t.status == TaskStatus::Backlog => {
+                let restart = t.session_name.is_some();
+                self.start_research(&t.id, restart)
+            }
+            _ => {
+                self.state.warning_message = Some((
+                    "The task is no longer in Backlog — research not restarted".to_string(),
+                    Instant::now(),
+                ));
+                Ok(())
+            }
+        }
     }
 
     /// One-way and board-changing, so it takes a deliberate `y`, like trust.
@@ -6914,14 +7015,7 @@ impl App {
             KeyCode::Char('z') => {
                 self.state.board.toggle_collapse();
             }
-            KeyCode::Char('R') => {
-                if let Some(task) = self.state.board.selected_task() {
-                    if task.status == TaskStatus::Backlog && task.session_name.is_none() {
-                        let task_id = task.id.clone();
-                        self.start_research(&task_id)?;
-                    }
-                }
-            }
+            KeyCode::Char('R') => self.research_key()?,
             KeyCode::Char('r') => {
                 if let Some(task) = self.state.board.selected_task() {
                     let task_id = task.id.clone();
@@ -9325,8 +9419,13 @@ impl App {
         Ok(false)
     }
 
-    /// Start a research session for a Backlog task (creates worktree, reused in planning)
-    fn start_research(&mut self, task_id: &str) -> Result<()> {
+    /// Start a research session for a Backlog task (creates worktree, reused in planning).
+    ///
+    /// `restart`: the task already has a session (a broken or stale research
+    /// run). Its window is reaped and killed, the phase is re-stamped so the old
+    /// `research.md` does not read as Ready, and setup skips the init work
+    /// (`SetupParams::restart`) but redeploys skills, hooks and MCP configs.
+    fn start_research(&mut self, task_id: &str, restart: bool) -> Result<()> {
         // Don't start if a setup is already in progress
         if self.state.setup_rx.is_some() {
             return Ok(());
@@ -9399,9 +9498,26 @@ impl App {
         // Research keeps the send-after-ready path for now: its skill is resolved
         // later in the thread, and the launch lane is planning-only. The prompt is
         // empty for the same reason — it is resolved after worktree creation.
-        let setup =
+        let mut setup =
             self.setup_params(&task, &agent_name, &plugin, &project_path, String::new(), None);
+        let old_target = if restart {
+            setup.restart = true;
+            self.state.stuck_task_notified.remove(&task_id);
+            self.state.stuck_task_idle_since.remove(&task_id);
+            self.state.phase_status_cache.remove(&task_id);
+            self.state.pane_content_hashes.remove(&task_id);
+            if let Some(db) = &self.state.db {
+                db.stamp_phase_entered(&task_id, chrono::Utc::now())?;
+            }
+            task.session_name.clone()
+        } else {
+            None
+        };
         std::thread::spawn(move || {
+            // Sequential, before setup creates a window that likely has the same name.
+            if let Some(old) = old_target {
+                replace_task_window(&task_id, &old, tmux_ops.as_ref());
+            }
             // Create a temporary task to pass to setup_task_worktree
             let mut tmp_task = Task::new(&task_title, &agent_name, &project_name);
             tmp_task.id = task_id.clone();
@@ -9599,13 +9715,7 @@ impl App {
         let profile_env = self.task_profile_env(&epic);
         std::thread::spawn(move || {
             if let Some(old) = old_target {
-                if tmux_ops.window_exists(&old).unwrap_or(false) {
-                    // Before the kill, while the pane's descendants can still be
-                    // attributed to this task — and before the new window exists,
-                    // since it carries the same AGTX_TASK_ID.
-                    reap_task_processes(&task_id, &old, tmux_ops.as_ref());
-                    let _ = tmux_ops.kill_window(&old);
-                }
+                replace_task_window(&task_id, &old, tmux_ops.as_ref());
             }
             // Redeploy, so a worktree researched by an older binary has the split skill.
             let agent_refs: Vec<&str> = all_agents.iter().map(|s| s.as_str()).collect();
@@ -10340,7 +10450,11 @@ impl App {
             // `?` would abandon everything queued behind it and leave every one
             // of their requests pending.
             let started = match intent {
-                SetupIntent::Research => self.start_research(&task_id),
+                SetupIntent::Research => self.start_research(&task_id, false),
+                // Degrades to a plain start if the session vanished while queued.
+                SetupIntent::RestartResearch => {
+                    self.start_research(&task_id, task.session_name.is_some())
+                }
                 SetupIntent::Planning => self.start_planning_from_backlog(&task_id),
                 SetupIntent::Running => self.move_backlog_to_running_by_id(&task_id),
                 SetupIntent::PluginDefault => unreachable!("resolved above"),
@@ -11022,12 +11136,13 @@ impl App {
                         task.status.as_str()
                     );
                 }
-                if task.session_name.is_some() {
-                    anyhow::bail!(
-                        "Task already has an active session (research may already be running)"
-                    );
-                }
-                return self.queue_backlog_setup(req, SetupIntent::Research);
+                // The request is the explicit ask: no confirmation, unlike `R`.
+                let intent = if task.session_name.is_some() {
+                    SetupIntent::RestartResearch
+                } else {
+                    SetupIntent::Research
+                };
+                return self.queue_backlog_setup(req, intent);
             }
             "move_forward" => {
                 if task.status == TaskStatus::Backlog {
@@ -11479,8 +11594,7 @@ impl App {
         let agent = self.state.agent_registry.get(&default_agent);
         let project_path_str = project_path.to_string_lossy().to_string();
 
-        let agtx_bin = std::env::current_exe()
-            .unwrap_or_else(|_| PathBuf::from("agtx"))
+        let agtx_bin = crate::exe::agtx_binary_path()
             .to_string_lossy()
             .to_string();
         // MCP registration is agent-appropriate and self-cleaning: Claude
@@ -11809,6 +11923,7 @@ impl App {
             skill_cmd,
             profile_env: profile_env_for(config, &task.id, profile.as_deref()),
             profile,
+            restart: false,
         }
     }
 
@@ -12311,7 +12426,9 @@ impl App {
 
                     let found = worktree_path
                         .as_ref()
-                        .is_some_and(|wt| research_artifact_exists(wt, &task_id, plugin));
+                        .is_some_and(|wt| {
+                            research_artifact_fresh(wt, &task_id, plugin, phase_entered_at)
+                        });
                     if found {
                         PhaseStatus::Ready
                     } else {
@@ -15567,6 +15684,41 @@ fn research_artifact_exists(
     artifact_path_exists(worktree_path, &rel_template, 1)
 }
 
+/// The research artifact, written since `entered_at` — the readiness half of
+/// [`research_artifact_exists`], as [`phase_artifact_fresh`] is for the other
+/// phases. A Backlog task's stamp is its creation time, re-stamped when its
+/// research is restarted (`Database::stamp_phase_entered`), so a `research.md`
+/// left by the previous run does not read as Ready. No stamp, or a `*` template,
+/// falls back to existence. Gating callers keep `research_artifact_exists`.
+fn research_artifact_fresh(
+    worktree_path: &str,
+    task_id: &str,
+    plugin: &Option<WorkflowPlugin>,
+    entered_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> bool {
+    let Some(entered_at) = entered_at else {
+        return research_artifact_exists(worktree_path, task_id, plugin);
+    };
+    let Some(template) = plugin
+        .as_ref()
+        .and_then(|p| p.artifacts.research.as_deref())
+    else {
+        return false;
+    };
+    let rel_template = template.replace("{task_id}", task_id);
+    if rel_template.contains('*') {
+        return artifact_path_exists(worktree_path, &rel_template, 1);
+    }
+    let entered_at = std::time::SystemTime::from(entered_at);
+    // Research is always cycle 1
+    ["01", "1"].iter().any(|phase_str| {
+        let full = Path::new(worktree_path).join(rel_template.replace("{phase}", phase_str));
+        std::fs::metadata(&full)
+            .and_then(|m| m.modified())
+            .is_ok_and(|mtime| mtime >= entered_at)
+    })
+}
+
 /// Determine the phase variant name based on whether prior-phase artifacts exist.
 /// Returns the base phase name or a `_with_*` variant.
 fn determine_phase_variant(
@@ -16572,6 +16724,19 @@ fn agent_trust_home() -> Option<PathBuf> {
     std::env::var("HOME").ok().map(PathBuf::from)
 }
 
+/// Close a task's old session window so a fresh one can replace it.
+///
+/// Reaps first, while the pane's descendants can still be attributed to this
+/// task — and before the new window exists, since it carries the same
+/// AGTX_TASK_ID. Run on the thread that then creates the new window, so the
+/// kill finishes before a window of the same name is opened.
+fn replace_task_window(task_id: &str, old_target: &str, tmux_ops: &dyn TmuxOperations) {
+    if tmux_ops.window_exists(old_target).unwrap_or(false) {
+        reap_task_processes(task_id, old_target, tmux_ops);
+        let _ = tmux_ops.kill_window(old_target);
+    }
+}
+
 /// Write skill files to a worktree's .agtx/skills/ directory and agent-native discovery paths.
 /// `agent_names` determines which native paths to use (e.g. `.claude/commands/agtx/` for Claude).
 /// When multiple agents are configured for different phases, skills are deployed for all of them.
@@ -16580,8 +16745,26 @@ fn agent_trust_home() -> Option<PathBuf> {
 /// Task-agnostic: the hook reads AGTX_TASK_ID / AGTX_WORKTREE from the window
 /// env. Baking the task id in breaks `skip_worktree`, where every task shares one
 /// config file.
+///
+/// Agents run the command through `sh -c`, so the binary path is shell-quoted
+/// when it holds anything but plain path characters. Claude treats a hook's
+/// exit 2 as "block", so an unquoted `(` — a syntax error, exit 2 — would drop
+/// the user's prompt on `UserPromptSubmit`.
 fn hook_command(agtx_bin: &str, agent: &str) -> String {
-    format!("{} hook --env {}", agtx_bin, agent)
+    format!("{} hook --env {}", shell_word(agtx_bin), agent)
+}
+
+/// `s` as one shell word: unchanged when every byte is a plain path character
+/// (so existing configs stay byte-identical), else single-quoted.
+fn shell_word(s: &str) -> std::borrow::Cow<'_, str> {
+    let plain = !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._+=:,@%-".contains(&b));
+    if plain {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(crate::tmux::single_quote(s))
+    }
 }
 
 /// The `{Event: [{matcher, hooks: [{type, command}]}]}` shape, which four of the
@@ -16621,7 +16804,7 @@ fn claude_shaped_hooks(
 /// nothing reads after the join.
 ///
 /// The hook command and every MCP config embed an absolute path from
-/// `current_exe()`. After `cargo install`, a Homebrew upgrade, or a `cargo clean`
+/// `crate::exe::agtx_binary_path()`. After `cargo install`, a Homebrew upgrade, or a `cargo clean`
 /// following a debug-build session, those paths dangle: hooks stop reporting (the
 /// board silently falls back to the pane heuristic) and the task's MCP server
 /// stops resolving. Neither failure is visible.
@@ -16633,10 +16816,9 @@ fn refresh_stale_worktree_configs(
     project_path: PathBuf,
     agent_hooks: bool,
 ) {
-    let Ok(current_bin) = std::env::current_exe() else {
-        return;
-    };
-    let current_bin = current_bin.to_string_lossy().to_string();
+    let current_bin = crate::exe::agtx_binary_path()
+        .to_string_lossy()
+        .to_string();
 
     std::thread::spawn(move || {
         let mut plugin_cache: HashMap<Option<String>, Option<WorkflowPlugin>> = HashMap::new();
@@ -16943,8 +17125,7 @@ fn write_skills_to_worktree(
     // Write project-scoped MCP server config for each configured agent.
     // Use the project root path (not the worktree path) so the MCP server opens
     // the correct project DB where tasks are stored.
-    let agtx_bin = std::env::current_exe()
-        .unwrap_or_else(|_| std::path::PathBuf::from("agtx"))
+    let agtx_bin = crate::exe::agtx_binary_path()
         .to_string_lossy()
         .to_string();
     let project_path_str = project_path.to_string_lossy().to_string();
@@ -17203,7 +17384,7 @@ fn antigravity_hook_spec(
 fn opencode_plugin(agtx_bin: &str) -> String {
     const TEMPLATE: &str = r#"import { spawn } from "node:child_process"
 
-const AGTX = "__AGTX_BIN__"
+const AGTX = __AGTX_BIN__
 
 function report(event, dir) {
   try {
@@ -17262,7 +17443,10 @@ export default {
   },
 }
 "#;
-    TEMPLATE.replace("__AGTX_BIN__", agtx_bin)
+    // A JSON string is a valid JS string literal, so a `"` or `\` in the path
+    // cannot break out of it.
+    let literal = serde_json::to_string(agtx_bin).unwrap_or_else(|_| "\"agtx\"".to_string());
+    TEMPLATE.replace("__AGTX_BIN__", &literal)
 }
 
 /// Read a JSON file as an object, or an empty one if it is missing or not an

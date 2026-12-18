@@ -42,7 +42,7 @@ pub const HELP: &[HelpSection] = &[
         entries: &[
             e("m", "Move forward one column"),
             e("M", "Backlog straight to Running"),
-            e("R", "Start research on a Backlog task, in place"),
+            e("R", "Start research on a Backlog task, in place; restart it if it has a session (asks)"),
             e("r", "Review → Running, or Running → Planning"),
             e("p", "Review → Planning, next phase (cyclic plugins)"),
         ],
