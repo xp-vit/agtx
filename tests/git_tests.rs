@@ -1516,3 +1516,23 @@ fn commits_ahead_counts_head_against_the_base() {
     assert!(RealGitOps.commits_ahead(repo.path(), "-x").is_err());
     assert!(RealGitOps.commits_ahead(repo.path(), "").is_err());
 }
+
+#[test]
+fn init_repo_makes_a_plain_folder_a_repository() {
+    let dir = TempDir::new().unwrap();
+    assert!(!git::is_git_repo(dir.path()));
+    git::init_repo(dir.path()).unwrap();
+    assert!(git::is_git_toplevel(dir.path()));
+}
+
+#[test]
+fn init_repo_refuses_an_existing_dot_git() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join(".git"), "not a gitfile").unwrap();
+    let err = git::init_repo(dir.path()).unwrap_err().to_string();
+    assert!(err.contains("git status"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".git")).unwrap(),
+        "not a gitfile"
+    );
+}

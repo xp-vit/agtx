@@ -25,6 +25,32 @@ pub fn is_git_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Make `path` a git repository (`git init`, with the user's own default branch).
+///
+/// A `path` that already has a `.git` is refused: git is rejecting an existing
+/// repository there (dubious ownership, a corrupt `.git`), and initialising it
+/// again would not fix that.
+pub fn init_repo(path: &Path) -> Result<()> {
+    if path.join(".git").exists() {
+        anyhow::bail!(
+            "{} already has a .git that git does not accept; run `git status` there to see why",
+            path.display()
+        );
+    }
+    let output = Command::new("git")
+        .current_dir(path)
+        .arg("init")
+        .output()
+        .context("Failed to run git init")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// Get the root directory of the git repository
 pub fn repo_root(path: &Path) -> Result<std::path::PathBuf> {
     let output = Command::new("git")

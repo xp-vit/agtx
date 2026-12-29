@@ -486,12 +486,14 @@ color_popup_header = "#69fae7"  # Popup headers (light cyan)
 | Key | Action |
 |-----|--------|
 | `p` | Open the indexed-project list |
-| `n` | Adopt the current directory as a project (must be a git repo) and open it |
+| `n` | Adopt the current directory as a project and open it; if it is not a git repository, asks first and runs `git init` (`git::init_repo`) |
 | `j/k` or arrows | Navigate the project list |
 | `Enter` | Open the selected project |
 | `L` | Show the selected project's recent commits (read-only popup) |
 | `Esc` | Close the project list |
 | `q` | Quit |
+
+`handle_key` routes keys to an open popup in both modes, so a popup reachable on the dashboard must also be drawn by `draw_dashboard` — otherwise it takes every key while invisible.
 
 ### Dependency Graph Overlay (`D`)
 | Key | Action |
