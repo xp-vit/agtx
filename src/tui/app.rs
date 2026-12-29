@@ -605,6 +605,8 @@ struct AppState {
     trust_confirm_popup: Option<TrustConfirmPopup>,
     /// `J` on a workspace's repo row: join that repository's own board into it.
     join_confirm_popup: Option<JoinConfirmPopup>,
+    /// Dashboard `n` in a directory that is not a git repository.
+    init_repo_popup: Option<InitRepoConfirmPopup>,
     restart_research_popup: Option<RestartResearchConfirmPopup>,
     /// `x` on a workspace's repo row: take that repository off the board.
     repo_remove_popup: Option<RepoRemovePopup>,
@@ -1157,6 +1159,13 @@ struct JoinConfirmPopup {
     task_count: usize,
 }
 
+/// Confirmation before running `git init` in a directory the user wants as a
+/// project: agtx may have been started there by accident.
+#[derive(Debug, Clone)]
+struct InitRepoConfirmPopup {
+    path: PathBuf,
+}
+
 /// Confirmation before restarting research on a Backlog task that already has
 /// a session: the restart closes the running agent.
 #[derive(Debug, Clone)]
@@ -1194,6 +1203,65 @@ fn draw_text_popup(frame: &mut Frame, area: Rect, title: &'static str, lines: Ve
             .wrap(Wrap { trim: false }),
         inner,
     );
+}
+
+/// The `[u]` popup: the versions, and the install's progress. Drawn on the board
+/// and on the dashboard.
+fn draw_update_popup(state: &AppState, popup: &UpdatePopup, frame: &mut Frame, area: Rect) {
+    let popup_area = centered_rect(60, 30, area);
+    frame.render_widget(Clear, popup_area);
+
+    let main_block = Block::default()
+        .title(" Update Available ")
+        .borders(Borders::ALL)
+        .border_style(
+            Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
+        );
+    frame.render_widget(main_block, popup_area);
+
+    let inner = popup_area.inner(ratatui::layout::Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+
+    let selected = hex_to_color(&state.config.theme.color_selected);
+    let dimmed = hex_to_color(&state.config.theme.color_dimmed);
+    let mut lines: Vec<Line> = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  current ", Style::default().fg(dimmed)),
+            Span::styled(popup.info.current.to_string(), Style::default()),
+            Span::styled("  →  latest ", Style::default().fg(dimmed)),
+            Span::styled(
+                popup.info.latest.to_string(),
+                Style::default().fg(selected).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if !popup.info.html_url.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("  {}", popup.info.html_url),
+            Style::default().fg(dimmed),
+        )));
+    }
+    lines.push(Line::from(""));
+    match (&popup.status, popup.installing) {
+        (Some(status), _) => lines.push(Line::from(Span::styled(
+            format!("  {}", status),
+            Style::default().fg(selected),
+        ))),
+        (None, true) => lines.push(Line::from(Span::styled(
+            "  installing…",
+            Style::default().fg(selected),
+        ))),
+        (None, false) => lines.push(Line::from(Span::styled(
+            "  [Enter] install    [Esc] close",
+            Style::default().fg(dimmed),
+        ))),
+    }
+    let content = Paragraph::new(lines).wrap(Wrap { trim: false });
+    frame.render_widget(content, inner);
 }
 
 /// A footer message followed by whatever else the user should hear.
@@ -1605,6 +1673,7 @@ impl App {
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
+                init_repo_popup: None,
                 restart_research_popup: None,
                 repo_remove_popup: None,
                 repo_add_popup: None,
@@ -1912,6 +1981,7 @@ impl App {
                 review_confirm_popup: None,
                 trust_confirm_popup: None,
                 join_confirm_popup: None,
+                init_repo_popup: None,
                 restart_research_popup: None,
                 repo_remove_popup: None,
                 repo_add_popup: None,
@@ -3610,60 +3680,7 @@ impl App {
 
         // Update popup ([u])
         if let Some(ref popup) = state.update_popup {
-            let popup_area = centered_rect(60, 30, area);
-            frame.render_widget(Clear, popup_area);
-
-            let main_block = Block::default()
-                .title(" Update Available ")
-                .borders(Borders::ALL)
-                .border_style(
-                    Style::default().fg(hex_to_color(&state.config.theme.color_popup_border)),
-                );
-            frame.render_widget(main_block, popup_area);
-
-            let inner = popup_area.inner(ratatui::layout::Margin {
-                horizontal: 2,
-                vertical: 1,
-            });
-
-            let selected = hex_to_color(&state.config.theme.color_selected);
-            let dimmed = hex_to_color(&state.config.theme.color_dimmed);
-            let mut lines: Vec<Line> = vec![
-                Line::from(""),
-                Line::from(vec![
-                    Span::styled("  current ", Style::default().fg(dimmed)),
-                    Span::styled(popup.info.current.to_string(), Style::default()),
-                    Span::styled("  →  latest ", Style::default().fg(dimmed)),
-                    Span::styled(
-                        popup.info.latest.to_string(),
-                        Style::default().fg(selected).add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-            ];
-            if !popup.info.html_url.is_empty() {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    format!("  {}", popup.info.html_url),
-                    Style::default().fg(dimmed),
-                )));
-            }
-            lines.push(Line::from(""));
-            match (&popup.status, popup.installing) {
-                (Some(status), _) => lines.push(Line::from(Span::styled(
-                    format!("  {}", status),
-                    Style::default().fg(selected),
-                ))),
-                (None, true) => lines.push(Line::from(Span::styled(
-                    "  installing…",
-                    Style::default().fg(selected),
-                ))),
-                (None, false) => lines.push(Line::from(Span::styled(
-                    "  [Enter] install    [Esc] close",
-                    Style::default().fg(dimmed),
-                ))),
-            }
-            let content = Paragraph::new(lines).wrap(Wrap { trim: false });
-            frame.render_widget(content, inner);
+            draw_update_popup(state, popup, frame, area);
         }
 
         // Plugin selection popup
@@ -4984,6 +5001,31 @@ impl App {
         };
         frame.render_widget(footer, chunks[2]);
 
+        // `handle_key` gives an open popup every key in both modes, so each one
+        // reachable from here has to be drawn here too.
+        if let Some(ref popup) = state.update_popup {
+            draw_update_popup(state, popup, frame, area);
+        }
+        if let Some(ref editor) = state.config_editor {
+            draw_config_editor(state, editor, frame, area);
+        }
+        if let Some(ref popup) = state.init_repo_popup {
+            let lines: Vec<Line<'static>> = vec![
+                Line::from(Span::styled(
+                    popup.path.display().to_string(),
+                    Style::default().fg(Color::White).bold(),
+                )),
+                Line::from("is not a git repository."),
+                Line::from(""),
+                Line::from("Run `git init` here and create the project?"),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "[y] create   [n/Esc] cancel",
+                    Style::default().fg(hex_to_color(&state.config.theme.color_accent)),
+                )),
+            ];
+            draw_text_popup(frame, area, " New Project ", lines);
+        }
         if let Some(ref popup) = state.diff_popup {
             Self::draw_diff_popup(state, popup, frame, area);
         }
@@ -5039,6 +5081,10 @@ impl App {
 
         if self.state.join_confirm_popup.is_some() {
             return self.handle_join_confirm_key(key);
+        }
+
+        if self.state.init_repo_popup.is_some() {
+            return self.handle_init_repo_confirm_key(key);
         }
 
         if self.state.restart_research_popup.is_some() {
@@ -6723,7 +6769,9 @@ impl App {
     }
 
     fn handle_dashboard_key(&mut self, key: KeyCode) -> Result<()> {
-        if self.state.show_project_list {
+        // The same condition the list is drawn under, so keys always go to what
+        // is on screen.
+        if self.state.show_project_list && !self.state.projects.is_empty() {
             match key {
                 KeyCode::Char('q') => self.state.should_quit = true,
                 KeyCode::Char('j') | KeyCode::Down => {
@@ -6763,6 +6811,13 @@ impl App {
         } else {
             match key {
                 KeyCode::Char('q') => self.state.should_quit = true,
+                KeyCode::Char('p') if self.state.projects.is_empty() => {
+                    self.state.warning_message = Some((
+                        "No projects yet. Press [n] to create one in the current directory."
+                            .to_string(),
+                        Instant::now(),
+                    ));
+                }
                 KeyCode::Char('p') => {
                     self.state.show_project_list = true;
                 }
@@ -6771,32 +6826,71 @@ impl App {
                 }
                 KeyCode::Char('n') => {
                     let current_dir = std::env::current_dir()?;
-                    if crate::workspace::is_board_root(&current_dir) {
-                        let canonical = current_dir.canonicalize().unwrap_or(current_dir);
-                        let name = canonical
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("unknown")
-                            .to_string();
-                        let kind = if crate::workspace::is_workspace(&canonical) {
-                            ProjectKind::Workspace
-                        } else {
-                            ProjectKind::Project
-                        };
-                        let project = ProjectInfo {
-                            name: name.clone(),
-                            path: canonical.to_string_lossy().to_string(),
-                            kind,
-                        };
-                        self.switch_to_project(&project)?;
-                        self.state.mode = AppMode::Project(canonical);
-                        self.state.sidebar_visible = false;
-                    }
+                    self.create_project_at(&current_dir)?;
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Dashboard `n`: open `dir` as a project, asking first when that takes a
+    /// `git init`.
+    fn create_project_at(&mut self, dir: &Path) -> Result<()> {
+        // "No projects yet" stops being true here; do not carry it to the board.
+        self.state.warning_message = None;
+        if crate::workspace::is_board_root(dir) {
+            return self.open_project_at(dir);
+        }
+        self.state.init_repo_popup = Some(InitRepoConfirmPopup {
+            path: dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()),
+        });
+        Ok(())
+    }
+
+    /// Open `dir`, already a board root, as the current project.
+    fn open_project_at(&mut self, dir: &Path) -> Result<()> {
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let kind = if crate::workspace::is_workspace(&canonical) {
+            ProjectKind::Workspace
+        } else {
+            ProjectKind::Project
+        };
+        let project = ProjectInfo {
+            name,
+            path: canonical.to_string_lossy().to_string(),
+            kind,
+        };
+        self.switch_to_project(&project)?;
+        self.state.mode = AppMode::Project(canonical);
+        self.state.sidebar_visible = false;
+        Ok(())
+    }
+
+    /// It writes to the user's directory, so only a deliberate `y` proceeds.
+    fn handle_init_repo_confirm_key(&mut self, key: crossterm::event::KeyEvent) -> Result<()> {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {}
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                self.state.init_repo_popup = None;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        let Some(popup) = self.state.init_repo_popup.take() else {
+            return Ok(());
+        };
+        if let Err(e) = crate::git::init_repo(&popup.path) {
+            self.state.warning_message =
+                Some((format!("Could not create the project: {e:#}"), Instant::now()));
+            return Ok(());
+        }
+        self.open_project_at(&popup.path)
     }
 
     fn handle_normal_key(&mut self, key: KeyCode) -> Result<()> {

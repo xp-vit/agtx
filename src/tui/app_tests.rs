@@ -22297,3 +22297,144 @@ fn research_artifact_fresh_compares_against_the_phase_stamp() {
     std::fs::remove_file(&path).unwrap();
     assert!(!research_artifact_fresh(&wt, "t1", &plugin, None));
 }
+
+// ── dashboard: `n` in a new folder, and popups drawn there ───────────────────
+
+#[cfg(feature = "test-mocks")]
+fn dashboard_app(first_run: bool) -> App {
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_window_exists().returning(|_| Ok(false));
+    mock_tmux.expect_has_session().returning(|_| false);
+    mock_tmux.expect_create_session().returning(|_, _| Ok(()));
+    App::new_for_test_with_flags(
+        None,
+        Arc::new(mock_tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+        crate::FeatureFlags {
+            first_run,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn new_project_in_a_plain_folder_asks_before_git_init() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = dashboard_app(false);
+
+    for cancel in [KeyCode::Char('n'), KeyCode::Esc] {
+        app.create_project_at(dir.path()).unwrap();
+        let screen = render_project_list(&app.state, true, 120, 30);
+        let path = dir.path().canonicalize().unwrap();
+        assert!(screen.contains(&path.display().to_string()), "{screen}");
+        assert!(screen.contains("git init"), "{screen}");
+
+        // Only `y` answers yes.
+        press_key(&mut app, KeyCode::Enter);
+        assert!(app.state.init_repo_popup.is_some());
+
+        press_key(&mut app, cancel);
+        assert!(app.state.init_repo_popup.is_none());
+        assert!(matches!(app.state.mode, AppMode::Dashboard));
+        assert!(!dir.path().join(".git").exists());
+    }
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn confirming_a_new_project_inits_the_repo_and_opens_it() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap();
+    let mut app = dashboard_app(false);
+
+    app.create_project_at(dir.path()).unwrap();
+    press_key(&mut app, KeyCode::Char('y'));
+
+    assert!(path.join(".git").exists());
+    assert!(matches!(&app.state.mode, AppMode::Project(p) if *p == path));
+    assert_eq!(app.state.project_path.as_deref(), Some(path.as_path()));
+    let indexed = app.state.global_db.get_all_projects().unwrap();
+    assert!(indexed.iter().any(|p| p.path == path.to_string_lossy()));
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn new_project_in_an_existing_repo_opens_without_asking() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    crate::git::init_repo(dir.path()).unwrap();
+    let mut app = dashboard_app(false);
+
+    app.create_project_at(dir.path()).unwrap();
+    assert!(app.state.init_repo_popup.is_none());
+    assert!(matches!(app.state.mode, AppMode::Project(_)));
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn a_failed_git_init_stays_on_the_dashboard_and_says_why() {
+    let _data = redirect_data_dir();
+    let _config = redirect_config_dir();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".git"), "not a gitfile").unwrap();
+    let mut app = dashboard_app(false);
+
+    app.create_project_at(dir.path()).unwrap();
+    press_key(&mut app, KeyCode::Char('y'));
+
+    assert!(matches!(app.state.mode, AppMode::Dashboard));
+    assert!(app.state.init_repo_popup.is_none());
+    let (msg, _) = app.state.warning_message.as_ref().expect("a warning");
+    assert!(msg.contains("already has a .git"), "{msg}");
+}
+
+#[cfg(feature = "test-mocks")]
+#[test]
+fn p_without_projects_warns_and_leaves_the_options_live() {
+    let _config = redirect_config_dir();
+    let mut app = dashboard_app(false);
+    app.state.projects.clear();
+
+    press_key(&mut app, KeyCode::Char('p'));
+    assert!(!app.state.show_project_list);
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("No projects yet"), "{screen}");
+
+    // The hint must not outlive the key it asks for.
+    let dir = tempfile::tempdir().unwrap();
+    app.create_project_at(dir.path()).unwrap();
+    assert!(app.state.warning_message.is_none());
+    press_key(&mut app, KeyCode::Esc);
+
+    // An empty list is never drawn, so it must not take the keys either.
+    app.state.show_project_list = true;
+    app.state.update_available = Some(an_update());
+    press_key(&mut app, KeyCode::Char('u'));
+    assert!(app.state.update_popup.is_some());
+}
+
+/// Popups take every key in dashboard mode, so an undrawn one looks like a hang.
+#[cfg(feature = "test-mocks")]
+#[test]
+fn dashboard_draws_the_popups_that_take_its_keys() {
+    let _config = redirect_config_dir();
+    let app = dashboard_app(true);
+    assert!(app.state.config_editor.is_some());
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("Configuration"), "{screen}");
+
+    let mut app = dashboard_app(false);
+    app.state.update_available = Some(an_update());
+    press_key(&mut app, KeyCode::Char('u'));
+    let screen = render_project_list(&app.state, true, 100, 30);
+    assert!(screen.contains("Update Available"), "{screen}");
+}
