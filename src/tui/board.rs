@@ -74,7 +74,8 @@ impl BoardState {
     }
 
     /// Replaces the tasks and keeps the cursor valid: a lane that has gone
-    /// (its epic closed or lost its children) falls back to the default lane.
+    /// (its epic closed or lost its children) falls back to the default lane,
+    /// or to the first epic when the default lane has no cards.
     pub fn set_tasks(&mut self, tasks: Vec<Task>) {
         self.tasks = tasks;
         let lanes = self.lanes();
@@ -87,6 +88,9 @@ impl BoardState {
         }
         self.collapsed
             .retain(|id| lanes.iter().any(|l| l.epic_id.as_deref() == Some(id.as_str())));
+        if self.selected_lane.is_none() && self.default_lane_is_empty() {
+            self.focus_first_lane();
+        }
         self.clamp_row();
     }
 
@@ -123,6 +127,23 @@ impl BoardState {
     /// Whether the board has any epic lane. Without one it is a plain board.
     pub fn has_epic_lanes(&self) -> bool {
         !self.lane_epic_ids().is_empty()
+    }
+
+    /// Whether the default lane has no card in any column. Next to epic lanes it
+    /// is then drawn but is not a cursor stop: there is nothing in it to select.
+    fn default_lane_is_empty(&self) -> bool {
+        (0..TaskStatus::columns().len()).all(|c| self.tasks_in_cell(None, c).is_empty())
+    }
+
+    /// Puts the cursor on the first epic lane's header. Does nothing on a board
+    /// without epic lanes.
+    pub fn focus_first_lane(&mut self) {
+        let Some(id) = self.lane_epic_ids().first().map(|id| id.to_string()) else {
+            return;
+        };
+        self.selected_lane = Some(id);
+        self.header_focused = true;
+        self.selected_row = 0;
     }
 
     /// Where `task` is drawn.
@@ -364,7 +385,7 @@ impl BoardState {
     }
 
     /// Move selection down: off the header into the cell, within it, then into
-    /// the lane below.
+    /// the lane below. An empty default lane is not entered.
     pub fn move_down(&mut self) {
         let lanes = self.lanes();
         let idx = self.lane_index(&lanes);
@@ -382,6 +403,14 @@ impl BoardState {
         let Some(below) = lanes.get(idx + 1) else {
             return;
         };
+        if below.epic_id.is_none() && self.default_lane_is_empty() {
+            // From an empty cell nothing is selected, and staying put would make
+            // this key do nothing with no visible cursor: take the lane's header.
+            if count == 0 {
+                self.header_focused = true;
+            }
+            return;
+        }
         self.selected_lane = below.epic_id.clone();
         self.header_focused = below.epic_id.is_some();
         self.selected_row = 0;

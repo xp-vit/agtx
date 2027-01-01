@@ -1721,6 +1721,7 @@ impl App {
 
         // Load tasks if in project mode
         app.refresh_tasks()?;
+        app.state.board.focus_first_lane();
         // Load projects from global database
         app.refresh_projects()?;
 
@@ -13219,6 +13220,7 @@ impl App {
 
         // Reload tasks for new project
         self.refresh_tasks()?;
+        self.state.board.focus_first_lane();
 
         Ok(())
     }

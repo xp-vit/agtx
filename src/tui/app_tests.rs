@@ -18905,6 +18905,67 @@ fn stored(app: &App, id: &str) -> Task {
     app.state.db.as_ref().unwrap().get_task(id).unwrap().unwrap()
 }
 
+/// A board whose tasks all belong to an epic is usable from the first key.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn down_then_enter_opens_a_child_on_an_all_epic_board() {
+    let mut app = make_test_app();
+    let epic = store_epic(&mut app, "Payments");
+    let child = store_child(&mut app, "Refunds", &epic, TaskStatus::Backlog);
+    app.refresh_tasks().unwrap();
+
+    press_key(&mut app, KeyCode::Down);
+    press_key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.state.wizard.as_ref().unwrap().editing_task_id.as_deref(),
+        Some(child.id.as_str())
+    );
+}
+
+/// Switching projects opens on the first epic; a reload leaves the cursor alone.
+#[test]
+#[cfg(feature = "test-mocks")]
+fn switching_to_a_project_opens_on_its_first_epic() {
+    let _data_dir = redirect_data_dir();
+    let project_dir = tempfile::tempdir().unwrap();
+
+    let mut epic = Task::new("Payments", "claude", "p");
+    epic.kind = crate::db::TaskKind::Epic;
+    let mut child = Task::new("Refunds", "claude", "p");
+    child.parent_id = Some(epic.id.clone());
+    let loose = Task::new("Loose", "claude", "p");
+    let db = Database::open_project(project_dir.path()).unwrap();
+    for task in [&epic, &child, &loose] {
+        db.create_task(task).unwrap();
+    }
+    drop(db);
+
+    let mut mock_tmux = MockTmuxOperations::new();
+    mock_tmux.expect_window_exists().returning(|_| Ok(false));
+    mock_tmux.expect_has_session().returning(|_| false);
+    mock_tmux.expect_create_session().returning(|_, _| Ok(()));
+    let mut app = App::new_for_test(
+        Some(PathBuf::from("/tmp/test-project")),
+        Arc::new(mock_tmux),
+        Arc::new(MockGitOperations::new()),
+        Arc::new(MockGitProviderOperations::new()),
+        Arc::new(MockAgentRegistry::new()),
+    )
+    .unwrap();
+
+    app.switch_to_project_keep_sidebar(&ProjectInfo {
+        name: "shop".to_string(),
+        path: project_dir.path().to_string_lossy().to_string(),
+        kind: ProjectKind::Project,
+    })
+    .unwrap();
+    assert_eq!(app.state.board.selected_task().unwrap().id, epic.id);
+
+    assert!(app.state.board.select_task_by_id(&loose.id));
+    app.refresh_tasks().unwrap();
+    assert_eq!(app.state.board.selected_task().unwrap().id, loose.id);
+}
+
 #[test]
 #[cfg(feature = "test-mocks")]
 fn an_epic_never_moves_into_planning_or_running() {

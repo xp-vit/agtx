@@ -393,6 +393,143 @@ fn focus_active_task_finds_a_card_inside_an_epic_lane() {
     assert_eq!(board.selected_task().unwrap().id, running.id);
 }
 
+// === Opening position and the empty default lane ===
+
+fn selected_title(b: &BoardState) -> Option<&str> {
+    b.selected_task().map(|t| t.title.as_str())
+}
+
+#[test]
+fn an_all_epic_board_starts_on_the_first_epic() {
+    let e1 = epic("E1");
+    let e2 = epic("E2");
+    let a = child("a", &e1, TaskStatus::Backlog);
+    let b = child("b", &e2, TaskStatus::Backlog);
+    let mut board = board_with(vec![e1, e2, a, b]);
+
+    assert_eq!(selected_title(&board), Some("E1"));
+    assert!(board.header_focused);
+    board.move_down();
+    assert_eq!(selected_title(&board), Some("a"));
+}
+
+#[test]
+fn down_stops_at_the_last_child_when_the_default_lane_is_empty() {
+    let e = epic("E");
+    let a = child("a", &e, TaskStatus::Backlog);
+    let b = child("b", &e, TaskStatus::Backlog);
+    let mut board = board_with(vec![e, a, b]);
+
+    for _ in 0..10 {
+        board.move_down();
+    }
+    assert_eq!(selected_title(&board), Some("b"));
+    board.move_first();
+    assert_eq!(selected_title(&board), Some("E"));
+    board.move_last();
+    assert_eq!(selected_title(&board), Some("b"));
+    board.move_first();
+    board.page_down(10);
+    assert_eq!(selected_title(&board), Some("b"));
+}
+
+#[test]
+fn jump_keys_end_on_a_header_when_the_last_lane_shows_no_card() {
+    let e1 = epic("E1");
+    let e2 = epic("E2");
+    let a = child("a", &e1, TaskStatus::Backlog);
+    let b = child("b", &e2, TaskStatus::Backlog);
+
+    let mut board = board_with(vec![e1.clone(), e2.clone(), a, b]);
+    board.collapsed.insert(e2.id.clone());
+    board.move_last();
+    assert_eq!(selected_title(&board), Some("E2"), "collapsed last lane");
+
+    board.collapsed.clear();
+    board.move_first();
+    board.selected_column = 2;
+    board.move_last();
+    assert_eq!(selected_title(&board), Some("E2"), "no card in the column");
+    board.move_first();
+    board.page_down(10);
+    assert_eq!(selected_title(&board), Some("E2"));
+}
+
+#[test]
+fn down_from_an_empty_cell_of_the_last_lane_selects_its_header() {
+    let e = epic("E");
+    let a = child("a", &e, TaskStatus::Backlog);
+    let mut board = board_with(vec![e, a.clone()]);
+    board.select_task_by_id(&a.id);
+    board.move_right();
+    assert_eq!(selected_title(&board), None);
+
+    board.move_down();
+    assert_eq!(selected_title(&board), Some("E"));
+    let before = cursor(&board);
+    board.move_down();
+    assert_eq!(cursor(&board), before);
+}
+
+#[test]
+fn a_closing_epic_hands_the_cursor_to_a_remaining_one() {
+    let e1 = epic("E1");
+    let e2 = epic("E2");
+    let a = child("a", &e1, TaskStatus::Backlog);
+    let b = child("b", &e2, TaskStatus::Done);
+    let mut board = board_with(vec![e1.clone(), e2.clone(), a.clone(), b.clone()]);
+    board.select_task_by_id(&b.id);
+
+    let mut closed = e2;
+    closed.status = TaskStatus::Done;
+    // A closed epic is itself a card in the default lane; archived, it is gone.
+    board.set_tasks(vec![e1.clone(), closed, a.clone(), b]);
+    assert_eq!(board.selected_lane, None);
+    board.set_tasks(vec![e1, a]);
+    assert_eq!(selected_title(&board), Some("E1"));
+}
+
+#[test]
+fn the_last_loose_task_leaving_moves_the_cursor_to_the_first_epic() {
+    let e = epic("E");
+    let a = child("a", &e, TaskStatus::Backlog);
+    let loose = create_test_task("loose", TaskStatus::Backlog);
+    let mut board = board_with(vec![e.clone(), a.clone(), loose.clone()]);
+    board.select_task_by_id(&loose.id);
+
+    board.set_tasks(vec![e.clone(), a.clone(), loose]);
+    assert_eq!(selected_title(&board), Some("loose"), "a reload moves nothing");
+
+    board.set_tasks(vec![e, a]);
+    assert_eq!(selected_title(&board), Some("E"));
+}
+
+#[test]
+fn a_default_lane_with_cards_in_another_column_is_still_a_stop() {
+    let e = epic("E");
+    let a = child("a", &e, TaskStatus::Backlog);
+    let loose = create_test_task("loose", TaskStatus::Running);
+    let mut board = board_with(vec![e, a.clone(), loose]);
+    board.select_task_by_id(&a.id);
+
+    board.move_down();
+    assert_eq!(board.selected_lane, None);
+    board.move_right();
+    board.move_right();
+    assert_eq!(selected_title(&board), Some("loose"));
+}
+
+#[test]
+fn focus_first_lane_does_nothing_without_epics() {
+    let a = create_test_task("a", TaskStatus::Backlog);
+    let b = create_test_task("b", TaskStatus::Backlog);
+    let mut board = board_with(vec![a, b]);
+    board.move_down();
+    let before = cursor(&board);
+    board.focus_first_lane();
+    assert_eq!(cursor(&board), before);
+}
+
 // === Page / jump keys ===
 
 fn copy_board(b: &BoardState) -> BoardState {
